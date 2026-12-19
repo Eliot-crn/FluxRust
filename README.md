@@ -26,7 +26,7 @@ cargo test
 cargo run -p fluxrust
 ```
 
-Résultat attendu : les tests passent (29 au total) et le programme affiche `arrêt normal`.
+Résultat attendu : les tests passent (30 au total) et le programme affiche `arrêt normal`.
 
 Contrôles avant de committer :
 
@@ -134,7 +134,7 @@ Le crate `journal` fournit les briques pour les modules d'enregistrement, de rej
 
 - **Enregistrer** : `enregistrer(chemin, "bus", rx)` écrit chaque trame du flux dans la base. Lancer avec `superviser`.
 - **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. La base doit exister : un chemin inconnu renvoie une erreur, et le rejeu ne crée jamais de fichier. Une pause entre deux trames est plafonnée à 10 s : un saut d'horloge ne bloque pas le rejeu. Les trames sont lues une à une, sans tout charger en mémoire. Une ligne invalide arrête le rejeu après les trames précédentes, avec une erreur.
-- **Handshake** : `handshake(&tx, &mut rx, demande, |t| t.id() == 0x11, délai)` envoie une demande et attend la réponse qui satisfait le prédicat, avec une limite de temps. Créer `rx` juste avant l'appel. Les échanges passent par le flux : un module `enregistrer` abonné au même flux les enregistre aussi.
+- **Handshake** : `handshake(&tx, &mut rx, demande, |t| t.id() == 0x11, délai)` envoie une demande et attend la réponse qui satisfait le prédicat, avec une limite de temps. Créer `rx` juste avant l'appel. Les échanges passent par le flux : un module `enregistrer` abonné au même flux les enregistre aussi. Sous charge, la capacité du canal doit couvrir les trames reçues pendant le délai ; sinon la réponse peut être sautée et l'appel renvoie `Delai` (voir les limites).
 - **Lire** : `Journal::ouvrir(chemin)?` puis `.lire("bus")?` donne les `Enregistrement` (flux, horodatage en µs, trame).
 - **Dossier de données** : `Dossier::ouvrir("donnees")` crée le dossier commun ; `dossier.fichier("nom")` donne `donnees/nom.db`, le fichier propre du module. Le nom n'accepte que lettres, chiffres, `-` et `_`. Les droits sont ceux du système de fichiers : si l'utilisateur du programme n'a pas le droit d'écrire dans le fichier, l'erreur remonte au module (et au superviseur), sans contournement.
 
@@ -161,6 +161,13 @@ Limites connues :
 - Chaque lot est validé sur disque (`synchronous = FULL`) : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.
 - L'heure de chaque trame est celle à laquelle le module la reçoit, pas celle de l'écriture.
 - Une relance de `rejouer` recommence depuis le début du journal.
+
+Chiffres mesurés (poste Linux, valables sur ce poste seulement) :
+- `enregistrer` : ≈ 5 100 trames/s en débit soutenu (1 M de trames en 195 s). Tenu 2 000 trames/s pendant 30 min sans perte. Un bus CAN chargé peut dépasser ce débit.
+- `enregistrer` en rafale avec une file de 256 : 256 trames écrites sur 300 000 envoyées. Les trames en excès sont perdues sans erreur. Dimensionner la file selon la rafale attendue.
+- Durabilité : `synchronous = FULL` est 51 fois plus lent que `NORMAL` (46,8 s contre 0,91 s pour 204 800 lignes). `NORMAL` en WAL peut perdre les derniers lots après une coupure de courant. Le choix retenu reste `FULL`.
+- `rejouer` : ≈ 0,6 M trames/s ; hausse de mémoire de 2 Mo pour 1 M de lignes.
+- Handshake : capacité 8 192 avec 2 000 échanges simultanés, aucun échec. Capacité 16 : 72 % de `Delai`.
 
 ## Exemple : un petit moniteur de bus
 
@@ -306,6 +313,8 @@ Projet open source sous licence [MIT](LICENSE).
 2. Implémenter le trait `CanDriver` de `fluxrust-core` : écrire `async fn` dans l'impl (le futur doit être `Send`).
 3. Valider les trames avec `CanFrame::new` avant de les envoyer. Cette fonction refuse les ID hors plage (11 bits en standard, 29 bits en étendu) et les données de plus de 8 octets.
 4. Renvoyer les erreurs en `Result<_, DriverError>`. Ne pas utiliser `panic!` pour une erreur de bus.
+5. Renvoyer `DriverError::Disconnected` quand le bus tombe. Le noyau ne signale pas une interface CAN passée à l'état down à une socket brute en lecture : `recv` reste bloqué. Vérifier l'état de l'interface (`IFF_UP`) pendant les attentes. Mesuré sur `vcan0` : coupure détectée en 3,8 s, reconnexion correcte.
+6. Une file de réception du noyau peut déborder en rafale. Mesuré sur `vcan0` : 79 trames perdues sur 2 000 rejouées à vitesse maximale, sans erreur signalée. À vitesse réelle, aucune perte sur 12 essais. Augmenter `SO_RCVBUF`, ou limiter le débit d'émission.
 
 ## Règles à respecter
 

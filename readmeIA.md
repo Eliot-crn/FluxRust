@@ -29,7 +29,7 @@ Dépendances : `tokio` (workspace), `rusqlite` 0.32 `bundled` (journal seulement
 ## 4. Commandes (depuis la racine)
 ```
 cargo build
-cargo test --workspace            # attendu : 29 tests OK (6 app, 6 core, 17 journal)
+cargo test --workspace            # attendu : 30 tests OK (6 app, 6 core, 18 journal)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # affiche "N trames reçues" si un bus existe ; "arrêt normal" à la fin
@@ -41,7 +41,7 @@ Avant de committer : fmt + clippy + tests doivent passer.
 - `Journal::ouvrir(chemin)` (crée + WAL + table `trames`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire(&mut, flux, &trame)` ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire(&self, flux)` → `Vec<Enregistrement{flux, horodatage_us, trame}>` ; `lire_par(&self, flux, voir)` (trame par trame, `voir` renvoie `false` pour arrêter).
 - `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture (horodatage = réception) ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance ; `synchronous = FULL`.
 - `async fn rejouer(chemin: PathBuf, flux: &'static str, tx: Sender<CanFrame>, facteur: f64) -> Result<(), String>` : rejoue avec les écarts réels / `facteur` ; pause plafonnée à `ECART_MAX` (10 s) ; facteur ≤ 0 ou NaN → `Err` ; base absente → `Err` (ne crée rien) ; lit trame par trame (pas de chargement complet).
-- `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::{Delai, Fermee}`. Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
+- `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::Delai` (seule variante ; la fermeture du flux est impossible, `tx` étant emprunté). Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
 
 ## 6. Recettes
 **Ajouter un module supervisé** (dans `app`) : fonction `async fn(...) -> Result<(), String>`. Dans `main`, la fabrique doit être `Fn() -> Fut + Clone` : capturer des clones (`tx.clone()`, `tx.subscribe()` dans la fabrique), jamais de `Receiver` déjà créé à l'extérieur.

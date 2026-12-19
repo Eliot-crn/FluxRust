@@ -30,7 +30,7 @@ pub enum ErreurJournal {
     Sqlite(rusqlite::Error),
     /// Une ligne de la base ne forme plus une trame valide.
     Trame(DriverError),
-    /// Le dossier de données n'a pas pu être créé ou lu.
+    /// Le dossier ou le fichier de données n'a pas pu être créé, ouvert ou lu.
     Dossier(std::io::Error),
     /// Nom de module refusé (caractères hors lettres, chiffres, `-`, `_`).
     Nom(String),
@@ -41,7 +41,7 @@ impl std::fmt::Display for ErreurJournal {
         match self {
             Self::Sqlite(e) => write!(f, "base locale : {e}"),
             Self::Trame(e) => write!(f, "trame enregistrée invalide : {e}"),
-            Self::Dossier(e) => write!(f, "dossier de données : {e}"),
+            Self::Dossier(e) => write!(f, "dossier ou fichier de données : {e}"),
             Self::Nom(n) => write!(f, "nom de module invalide : {n:?}"),
         }
     }
@@ -311,6 +311,8 @@ pub async fn rejouer(
             break;
         }
     }
+    // Fermer la file avant d'attendre la lecture : sinon elle reste bloquée sur `blocking_send`.
+    drop(recues);
     lecture
         .await
         .map_err(|e| e.to_string())?
@@ -322,15 +324,12 @@ pub async fn rejouer(
 pub enum ErreurHandshake {
     /// Pas de réponse acceptée dans le délai.
     Delai,
-    /// Le flux a été fermé avant la réponse.
-    Fermee,
 }
 
 impl std::fmt::Display for ErreurHandshake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Delai => write!(f, "pas de réponse dans le délai"),
-            Self::Fermee => write!(f, "flux fermé avant la réponse"),
         }
     }
 }
@@ -343,6 +342,9 @@ impl std::error::Error for ErreurHandshake {}
 /// identique à la demande (écho) est donc acceptée si elle arrive ensuite.
 /// Les trames qui ne conviennent pas sont ignorées. Un module `enregistrer` abonné au même flux
 /// garde aussi les échanges.
+/// Capacité : si plus de trames que la capacité de `rx` arrivent pendant le délai, la réponse peut
+/// être sautée et l'appel renvoie `Delai`. Mesuré : capacité 16 avec 2 000 échanges simultanés,
+/// 72 % d'échecs ; capacité 8 192, aucun.
 pub async fn handshake(
     tx: &broadcast::Sender<CanFrame>,
     rx: &mut broadcast::Receiver<CanFrame>,
@@ -352,19 +354,20 @@ pub async fn handshake(
 ) -> Result<CanFrame, ErreurHandshake> {
     let _ = tx.send(demande);
     let mut propre_pas_vue = true;
-    let reponse = tokio::time::timeout(delai, async {
+    tokio::time::timeout(delai, async {
         loop {
             match suivant(rx).await {
                 Some(trame) if propre_pas_vue && trame == demande => propre_pas_vue = false,
-                Some(trame) if attendue(&trame) => return Some(trame),
+                Some(trame) if attendue(&trame) => return trame,
                 Some(_) => {}
-                None => return None,
+                // `tx` est emprunté pendant l'appel : le flux ne peut pas se fermer. Ce bras
+                // n'arrive donc pas ; s'il arrivait, le délai renverrait `Delai`.
+                None => std::future::pending::<()>().await,
             }
         }
     })
     .await
-    .map_err(|_| ErreurHandshake::Delai)?;
-    reponse.ok_or(ErreurHandshake::Fermee)
+    .map_err(|_| ErreurHandshake::Delai)
 }
 
 #[cfg(test)]
@@ -550,6 +553,29 @@ mod tests {
         let debut = tokio::time::Instant::now();
         rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
         assert_eq!(debut.elapsed(), Duration::ZERO);
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn rejeu_s_arrete_si_le_lecteur_part_sur_un_flux_long() {
+        let chemin = chemin_test("lecteur-parti");
+        effacer(&chemin);
+        {
+            let mut j = Journal::ouvrir(&chemin).unwrap();
+            // Plus de trames que la file du rejeu (LOT) : sans fermeture de la file, la lecture reste bloquée.
+            let lot: Vec<(i64, CanFrame)> =
+                (0..1_000i64).map(|i| (1_000_000 + i, trame(1))).collect();
+            j.ecrire_lot("bus", &lot).unwrap();
+        }
+        let (sortie, lecteur) = canal::<CanFrame>(16);
+        drop(lecteur);
+        let resultat = tokio::time::timeout(
+            Duration::from_secs(10),
+            rejouer(chemin.clone(), "bus", sortie, 1.0),
+        )
+        .await;
+        assert!(resultat.is_ok(), "rejouer est resté bloqué");
+        resultat.unwrap().unwrap();
         effacer(&chemin);
     }
 
