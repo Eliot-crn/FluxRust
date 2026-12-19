@@ -4,12 +4,21 @@
 use fluxrust_core::{suivant, CanFrame, DriverError};
 use rusqlite::{params, Connection, OpenFlags};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 /// Trames écrites en une seule transaction.
 const LOT: usize = 256;
+
+/// Trames perdues par une erreur d'écriture, depuis le démarrage (tous modules confondus).
+static TRAMES_PERDUES: AtomicU64 = AtomicU64::new(0);
+
+/// Nombre de trames perdues à cause d'erreurs d'écriture.
+pub fn trames_perdues() -> u64 {
+    TRAMES_PERDUES.load(Ordering::Relaxed)
+}
 /// Attente maximale quand un autre processus tient la base.
 const ATTENTE_BASE: Duration = Duration::from_secs(5);
 /// Pause maximale entre deux trames au rejeu : un saut d'horloge ne bloque pas le rejeu.
@@ -256,6 +265,7 @@ pub async fn enregistrer(
                 let (j, n, resultat) = fini.map_err(|e| e.to_string())?;
                 journal = Some(j);
                 if let Err(e) = resultat {
+                    TRAMES_PERDUES.fetch_add(n as u64, Ordering::Relaxed);
                     eprintln!("[enregistrement] {flux} : {n} trames perdues : {e}");
                 }
             }
@@ -480,8 +490,11 @@ mod tests {
         tx.send(trame(1)).unwrap();
         tx.send(trame(2)).unwrap();
         drop(tx);
+        let avant = trames_perdues();
         // Les erreurs sont signalées, mais le module ne tombe pas : il s'arrête à la fermeture.
         assert!(enregistrer(chemin.clone(), "bus", rx).await.is_ok());
+        // Les deux trames perdues sont comptées (>= car le compteur est global aux tests).
+        assert!(trames_perdues() >= avant + 2);
         // Le déclencheur a bien bloqué les écritures : aucune ligne.
         assert_eq!(
             Journal::ouvrir_lecture(&chemin)
