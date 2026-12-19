@@ -1,6 +1,7 @@
 //! Types et contrats partagés. Aucun module métier ni pilote n'est ici.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::sync::broadcast;
 
 /// Erreur d'un pilote. Renvoyée en `Result`, jamais en `panic!`.
@@ -90,23 +91,34 @@ pub async fn suivant<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<T> {
 
 /// Compte les messages perdus et n'affiche qu'un bilan par seconde, pour ne pas noyer les logs.
 /// Les pertes d'une seconde sans nouvelle perte attendent la suivante pour être affichées.
+/// shortcut: la dernière rafale de pertes n'est affichée qu'à la perte suivante ; l'afficher plus tôt
+/// demanderait une tâche de fond.
 pub fn signaler_pertes(n: u64) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static DEBUT: OnceLock<Instant> = OnceLock::new();
     static EN_ATTENTE: AtomicU64 = AtomicU64::new(0);
     static DERNIER_BILAN_S: AtomicU64 = AtomicU64::new(0);
-    EN_ATTENTE.fetch_add(n, Relaxed);
-    let maintenant = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let dernier = DERNIER_BILAN_S.load(Relaxed);
-    if maintenant > dernier
-        && DERNIER_BILAN_S
-            .compare_exchange(dernier, maintenant, Relaxed, Relaxed)
+    // Temps écoulé depuis le premier appel : il ne recule jamais. +1, car 0 veut dire « jamais affiché ».
+    let maintenant_s = DEBUT.get_or_init(Instant::now).elapsed().as_secs() + 1;
+    if let Some(total) = bilan(n, maintenant_s, &EN_ATTENTE, &DERNIER_BILAN_S) {
+        eprintln!("[flux] {total} messages perdus depuis le dernier bilan");
+    }
+}
+
+/// Ajoute `n` aux pertes en attente. Renvoie le total à afficher si le dernier affichage
+/// date d'au moins une seconde.
+fn bilan(n: u64, maintenant_s: u64, en_attente: &AtomicU64, dernier_s: &AtomicU64) -> Option<u64> {
+    en_attente.fetch_add(n, Relaxed);
+    let dernier = dernier_s.load(Relaxed);
+    if maintenant_s > dernier
+        && dernier_s
+            .compare_exchange(dernier, maintenant_s, Relaxed, Relaxed)
             .is_ok()
     {
-        let total = EN_ATTENTE.swap(0, Relaxed);
-        eprintln!("[flux] {total} messages perdus depuis le dernier bilan");
+        Some(en_attente.swap(0, Relaxed))
+    } else {
+        None
     }
 }
 
@@ -176,5 +188,13 @@ mod tests {
         assert_eq!(suivant(&mut lent).await, Some(4));
         drop(tx);
         assert_eq!(suivant(&mut lent).await, None);
+    }
+
+    #[test]
+    fn bilan_affiche_au_plus_une_fois_par_seconde() {
+        let (en_attente, dernier) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert_eq!(bilan(3, 1, &en_attente, &dernier), Some(3));
+        assert_eq!(bilan(2, 1, &en_attente, &dernier), None);
+        assert_eq!(bilan(1, 2, &en_attente, &dernier), Some(3));
     }
 }

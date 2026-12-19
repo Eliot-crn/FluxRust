@@ -98,6 +98,15 @@ pub struct Journal {
 impl Journal {
     /// Ouvre (ou crée) le fichier. `":memory:"` donne une base temporaire.
     pub fn ouvrir(chemin: impl AsRef<Path>) -> Result<Self, ErreurJournal> {
+        let chemin = chemin.as_ref();
+        if chemin != Path::new(":memory:") {
+            // Fichier neuf en 0600 : seul le propriétaire lit les trames. Sans effet si le fichier existe.
+            let mut droits = std::fs::OpenOptions::new();
+            droits.create(true).append(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut droits, 0o600);
+            droits.open(chemin).map_err(ErreurJournal::Dossier)?;
+        }
         let conn = Connection::open(chemin)?;
         conn.busy_timeout(ATTENTE_BASE)?;
         // WAL + synchronous FULL : un lot validé survit à une coupure de courant.
@@ -117,6 +126,7 @@ impl Journal {
     }
 
     /// Ouvre une base existante en lecture seule : rien n'est créé, pas de droit d'écriture requis.
+    /// Vrai pour une base hors WAL, ce que `enregistrer` laisse en fin d'écriture.
     pub fn ouvrir_lecture(chemin: impl AsRef<Path>) -> Result<Self, ErreurJournal> {
         let conn = Connection::open_with_flags(chemin, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(ATTENTE_BASE)?;
@@ -225,6 +235,12 @@ pub async fn enregistrer(
             }));
         }
         if ecriture.is_none() && !ouvert {
+            // Sortie du mode WAL : le fichier se relit ensuite sans fichier annexe, même hors d'un dossier écrivable.
+            if let Some(j) = &journal {
+                j.conn
+                    .execute_batch("PRAGMA journal_mode = DELETE;")
+                    .map_err(|e| e.to_string())?;
+            }
             return Ok(());
         }
         tokio::select! {
@@ -254,7 +270,8 @@ pub async fn enregistrer(
 /// Module supervisé : rejoue le flux enregistré sur `tx`, avec les mêmes écarts de temps.
 /// `facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite. Doit être > 0.
 /// La base doit exister : un chemin inconnu est une erreur, pas un rejeu vide.
-/// Termine après la dernière trame (`Ok`). Une relance recommence depuis le début.
+/// Termine après la dernière trame (`Ok`), ou tout de suite si plus personne n'écoute `tx`.
+/// Une relance recommence depuis le début.
 pub async fn rejouer(
     chemin: PathBuf,
     flux: &'static str,
@@ -280,7 +297,9 @@ pub async fn rejouer(
             }
         }
         precedent = Some(e.horodatage_us);
-        let _ = tx.send(e.trame);
+        if tx.send(e.trame).is_err() {
+            break;
+        }
     }
     lecture
         .await
@@ -463,6 +482,61 @@ mod tests {
         drop(tx);
         // Les erreurs sont signalées, mais le module ne tombe pas : il s'arrête à la fermeture.
         assert!(enregistrer(chemin.clone(), "bus", rx).await.is_ok());
+        // Le déclencheur a bien bloqué les écritures : aucune ligne.
+        assert_eq!(
+            Journal::ouvrir_lecture(&chemin)
+                .unwrap()
+                .lire("bus")
+                .unwrap()
+                .len(),
+            0
+        );
+        effacer(&chemin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fichier_neuf_est_prive() {
+        use std::os::unix::fs::PermissionsExt;
+        let chemin = chemin_test("droits");
+        effacer(&chemin);
+        drop(Journal::ouvrir(&chemin).unwrap());
+        let mode = std::fs::metadata(&chemin).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        effacer(&chemin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enregistrer_laisse_la_base_hors_wal() {
+        let chemin = chemin_test("hors-wal");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(4);
+        tx.send(trame(1)).unwrap();
+        drop(tx);
+        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
+        let mode: String = Connection::open(&chemin)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |l| l.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        effacer(&chemin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_s_arrete_quand_personne_n_ecoute() {
+        let chemin = chemin_test("sans-lecteur");
+        effacer(&chemin);
+        {
+            let mut j = Journal::ouvrir(&chemin).unwrap();
+            // Deux secondes entre les trames : sans arrêt, le rejeu attendrait avant la seconde.
+            j.ecrire_lot("bus", &[(1_000_000, trame(1)), (3_000_000, trame(2))])
+                .unwrap();
+        }
+        let (sortie, lecteur) = canal::<CanFrame>(16);
+        drop(lecteur);
+        let debut = tokio::time::Instant::now();
+        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        assert_eq!(debut.elapsed(), Duration::ZERO);
         effacer(&chemin);
     }
 
