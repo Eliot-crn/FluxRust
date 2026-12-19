@@ -1,0 +1,7 @@
+[package]
+name = "apprusttype-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
