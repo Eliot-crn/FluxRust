@@ -29,7 +29,7 @@ Dépendances : `tokio` (workspace), `rusqlite` 0.32 `bundled` (journal seulement
 ## 4. Commandes (depuis la racine)
 ```
 cargo build
-cargo test --workspace            # attendu : 30 tests OK (6 app, 6 core, 18 journal)
+cargo test --workspace            # attendu : 33 tests OK (6 app, 6 core, 21 journal)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # affiche "N trames reçues" si un bus existe ; "arrêt normal" à la fin

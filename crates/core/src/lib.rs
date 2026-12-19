@@ -80,10 +80,18 @@ pub fn canal<T: Clone>(capacite: usize) -> (broadcast::Sender<T>, broadcast::Rec
 /// Prochain message d'un abonné. Les pertes (`Lagged`) sont signalées dans les logs puis sautées :
 /// un module ne doit pas redémarrer pour une perte. `None` quand le flux est fermé.
 pub async fn suivant<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<T> {
+    suivant_avec(rx, signaler_pertes).await
+}
+
+/// Comme `suivant`, mais appelle `perte(n)` pour chaque lot de `n` messages sautés.
+pub async fn suivant_avec<T: Clone>(
+    rx: &mut broadcast::Receiver<T>,
+    mut perte: impl FnMut(u64),
+) -> Option<T> {
     loop {
         match rx.recv().await {
             Ok(message) => return Some(message),
-            Err(broadcast::error::RecvError::Lagged(n)) => signaler_pertes(n),
+            Err(broadcast::error::RecvError::Lagged(n)) => perte(n),
             Err(broadcast::error::RecvError::Closed) => return None,
         }
     }

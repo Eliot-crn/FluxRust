@@ -1,7 +1,7 @@
 //! Aide pour les modules d'enregistrement, de rejeu et de handshake.
 //! Tout est local : un fichier SQLite, aucun serveur, aucun réseau.
 
-use fluxrust_core::{suivant, CanFrame, DriverError};
+use fluxrust_core::{signaler_pertes, suivant, suivant_avec, CanFrame, DriverError};
 use rusqlite::{params, Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,10 +12,11 @@ use tokio::task::JoinHandle;
 /// Trames écrites en une seule transaction.
 const LOT: usize = 256;
 
-/// Trames perdues par une erreur d'écriture, depuis le démarrage (tous modules confondus).
+/// Trames perdues depuis le démarrage (tous modules confondus) : erreurs d'écriture et trames sautées
+/// faute de place dans la file d'`enregistrer`.
 static TRAMES_PERDUES: AtomicU64 = AtomicU64::new(0);
 
-/// Nombre de trames perdues à cause d'erreurs d'écriture.
+/// Nombre de trames perdues par `enregistrer`.
 pub fn trames_perdues() -> u64 {
     TRAMES_PERDUES.load(Ordering::Relaxed)
 }
@@ -129,7 +130,8 @@ impl Journal {
                  can_id INTEGER NOT NULL,
                  etendu INTEGER NOT NULL,
                  donnees BLOB NOT NULL
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS trames_flux ON trames(flux, id);",
         )?;
         Ok(Self { conn })
     }
@@ -213,7 +215,78 @@ impl Journal {
     }
 }
 
+/// Fichier ouvert pour un jour UTC (nombre de jours depuis 1970-01-01).
+type Ouvert = (i64, Journal);
+
+/// Jour UTC d'un horodatage en microsecondes.
+fn jour_de(horodatage_us: i64) -> i64 {
+    horodatage_us.div_euclid(86_400_000_000)
+}
+
+/// Date civile (année, mois, jour) du jour UTC `jour`. Algorithme de H. Hinnant, sans dépendance.
+fn date_du_jour(jour: i64) -> (i64, u32, u32) {
+    let z = jour + 719_468;
+    let ere = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let annee_ere = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let jour_annee = doe - (365 * annee_ere + annee_ere / 4 - annee_ere / 100);
+    let mois_decale = (5 * jour_annee + 2) / 153; // 0 = mars
+    let jour_du_mois = jour_annee - (153 * mois_decale + 2) / 5 + 1;
+    let mois = if mois_decale < 10 {
+        mois_decale + 3
+    } else {
+        mois_decale - 9
+    };
+    let annee = annee_ere + 400 * ere + i64::from(mois <= 2);
+    (annee, mois as u32, jour_du_mois as u32)
+}
+
+/// Fichier du jour : `<nom>-AAAA-MM-JJ.db` dans le dossier de `base`.
+fn fichier_du_jour(base: &Path, jour: i64) -> PathBuf {
+    let (a, m, d) = date_du_jour(jour);
+    let mut nom = base.file_stem().unwrap_or_default().to_os_string();
+    nom.push(format!("-{a:04}-{m:02}-{d:02}.db"));
+    base.with_file_name(nom)
+}
+
+/// Repasse le fichier en mode DELETE : il se relit ensuite sans fichier annexe.
+fn finir(j: Journal) -> Result<(), ErreurJournal> {
+    j.conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+    Ok(())
+}
+
+/// Écrit `lot` dans le fichier de chaque jour (UTC). Un lot qui passe minuit est coupé en deux.
+/// Ouvre le fichier du jour au besoin et referme le précédent.
+fn ecrire_par_jour(
+    base: &Path,
+    flux: &str,
+    courant: &mut Option<Ouvert>,
+    lot: &[(i64, CanFrame)],
+) -> Result<(), ErreurJournal> {
+    let mut debut = 0;
+    while debut < lot.len() {
+        let jour = jour_de(lot[debut].0);
+        let fin = debut
+            + lot[debut..]
+                .iter()
+                .take_while(|(h, _)| jour_de(*h) == jour)
+                .count();
+        if courant.as_ref().map(|(j, _)| *j) != Some(jour) {
+            if let Some((_, ancien)) = courant.take() {
+                finir(ancien)?;
+            }
+            *courant = Some((jour, Journal::ouvrir(fichier_du_jour(base, jour))?));
+        }
+        if let Some((_, j)) = courant.as_mut() {
+            j.ecrire_lot(flux, &lot[debut..fin])?;
+        }
+        debut = fin;
+    }
+    Ok(())
+}
+
 /// Module supervisé : écrit chaque trame du flux dans la base, par lots.
+/// Un fichier par jour UTC : `<nom>-AAAA-MM-JJ.db`, à côté de `chemin`.
 /// S'arrête proprement (`Ok`) quand le flux est fermé.
 /// La lecture continue pendant qu'un lot s'écrit : l'heure d'une trame est celle de sa réception.
 /// Une erreur d'écriture est signalée et le lot perdu ; le module ne redémarre pas pour cela.
@@ -223,31 +296,35 @@ pub async fn enregistrer(
     flux: &'static str,
     mut rx: broadcast::Receiver<CanFrame>,
 ) -> Result<(), String> {
-    let mut journal = Some(Journal::ouvrir(&chemin).map_err(|e| e.to_string())?);
+    let aujourdhui = jour_de(maintenant_us());
+    let mut journal: Option<Ouvert> = Some((
+        aujourdhui,
+        Journal::ouvrir(fichier_du_jour(&chemin, aujourdhui)).map_err(|e| e.to_string())?,
+    ));
     let mut lot: Vec<(i64, CanFrame)> = Vec::new();
-    // Une écriture en cours : rend la connexion, le nombre de trames et le résultat.
-    type Ecriture = JoinHandle<(Journal, usize, Result<(), ErreurJournal>)>;
+    // Une écriture en cours : rend le fichier ouvert, le nombre de trames et le résultat.
+    type Ecriture = JoinHandle<(Option<Ouvert>, usize, Result<(), ErreurJournal>)>;
     let mut ecriture: Option<Ecriture> = None;
     let mut ouvert = true;
     loop {
         // Une seule écriture à la fois (SQLite est bloquant, elle tourne hors de l'async).
         if ecriture.is_none() && !lot.is_empty() {
-            let Some(j) = journal.take() else {
-                return Err("journal absent hors écriture".into());
-            };
             let a_ecrire = std::mem::take(&mut lot);
+            let mut courant = journal.take();
+            let base = chemin.clone();
             ecriture = Some(tokio::task::spawn_blocking(move || {
-                let mut j = j;
                 let n = a_ecrire.len();
-                let resultat = j.ecrire_lot(flux, &a_ecrire);
-                (j, n, resultat)
+                let resultat = ecrire_par_jour(&base, flux, &mut courant, &a_ecrire);
+                (courant, n, resultat)
             }));
         }
         if ecriture.is_none() && !ouvert {
             // Sortie du mode WAL : le fichier se relit ensuite sans fichier annexe, même hors d'un dossier écrivable.
-            if let Some(j) = &journal {
-                j.conn
-                    .execute_batch("PRAGMA journal_mode = DELETE;")
+            if let Some((_, j)) = journal.take() {
+                // SQLite peut attendre 5 s un autre processus : hors du thread async.
+                tokio::task::spawn_blocking(move || finir(j))
+                    .await
+                    .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
             }
             return Ok(());
@@ -263,13 +340,16 @@ pub async fn enregistrer(
                 if ecriture.is_some() => {
                 ecriture = None;
                 let (j, n, resultat) = fini.map_err(|e| e.to_string())?;
-                journal = Some(j);
+                journal = j;
                 if let Err(e) = resultat {
                     TRAMES_PERDUES.fetch_add(n as u64, Ordering::Relaxed);
                     eprintln!("[enregistrement] {flux} : {n} trames perdues : {e}");
                 }
             }
-            trame = suivant(&mut rx), if ouvert && lot.len() < LOT => match trame {
+            trame = suivant_avec(&mut rx, |n| {
+                TRAMES_PERDUES.fetch_add(n, Ordering::Relaxed);
+                signaler_pertes(n);
+            }), if ouvert && lot.len() < LOT => match trame {
                 Some(t) => lot.push((maintenant_us(), t)),
                 None => ouvert = false,
             },
@@ -389,6 +469,11 @@ mod tests {
         let _ = std::fs::remove_file(chemin.with_extension("db-shm"));
     }
 
+    /// Fichier du jour d'aujourd'hui, celui qu'`enregistrer` écrit pour `chemin`.
+    fn du_jour(chemin: &Path) -> PathBuf {
+        fichier_du_jour(chemin, jour_de(maintenant_us()))
+    }
+
     #[test]
     fn dossier_donne_un_fichier_par_module_et_refuse_les_noms_dangereux() {
         let racine = std::env::temp_dir().join(format!("journal-dossier-{}", std::process::id()));
@@ -440,11 +525,11 @@ mod tests {
         enregistrer(chemin.clone(), "bus", rx).await.unwrap();
 
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
-        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        rejouer(du_jour(&chemin), "bus", sortie, 1.0).await.unwrap();
         assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(2)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(3)));
-        effacer(&chemin);
+        effacer(&du_jour(&chemin));
     }
 
     #[tokio::test(start_paused = true)]
@@ -479,9 +564,9 @@ mod tests {
     async fn enregistrer_continue_apres_une_erreur_d_ecriture() {
         let chemin = chemin_test("panne");
         effacer(&chemin);
-        drop(Journal::ouvrir(&chemin).unwrap());
+        drop(Journal::ouvrir(du_jour(&chemin)).unwrap());
         // Un déclencheur fait échouer chaque écriture.
-        let base = Connection::open(&chemin).unwrap();
+        let base = Connection::open(du_jour(&chemin)).unwrap();
         base.execute_batch(
             "CREATE TRIGGER panne BEFORE INSERT ON trames
              BEGIN SELECT RAISE(ABORT, 'panne simulée'); END;",
@@ -500,14 +585,69 @@ mod tests {
         assert!(trames_perdues() >= avant + 2);
         // Le déclencheur a bien bloqué les écritures : aucune ligne.
         assert_eq!(
-            Journal::ouvrir_lecture(&chemin)
+            Journal::ouvrir_lecture(du_jour(&chemin))
                 .unwrap()
                 .lire("bus")
                 .unwrap()
                 .len(),
             0
         );
+        effacer(&du_jour(&chemin));
+    }
+
+    #[tokio::test]
+    async fn enregistrer_compte_les_trames_sautees_faute_de_place() {
+        let chemin = chemin_test("sautees");
         effacer(&chemin);
+        // File de 2 : 5 trames envoyées d'un coup, donc 3 sautées avant que le module lise.
+        let (tx, rx) = canal::<CanFrame>(2);
+        let avant = trames_perdues();
+        for i in 1..=5 {
+            tx.send(trame(i)).unwrap();
+        }
+        drop(tx);
+        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
+        // `>=` : d'autres tests peuvent aussi compter des pertes en même temps.
+        assert!(trames_perdues() >= avant + 3);
+        assert_eq!(
+            Journal::ouvrir(du_jour(&chemin))
+                .unwrap()
+                .lire("bus")
+                .unwrap()
+                .len(),
+            2
+        );
+        effacer(&du_jour(&chemin));
+    }
+
+    #[test]
+    fn date_du_jour_suit_le_calendrier() {
+        assert_eq!(date_du_jour(0), (1970, 1, 1));
+        assert_eq!(date_du_jour(-1), (1969, 12, 31));
+        assert_eq!(date_du_jour(11_016), (2000, 2, 29));
+        assert_eq!(date_du_jour(11_017), (2000, 3, 1));
+    }
+
+    #[test]
+    fn lot_a_cheval_sur_minuit_va_dans_deux_fichiers() {
+        let base = chemin_test("minuit");
+        for jour in [0, 1] {
+            effacer(&fichier_du_jour(&base, jour));
+        }
+        // 1 µs avant minuit UTC, puis minuit : deux jours différents.
+        let lot = [(86_399_999_999i64, trame(1)), (86_400_000_000, trame(2))];
+        let mut courant = None;
+        ecrire_par_jour(&base, "bus", &mut courant, &lot).unwrap();
+        drop(courant);
+        for (jour, attendue) in [(0, trame(1)), (1, trame(2))] {
+            let lus = Journal::ouvrir_lecture(fichier_du_jour(&base, jour))
+                .unwrap()
+                .lire("bus")
+                .unwrap();
+            assert_eq!(lus.len(), 1);
+            assert_eq!(lus[0].trame, attendue);
+            effacer(&fichier_du_jour(&base, jour));
+        }
     }
 
     #[cfg(unix)]
@@ -530,12 +670,12 @@ mod tests {
         tx.send(trame(1)).unwrap();
         drop(tx);
         enregistrer(chemin.clone(), "bus", rx).await.unwrap();
-        let mode: String = Connection::open(&chemin)
+        let mode: String = Connection::open(du_jour(&chemin))
             .unwrap()
             .query_row("PRAGMA journal_mode", [], |l| l.get(0))
             .unwrap();
         assert_eq!(mode, "delete");
-        effacer(&chemin);
+        effacer(&du_jour(&chemin));
     }
 
     #[tokio::test(start_paused = true)]
@@ -603,7 +743,7 @@ mod tests {
         }
         drop(tx);
         enregistrer(chemin.clone(), "bus", rx).await.unwrap();
-        let ids: Vec<u32> = Journal::ouvrir_lecture(&chemin)
+        let ids: Vec<u32> = Journal::ouvrir_lecture(du_jour(&chemin))
             .unwrap()
             .lire("bus")
             .unwrap()
@@ -611,7 +751,7 @@ mod tests {
             .map(|e| e.trame.id())
             .collect();
         assert_eq!(ids, (0..600).collect::<Vec<u32>>());
-        effacer(&chemin);
+        effacer(&du_jour(&chemin));
     }
 
     #[tokio::test(start_paused = true)]

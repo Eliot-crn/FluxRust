@@ -26,7 +26,7 @@ cargo test
 cargo run -p fluxrust
 ```
 
-Résultat attendu : les tests passent (30 au total) et le programme affiche `arrêt normal`.
+Résultat attendu : les tests passent (33 au total) et le programme affiche `arrêt normal`.
 
 Contrôles avant de committer :
 
@@ -132,7 +132,7 @@ Après une relance, le module repart sur les messages suivants, sans rattrapage.
 
 Le crate `journal` fournit les briques pour les modules d'enregistrement, de rejeu et d'échange requête/réponse. Tout est local : un fichier SQLite (embarqué, compilé avec le projet grâce à `rusqlite` en mode `bundled`), aucun serveur, aucun port réseau. La compilation demande un compilateur C (`cc`).
 
-- **Enregistrer** : `enregistrer(chemin, "bus", rx)` écrit chaque trame du flux dans la base. Lancer avec `superviser`.
+- **Enregistrer** : `enregistrer(chemin, "bus", rx)` écrit chaque trame du flux dans la base. Lancer avec `superviser`. Un fichier par jour UTC : `chemin` = `donnees/enregistreur.db` donne `donnees/enregistreur-2026-12-19.db` pour le 19 décembre 2026. Une trame est écrite dans le fichier de son propre jour, même si un lot passe minuit.
 - **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. La base doit exister : un chemin inconnu renvoie une erreur, et le rejeu ne crée jamais de fichier. Une pause entre deux trames est plafonnée à 10 s : un saut d'horloge ne bloque pas le rejeu. Les trames sont lues une à une, sans tout charger en mémoire. Une ligne invalide arrête le rejeu après les trames précédentes, avec une erreur.
 - **Handshake** : `handshake(&tx, &mut rx, demande, |t| t.id() == 0x11, délai)` envoie une demande et attend la réponse qui satisfait le prédicat, avec une limite de temps. Créer `rx` juste avant l'appel. Les échanges passent par le flux : un module `enregistrer` abonné au même flux les enregistre aussi. Sous charge, la capacité du canal doit couvrir les trames reçues pendant le délai ; sinon la réponse peut être sautée et l'appel renvoie `Delai` (voir les limites).
 - **Lire** : `Journal::ouvrir(chemin)?` puis `.lire("bus")?` donne les `Enregistrement` (flux, horodatage en µs, trame).
@@ -144,7 +144,7 @@ Exemple, dans `main` :
 // Tous les fichiers de données vivent dans le dossier "donnees" ; chaque module a le sien.
 let dossier = journal::Dossier::ouvrir("donnees").expect("dossier de données");
 let chemin = dossier.fichier("enregistreur").expect("nom de module valide");
-let (tx, _) = canal::<CanFrame>(256);
+let (tx, _) = canal::<CanFrame>(65_536); // ≈ 1 Mo : absorbe une rafale de 65 536 trames
 let pour_enregistrer = tx.clone();
 tokio::join!(
     superviser("enregistrement", move || {
@@ -155,12 +155,16 @@ tokio::join!(
 ```
 
 Limites connues :
-- `enregistrer` n'écrit pas les trames perdues quand le module est trop lent (voir « Échanger des données entre modules »). Une erreur d'écriture fait perdre le lot en cours, signalée dans les logs, sans relancer le module.
+- `enregistrer` n'écrit pas les trames perdues quand le module est trop lent (voir « Échanger des données entre modules »). Elles sont comptées dans `trames_perdues()`, avec les erreurs d'écriture. Une erreur d'écriture fait perdre le lot en cours, signalée dans les logs, sans relancer le module.
+- La capacité du canal fixe la taille de rafale absorbée : avec 256, une rafale de 300 000 trames ne garde que 256 trames (mesuré) ; l'exemple utilise 65 536.
+- L'index `trames_flux` est créé à l'ouverture en écriture : un fichier ancien l'obtient à sa prochaine écriture. Une ouverture en lecture seule ne le crée pas.
 - Les trames sont écrites par lots (jusqu'à 256 par transaction), hors de la tâche async.
 - Un processus qui attend une base occupée par un autre processus patiente jusqu'à 5 s, puis renvoie une erreur.
 - Chaque lot est validé sur disque (`synchronous = FULL`) : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.
 - L'heure de chaque trame est celle à laquelle le module la reçoit, pas celle de l'écriture.
 - Une relance de `rejouer` recommence depuis le début du journal.
+- `rejouer` lit un seul fichier, donc un seul jour. Pour rejouer plusieurs jours, l'appeler une fois par fichier, dans l'ordre.
+- Rien ne supprime les anciens fichiers : un fichier par jour s'accumule. Les supprimer à la main ou par une tâche planifiée.
 
 Chiffres mesurés (poste Linux, valables sur ce poste seulement) :
 - `enregistrer` : ≈ 5 100 trames/s en débit soutenu (1 M de trames en 195 s). Tenu 2 000 trames/s pendant 30 min sans perte. Un bus CAN chargé peut dépasser ce débit.
