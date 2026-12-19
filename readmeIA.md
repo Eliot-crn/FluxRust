@@ -38,9 +38,9 @@ Avant de committer : fmt + clippy + tests doivent passer.
 
 ## 5. Crate `journal` — API
 - `Dossier::ouvrir(racine)` crée le dossier. `dossier.fichier("nom")` → `<racine>/nom.db`. Nom : `[A-Za-z0-9_-]+` seulement, sinon `ErreurJournal::Nom`.
-- `Journal::ouvrir(chemin)` (crée + WAL + table `trames`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire(&mut, flux, &trame)` ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire(&self, flux)` → `Vec<Enregistrement{flux, horodatage_us, trame}>`.
-- `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance.
-- `async fn rejouer(chemin: PathBuf, flux: &'static str, tx: Sender<CanFrame>, facteur: f64) -> Result<(), String>` : rejoue avec les écarts réels / `facteur` ; facteur ≤ 0 ou NaN → `Err` ; base absente → `Err` (ne crée rien) ; charge tout le flux en mémoire.
+- `Journal::ouvrir(chemin)` (crée + WAL + table `trames`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire(&mut, flux, &trame)` ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire(&self, flux)` → `Vec<Enregistrement{flux, horodatage_us, trame}>` ; `lire_par(&self, flux, voir)` (trame par trame, `voir` renvoie `false` pour arrêter).
+- `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture (horodatage = réception) ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance ; `synchronous = FULL`.
+- `async fn rejouer(chemin: PathBuf, flux: &'static str, tx: Sender<CanFrame>, facteur: f64) -> Result<(), String>` : rejoue avec les écarts réels / `facteur` ; pause plafonnée à `ECART_MAX` (10 s) ; facteur ≤ 0 ou NaN → `Err` ; base absente → `Err` (ne crée rien) ; lit trame par trame (pas de chargement complet).
 - `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::{Delai, Fermee}`. Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
 
 ## 6. Recettes
@@ -75,8 +75,8 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journa
 ## 8. Pièges connus
 - `enregistrer` s'abonne dans la fabrique : une relance re-souscrit, les trames entre-temps sont perdues. Les erreurs d'écriture ne relancent pas le module ; une erreur d'ouverture, si.
 - `suivant` saute les pertes (`Lagged`) : ne jamais lire avec `recv()` + `?`.
-- `lire` / `rejouer` chargent tout le flux en RAM (`shortcut` documenté).
-- Un horodatage vient de l'horloge système : un recul de l'horloge peut réduire un écart à 0 (géré), un saut en avant allonge le rejeu.
+- `lire` charge tout le flux en RAM ; `rejouer` lit trame par trame.
+- Un horodatage vient de l'horloge système : un recul de l'horloge peut réduire un écart à 0 (géré), un saut en avant est plafonné à 10 s au rejeu.
 - `Dossier::fichier` ne contrôle pas quel module écrit quel fichier : c'est le système de fichiers qui décide des droits.
 - Tests exécutés ici en root : les refus de droits ne sont pas testés.
 

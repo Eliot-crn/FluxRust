@@ -103,7 +103,7 @@ let suite = suivant(&mut lecteur).await;          // Some(trame), ou None si fer
 
 - Chaque abonné reçoit une copie de chaque message. `CanFrame` est `Copy` et sans allocation, donc la copie est bon marché.
 - L'émetteur ne bloque jamais, même si un abonné est lent.
-- Un abonné trop lent perd ses plus anciens messages. Pour lire, utiliser `suivant` : il écrit la perte dans les logs (`[flux] n messages perdus`), la saute, et le module ne redémarre pas. Ne pas lire avec `recv()` et `?` : une perte ferait tomber le module, le superviseur le relancerait après un délai qui double à chaque perte.
+- Un abonné trop lent perd ses plus anciens messages. Pour lire, utiliser `suivant` : il signale la perte dans les logs (`[flux] n messages perdus depuis le dernier bilan`, au plus une fois par seconde), la saute, et le module ne redémarre pas. Ne pas lire avec `recv()` et `?` : une perte ferait tomber le module, le superviseur le relancerait après un délai qui double à chaque perte.
 - Pas de `Mutex` partagé pour passer des données : utiliser `canal`.
 
 ## Modules à flux
@@ -133,7 +133,7 @@ Après une relance, le module repart sur les messages suivants, sans rattrapage.
 Le crate `journal` fournit les briques pour les modules d'enregistrement, de rejeu et d'échange requête/réponse. Tout est local : un fichier SQLite (embarqué, compilé avec le projet grâce à `rusqlite` en mode `bundled`), aucun serveur, aucun port réseau. La compilation demande un compilateur C (`cc`).
 
 - **Enregistrer** : `enregistrer(chemin, "bus", rx)` écrit chaque trame du flux dans la base. Lancer avec `superviser`.
-- **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. La base doit exister : un chemin inconnu renvoie une erreur, et le rejeu ne crée jamais de fichier.
+- **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. La base doit exister : un chemin inconnu renvoie une erreur, et le rejeu ne crée jamais de fichier. Une pause entre deux trames est plafonnée à 10 s : un saut d'horloge ne bloque pas le rejeu. Les trames sont lues une à une, sans tout charger en mémoire. Une ligne invalide arrête le rejeu après les trames précédentes, avec une erreur.
 - **Handshake** : `handshake(&tx, &mut rx, demande, |t| t.id() == 0x11, délai)` envoie une demande et attend la réponse qui satisfait le prédicat, avec une limite de temps. Créer `rx` juste avant l'appel. Les échanges passent par le flux : un module `enregistrer` abonné au même flux les enregistre aussi.
 - **Lire** : `Journal::ouvrir(chemin)?` puis `.lire("bus")?` donne les `Enregistrement` (flux, horodatage en µs, trame).
 - **Dossier de données** : `Dossier::ouvrir("donnees")` crée le dossier commun ; `dossier.fichier("nom")` donne `donnees/nom.db`, le fichier propre du module. Le nom n'accepte que lettres, chiffres, `-` et `_`. Les droits sont ceux du système de fichiers : si l'utilisateur du programme n'a pas le droit d'écrire dans le fichier, l'erreur remonte au module (et au superviseur), sans contournement.
@@ -158,7 +158,8 @@ Limites connues :
 - `enregistrer` n'écrit pas les trames perdues quand le module est trop lent (voir « Échanger des données entre modules »). Une erreur d'écriture fait perdre le lot en cours, signalée dans les logs, sans relancer le module.
 - Les trames sont écrites par lots (jusqu'à 256 par transaction), hors de la tâche async.
 - Un processus qui attend une base occupée par un autre processus patiente jusqu'à 5 s, puis renvoie une erreur.
-- `rejouer` charge tout le flux en mémoire : à réserver à des journaux de taille raisonnable.
+- Chaque lot est validé sur disque (`synchronous = FULL`) : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.
+- L'heure de chaque trame est celle à laquelle le module la reçoit, pas celle de l'écriture.
 - Une relance de `rejouer` recommence depuis le début du journal.
 
 ## Exemple : un petit moniteur de bus

@@ -1,16 +1,19 @@
 //! Aide pour les modules d'enregistrement, de rejeu et de handshake.
 //! Tout est local : un fichier SQLite, aucun serveur, aucun réseau.
 
-use fluxrust_core::{signaler_pertes, suivant, CanFrame, DriverError};
+use fluxrust_core::{suivant, CanFrame, DriverError};
 use rusqlite::{params, Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast::{self, error::TryRecvError};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
 
 /// Trames écrites en une seule transaction.
 const LOT: usize = 256;
 /// Attente maximale quand un autre processus tient la base.
 const ATTENTE_BASE: Duration = Duration::from_secs(5);
+/// Pause maximale entre deux trames au rejeu : un saut d'horloge ne bloque pas le rejeu.
+const ECART_MAX: Duration = Duration::from_secs(10);
 
 /// Erreur de la base locale.
 #[derive(Debug)]
@@ -97,10 +100,10 @@ impl Journal {
     pub fn ouvrir(chemin: impl AsRef<Path>) -> Result<Self, ErreurJournal> {
         let conn = Connection::open(chemin)?;
         conn.busy_timeout(ATTENTE_BASE)?;
-        // WAL + synchronous NORMAL : écritures rapides, sans attendre chaque fsync.
+        // WAL + synchronous FULL : un lot validé survit à une coupure de courant.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS trames (
                  id INTEGER PRIMARY KEY,
                  flux TEXT NOT NULL,
@@ -129,7 +132,7 @@ impl Journal {
     pub fn ecrire_lot(&mut self, flux: &str, lot: &[(i64, CanFrame)]) -> Result<(), ErreurJournal> {
         let tx = self.conn.transaction()?;
         {
-            let mut insertion = tx.prepare(
+            let mut insertion = tx.prepare_cached(
                 "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
@@ -149,7 +152,22 @@ impl Journal {
 
     /// Toutes les trames du flux `flux`, dans l'ordre d'écriture.
     pub fn lire(&self, flux: &str) -> Result<Vec<Enregistrement>, ErreurJournal> {
-        let mut requete = self.conn.prepare(
+        let mut resultat = Vec::new();
+        self.lire_par(flux, |e| {
+            resultat.push(e);
+            true
+        })?;
+        Ok(resultat)
+    }
+
+    /// Passe les trames du flux une à une, dans l'ordre d'écriture, sans tout charger.
+    /// `voir` renvoie `false` pour arrêter la lecture.
+    pub fn lire_par(
+        &self,
+        flux: &str,
+        mut voir: impl FnMut(Enregistrement) -> bool,
+    ) -> Result<(), ErreurJournal> {
+        let mut requete = self.conn.prepare_cached(
             "SELECT horodatage_us, can_id, etendu, donnees FROM trames
              WHERE flux = ?1 ORDER BY id",
         )?;
@@ -161,36 +179,24 @@ impl Journal {
                 l.get::<_, Vec<u8>>(3)?,
             ))
         })?;
-        let mut resultat = Vec::new();
         for ligne in lignes {
             let (horodatage_us, id, etendu, donnees) = ligne?;
-            resultat.push(Enregistrement {
+            let enregistrement = Enregistrement {
                 flux: flux.to_string(),
                 horodatage_us,
                 trame: CanFrame::new(id, etendu, &donnees).map_err(ErreurJournal::Trame)?,
-            });
+            };
+            if !voir(enregistrement) {
+                break;
+            }
         }
-        Ok(resultat)
+        Ok(())
     }
-}
-
-/// Écrit un lot hors de la tâche async (SQLite est bloquant). Rend la connexion avec le résultat.
-async fn ecrire_en_tache(
-    journal: Journal,
-    flux: &'static str,
-    lot: Vec<(i64, CanFrame)>,
-) -> Result<(Journal, Result<(), ErreurJournal>), String> {
-    tokio::task::spawn_blocking(move || {
-        let mut journal = journal;
-        let resultat = journal.ecrire_lot(flux, &lot);
-        (journal, resultat)
-    })
-    .await
-    .map_err(|e| e.to_string())
 }
 
 /// Module supervisé : écrit chaque trame du flux dans la base, par lots.
 /// S'arrête proprement (`Ok`) quand le flux est fermé.
+/// La lecture continue pendant qu'un lot s'écrit : l'heure d'une trame est celle de sa réception.
 /// Une erreur d'écriture est signalée et le lot perdu ; le module ne redémarre pas pour cela.
 /// Un message perdu (abonné trop lent) n'est pas enregistré : voir `suivant`.
 pub async fn enregistrer(
@@ -198,32 +204,49 @@ pub async fn enregistrer(
     flux: &'static str,
     mut rx: broadcast::Receiver<CanFrame>,
 ) -> Result<(), String> {
-    let mut journal = Journal::ouvrir(&chemin).map_err(|e| e.to_string())?;
-    while let Some(trame) = suivant(&mut rx).await {
-        let mut lot = vec![(maintenant_us(), trame)];
-        // Prend ce qui est déjà en file, sans attendre, pour écrire en une transaction.
-        while lot.len() < LOT {
-            match rx.try_recv() {
-                Ok(t) => lot.push((maintenant_us(), t)),
-                Err(TryRecvError::Lagged(n)) => signaler_pertes(n),
-                Err(_) => break,
-            }
+    let mut journal = Some(Journal::ouvrir(&chemin).map_err(|e| e.to_string())?);
+    let mut lot: Vec<(i64, CanFrame)> = Vec::new();
+    // Une écriture en cours : rend la connexion, le nombre de trames et le résultat.
+    type Ecriture = JoinHandle<(Journal, usize, Result<(), ErreurJournal>)>;
+    let mut ecriture: Option<Ecriture> = None;
+    let mut ouvert = true;
+    loop {
+        // Une seule écriture à la fois (SQLite est bloquant, elle tourne hors de l'async).
+        if ecriture.is_none() && !lot.is_empty() {
+            let j = journal.take().expect("journal présent hors écriture");
+            let a_ecrire = std::mem::take(&mut lot);
+            ecriture = Some(tokio::task::spawn_blocking(move || {
+                let mut j = j;
+                let n = a_ecrire.len();
+                let resultat = j.ecrire_lot(flux, &a_ecrire);
+                (j, n, resultat)
+            }));
         }
-        let n = lot.len();
-        let (j, resultat) = ecrire_en_tache(journal, flux, lot).await?;
-        journal = j;
-        if let Err(e) = resultat {
-            eprintln!("[enregistrement] {flux} : {n} trames perdues : {e}");
+        if ecriture.is_none() && !ouvert {
+            return Ok(());
+        }
+        tokio::select! {
+            fini = async { ecriture.as_mut().expect("écriture en cours").await },
+                if ecriture.is_some() => {
+                ecriture = None;
+                let (j, n, resultat) = fini.map_err(|e| e.to_string())?;
+                journal = Some(j);
+                if let Err(e) = resultat {
+                    eprintln!("[enregistrement] {flux} : {n} trames perdues : {e}");
+                }
+            }
+            trame = suivant(&mut rx), if ouvert && lot.len() < LOT => match trame {
+                Some(t) => lot.push((maintenant_us(), t)),
+                None => ouvert = false,
+            },
         }
     }
-    Ok(())
 }
 
 /// Module supervisé : rejoue le flux enregistré sur `tx`, avec les mêmes écarts de temps.
 /// `facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite. Doit être > 0.
 /// La base doit exister : un chemin inconnu est une erreur, pas un rejeu vide.
 /// Termine après la dernière trame (`Ok`). Une relance recommence depuis le début.
-/// shortcut: tout le flux est chargé en mémoire, à utiliser pour des journaux de taille raisonnable.
 pub async fn rejouer(
     chemin: PathBuf,
     flux: &'static str,
@@ -233,19 +256,28 @@ pub async fn rejouer(
     if facteur.is_nan() || facteur <= 0.0 {
         return Err("facteur de rejeu : doit être > 0".into());
     }
-    let enregistrements = Journal::ouvrir_lecture(&chemin)
-        .and_then(|j| j.lire(flux))
-        .map_err(|e| e.to_string())?;
+    // La lecture se fait trame par trame dans une tâche bloquante : rien n'est chargé en entier.
+    let (envoi, mut recues) = mpsc::channel::<Enregistrement>(LOT);
+    let lecture = tokio::task::spawn_blocking(move || -> Result<(), ErreurJournal> {
+        Journal::ouvrir_lecture(&chemin)?.lire_par(flux, |e| envoi.blocking_send(e).is_ok())
+    });
     let mut precedent: Option<i64> = None;
-    for e in enregistrements {
+    while let Some(e) = recues.recv().await {
         if let Some(p) = precedent {
-            let ecart = (e.horodatage_us - p).max(0) as f64 / facteur;
-            tokio::time::sleep(Duration::from_micros(ecart as u64)).await;
+            let ecart =
+                Duration::from_micros(((e.horodatage_us - p).max(0) as f64 / facteur) as u64)
+                    .min(ECART_MAX);
+            if !ecart.is_zero() {
+                tokio::time::sleep(ecart).await;
+            }
         }
         precedent = Some(e.horodatage_us);
         let _ = tx.send(e.trame);
     }
-    Ok(())
+    lecture
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 /// Échec d'un handshake.
@@ -423,6 +455,58 @@ mod tests {
         drop(tx);
         // Les erreurs sont signalées, mais le module ne tombe pas : il s'arrête à la fermeture.
         assert!(enregistrer(chemin.clone(), "bus", rx).await.is_ok());
+        effacer(&chemin);
+    }
+
+    #[test]
+    fn lire_signale_une_ligne_invalide() {
+        let j = Journal::ouvrir(":memory:").unwrap();
+        // can_id 0x800 : hors plage pour une trame standard, donc refusée à la lecture.
+        j.conn
+            .execute(
+                "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees)
+                 VALUES ('bus', 1, 2048, 0, x'')",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(j.lire("bus"), Err(ErreurJournal::Trame(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enregistrer_ecrit_beaucoup_de_trames_dans_l_ordre() {
+        let chemin = chemin_test("gros");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(1000);
+        for i in 0..600u32 {
+            tx.send(CanFrame::new(i, false, &[]).unwrap()).unwrap();
+        }
+        drop(tx);
+        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
+        let ids: Vec<u32> = Journal::ouvrir_lecture(&chemin)
+            .unwrap()
+            .lire("bus")
+            .unwrap()
+            .iter()
+            .map(|e| e.trame.id())
+            .collect();
+        assert_eq!(ids, (0..600).collect::<Vec<u32>>());
+        effacer(&chemin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_plafonne_un_saut_d_horloge() {
+        let chemin = chemin_test("saut");
+        effacer(&chemin);
+        {
+            let mut j = Journal::ouvrir(&chemin).unwrap();
+            // Une heure de saut d'horloge entre deux trames : le rejeu n'attend que 10 s.
+            j.ecrire_lot("bus", &[(1_000_000, trame(1)), (3_601_000_000, trame(2))])
+                .unwrap();
+        }
+        let (sortie, _lecteur) = canal::<CanFrame>(16);
+        let debut = tokio::time::Instant::now();
+        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        assert_eq!(debut.elapsed(), ECART_MAX);
         effacer(&chemin);
     }
 

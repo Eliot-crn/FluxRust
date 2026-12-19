@@ -82,9 +82,7 @@ pub async fn suivant<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<T> {
     loop {
         match rx.recv().await {
             Ok(message) => return Some(message),
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                eprintln!("[flux] {n} messages perdus");
-            }
+            Err(broadcast::error::RecvError::Lagged(n)) => signaler_pertes(n),
             Err(broadcast::error::RecvError::Closed) => return None,
         }
     }

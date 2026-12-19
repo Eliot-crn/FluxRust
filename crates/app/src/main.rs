@@ -113,39 +113,53 @@ mod tests {
         assert_eq!(lecteur.recv().await, Ok(7));
     }
 
+    /// Lance `superviser` avec un corps qui reçoit son numéro d'appel (1, 2, …).
+    /// Renvoie l'heure de chaque appel.
+    async fn releve_des_appels<F, Fut>(corps: F) -> Vec<Instant>
+    where
+        F: Fn(usize) -> Fut + Clone + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let heures = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let vues = heures.clone();
+        superviser("test", move || {
+            let vues = vues.clone();
+            let corps = corps.clone();
+            async move {
+                let n = {
+                    let mut v = vues.lock().unwrap();
+                    v.push(Instant::now());
+                    v.len()
+                };
+                corps(n).await
+            }
+        })
+        .await;
+        let releve = heures.lock().unwrap().clone();
+        releve
+    }
+
     /// Après une longue marche (plus de 60 s), le prochain incident repart à 100 ms,
     /// même si les échecs précédents avaient fait monter l'attente.
     #[tokio::test(start_paused = true)]
     async fn attente_repart_a_100ms_apres_une_longue_marche() {
-        let journal = Arc::new(Mutex::new(Vec::<Instant>::new()));
-        let appels = journal.clone();
-        superviser("test-reset", move || {
-            let appels = appels.clone();
-            async move {
-                let n = {
-                    let mut v = appels.lock().unwrap();
-                    v.push(Instant::now());
-                    v.len()
-                };
-                let issue: Result<(), String> = match n {
-                    // 3 échecs rapides : l'attente monte jusqu'à 800 ms.
-                    1..=3 => Err("panne rapide".to_string()),
-                    // Une longue marche de 61 s, puis un échec.
-                    4 => {
-                        tokio::time::sleep(Duration::from_secs(61)).await;
-                        Err("panne après 61 s".to_string())
-                    }
-                    _ => Ok(()),
-                };
-                issue
+        let heures = releve_des_appels(|n| async move {
+            match n {
+                // 3 échecs rapides : l'attente monte jusqu'à 800 ms.
+                1..=3 => Err("panne rapide".to_string()),
+                // Une longue marche de 61 s, puis un échec.
+                4 => {
+                    tokio::time::sleep(Duration::from_secs(61)).await;
+                    Err("panne après 61 s".to_string())
+                }
+                _ => Ok(()),
             }
         })
         .await;
-        let t = journal.lock().unwrap();
-        assert_eq!(t.len(), 5);
+        assert_eq!(heures.len(), 5);
         // Entre la fin de l'appel 4 (début + 61 s) et le début de l'appel 5 : 100 ms.
         assert_eq!(
-            t[4] - t[3] - Duration::from_secs(61),
+            heures[4] - heures[3] - Duration::from_secs(61),
             Duration::from_millis(100)
         );
     }
@@ -153,30 +167,18 @@ mod tests {
     /// Les échecs rapides doublent l'attente, puis elle plafonne à 30 s.
     #[tokio::test(start_paused = true)]
     async fn attente_plafonnee_a_30s() {
-        let journal = Arc::new(Mutex::new(Vec::<Instant>::new()));
-        let appels = journal.clone();
-        superviser("test-plafond", move || {
-            let appels = appels.clone();
-            async move {
-                let n = {
-                    let mut v = appels.lock().unwrap();
-                    v.push(Instant::now());
-                    v.len()
-                };
-                let issue: Result<(), String> = if n <= 11 {
-                    Err("panne rapide".to_string())
-                } else {
-                    Ok(())
-                };
-                issue
+        let heures = releve_des_appels(|n| async move {
+            if n <= 11 {
+                Err("panne rapide".to_string())
+            } else {
+                Ok(())
             }
         })
         .await;
-        let t = journal.lock().unwrap();
-        assert_eq!(t.len(), 12);
+        assert_eq!(heures.len(), 12);
         // Attentes : 100, 200, 400… ms ; après l'appel 9 : 25,6 s ; ensuite plafond à 30 s.
-        assert_eq!(t[9] - t[8], Duration::from_millis(25_600));
-        assert_eq!(t[10] - t[9], Duration::from_secs(30));
-        assert_eq!(t[11] - t[10], Duration::from_secs(30));
+        assert_eq!(heures[9] - heures[8], Duration::from_millis(25_600));
+        assert_eq!(heures[10] - heures[9], Duration::from_secs(30));
+        assert_eq!(heures[11] - heures[10], Duration::from_secs(30));
     }
 }
