@@ -26,7 +26,7 @@ cargo test
 cargo run -p fluxrust
 ```
 
-Résultat attendu : les tests passent (33 au total) et le programme affiche `arrêt normal`.
+Résultat attendu : les tests passent (36 au total) et le programme affiche `arrêt normal`.
 
 Contrôles avant de committer :
 
@@ -133,9 +133,9 @@ Après une relance, le module repart sur les messages suivants, sans rattrapage.
 Le crate `journal` fournit les briques pour les modules d'enregistrement, de rejeu et d'échange requête/réponse. Tout est local : un fichier SQLite (embarqué, compilé avec le projet grâce à `rusqlite` en mode `bundled`), aucun serveur, aucun port réseau. La compilation demande un compilateur C (`cc`).
 
 - **Enregistrer** : `enregistrer(chemin, "bus", rx)` écrit chaque trame du flux dans la base. Lancer avec `superviser`. Un fichier par jour UTC : `chemin` = `donnees/enregistreur.db` donne `donnees/enregistreur-2026-12-19.db` pour le 19 décembre 2026. Une trame est écrite dans le fichier de son propre jour, même si un lot passe minuit.
-- **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. La base doit exister : un chemin inconnu renvoie une erreur, et le rejeu ne crée jamais de fichier. Une pause entre deux trames est plafonnée à 10 s : un saut d'horloge ne bloque pas le rejeu. Les trames sont lues une à une, sans tout charger en mémoire. Une ligne invalide arrête le rejeu après les trames précédentes, avec une erreur.
+- **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. `chemin` est la base sans date (`donnees/enregistreur.db`) : le rejeu lit tous ses fichiers du jour, dans l'ordre. Aucun fichier : une erreur, et le rejeu ne crée jamais de fichier. Une pause entre deux trames est plafonnée à 10 s : un saut d'horloge ne bloque pas le rejeu. Les trames sont lues une à une, sans tout charger en mémoire. Une ligne invalide arrête le rejeu après les trames précédentes, avec une erreur.
 - **Handshake** : `handshake(&tx, &mut rx, demande, |t| t.id() == 0x11, délai)` envoie une demande et attend la réponse qui satisfait le prédicat, avec une limite de temps. Créer `rx` juste avant l'appel. Les échanges passent par le flux : un module `enregistrer` abonné au même flux les enregistre aussi. Sous charge, la capacité du canal doit couvrir les trames reçues pendant le délai ; sinon la réponse peut être sautée et l'appel renvoie `Delai` (voir les limites).
-- **Lire** : `Journal::ouvrir(chemin)?` puis `.lire("bus")?` donne les `Enregistrement` (flux, horodatage en µs, trame).
+- **Lire** : `Journal::ouvrir_lecture(fichier)?.lire_par("bus", |e| { ...; true })?` passe les `Enregistrement` (flux, horodatage en µs, trame) un à un. Le fichier est un fichier du jour, par exemple `donnees/enregistreur-2026-12-19.db`.
 - **Dossier de données** : `Dossier::ouvrir("donnees")` crée le dossier commun ; `dossier.fichier("nom")` donne `donnees/nom.db`, le fichier propre du module. Le nom n'accepte que lettres, chiffres, `-` et `_`. Les droits sont ceux du système de fichiers : si l'utilisateur du programme n'a pas le droit d'écrire dans le fichier, l'erreur remonte au module (et au superviseur), sans contournement.
 
 Exemple, dans `main` :
@@ -163,7 +163,7 @@ Limites connues :
 - Chaque lot est validé sur disque (`synchronous = FULL`) : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.
 - L'heure de chaque trame est celle à laquelle le module la reçoit, pas celle de l'écriture.
 - Une relance de `rejouer` recommence depuis le début du journal.
-- `rejouer` lit un seul fichier, donc un seul jour. Pour rejouer plusieurs jours, l'appeler une fois par fichier, dans l'ordre.
+- Après un arrêt par `Ctrl+C`, les dernières trames peuvent rester dans le fichier annexe `-wal`. Pour copier un enregistrement, copier ensemble `.db`, `-wal` et `-shm`. Le prochain démarrage du module les fusionne dans le `.db`. Un arrêt propre n'existe pas encore.
 - Rien ne supprime les anciens fichiers : un fichier par jour s'accumule. Les supprimer à la main ou par une tâche planifiée.
 
 Chiffres mesurés (poste Linux, valables sur ce poste seulement) :
@@ -312,7 +312,7 @@ async fn main() {
 cargo run -p fluxrust
 ```
 
-Le programme affiche `50 trames reçues`, `100 trames reçues`, et ainsi de suite, environ une ligne toutes les 0,5 s. Il tourne jusqu'à `Ctrl+C`. Pendant ce temps, le fichier `donnees/enregistreur.db` se remplit : chaque trame du flux `bus` y est enregistrée.
+Le programme affiche `50 trames reçues`, `100 trames reçues`, et ainsi de suite, environ une ligne toutes les 0,5 s. Il tourne jusqu'à `Ctrl+C`. Pendant ce temps, les fichiers `donnees/enregistreur-AAAA-MM-JJ.db` (un par jour UTC) se remplissent : chaque trame du flux `bus` y est enregistrée.
 
 **Pour aller plus loin** : remplacer `Faux` par un pilote qui lit un vrai bus (voir « Ajouter un pilote CAN »), et ajouter un module qui réagit à certaines trames en s'abonnant au même flux avec `tx.subscribe()`.
 

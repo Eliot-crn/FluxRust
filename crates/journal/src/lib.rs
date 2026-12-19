@@ -144,11 +144,6 @@ impl Journal {
         Ok(Self { conn })
     }
 
-    /// Ajoute une trame au flux `flux`, horodatée maintenant.
-    pub fn ecrire(&mut self, flux: &str, trame: &CanFrame) -> Result<(), ErreurJournal> {
-        self.ecrire_lot(flux, &[(maintenant_us(), *trame)])
-    }
-
     /// Ajoute un lot de trames (horodatage en µs, trame) en une seule transaction.
     pub fn ecrire_lot(&mut self, flux: &str, lot: &[(i64, CanFrame)]) -> Result<(), ErreurJournal> {
         let tx = self.conn.transaction()?;
@@ -169,16 +164,6 @@ impl Journal {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    /// Toutes les trames du flux `flux`, dans l'ordre d'écriture.
-    pub fn lire(&self, flux: &str) -> Result<Vec<Enregistrement>, ErreurJournal> {
-        let mut resultat = Vec::new();
-        self.lire_par(flux, |e| {
-            resultat.push(e);
-            true
-        })?;
-        Ok(resultat)
     }
 
     /// Passe les trames du flux une à une, dans l'ordre d'écriture, sans tout charger.
@@ -256,12 +241,13 @@ fn finir(j: Journal) -> Result<(), ErreurJournal> {
 }
 
 /// Écrit `lot` dans le fichier de chaque jour (UTC). Un lot qui passe minuit est coupé en deux.
-/// Ouvre le fichier du jour au besoin et referme le précédent.
+/// Ouvre le fichier du jour au besoin et referme le précédent. `ecrites` compte les trames validées.
 fn ecrire_par_jour(
     base: &Path,
     flux: &str,
     courant: &mut Option<Ouvert>,
     lot: &[(i64, CanFrame)],
+    ecrites: &mut usize,
 ) -> Result<(), ErreurJournal> {
     let mut debut = 0;
     while debut < lot.len() {
@@ -279,6 +265,7 @@ fn ecrire_par_jour(
         }
         if let Some((_, j)) = courant.as_mut() {
             j.ecrire_lot(flux, &lot[debut..fin])?;
+            *ecrites += fin - debut;
         }
         debut = fin;
     }
@@ -297,12 +284,21 @@ pub async fn enregistrer(
     mut rx: broadcast::Receiver<CanFrame>,
 ) -> Result<(), String> {
     let aujourdhui = jour_de(maintenant_us());
-    let mut journal: Option<Ouvert> = Some((
-        aujourdhui,
-        Journal::ouvrir(fichier_du_jour(&chemin, aujourdhui)).map_err(|e| e.to_string())?,
-    ));
+    // Ouverture hors du thread async : SQLite peut attendre 5 s un autre processus.
+    // Le point de contrôle fusionne les trames restées dans le fichier annexe après un arrêt brutal (Ctrl+C).
+    let base = chemin.clone();
+    let mut journal: Option<Ouvert> = Some(
+        tokio::task::spawn_blocking(move || -> Result<Ouvert, ErreurJournal> {
+            let j = Journal::ouvrir(fichier_du_jour(&base, aujourdhui))?;
+            j.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok((aujourdhui, j))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?,
+    );
     let mut lot: Vec<(i64, CanFrame)> = Vec::new();
-    // Une écriture en cours : rend le fichier ouvert, le nombre de trames et le résultat.
+    // Une écriture en cours : rend le fichier ouvert, le nombre de trames perdues et le résultat.
     type Ecriture = JoinHandle<(Option<Ouvert>, usize, Result<(), ErreurJournal>)>;
     let mut ecriture: Option<Ecriture> = None;
     let mut ouvert = true;
@@ -313,9 +309,10 @@ pub async fn enregistrer(
             let mut courant = journal.take();
             let base = chemin.clone();
             ecriture = Some(tokio::task::spawn_blocking(move || {
-                let n = a_ecrire.len();
-                let resultat = ecrire_par_jour(&base, flux, &mut courant, &a_ecrire);
-                (courant, n, resultat)
+                let mut ecrites = 0;
+                let resultat = ecrire_par_jour(&base, flux, &mut courant, &a_ecrire, &mut ecrites);
+                // Seules les trames non écrites sont perdues (un lot qui passe minuit peut être écrit en partie).
+                (courant, a_ecrire.len() - ecrites, resultat)
             }));
         }
         if ecriture.is_none() && !ouvert {
@@ -339,11 +336,11 @@ pub async fn enregistrer(
             },
                 if ecriture.is_some() => {
                 ecriture = None;
-                let (j, n, resultat) = fini.map_err(|e| e.to_string())?;
+                let (j, perdues, resultat) = fini.map_err(|e| e.to_string())?;
                 journal = j;
                 if let Err(e) = resultat {
-                    TRAMES_PERDUES.fetch_add(n as u64, Ordering::Relaxed);
-                    eprintln!("[enregistrement] {flux} : {n} trames perdues : {e}");
+                    TRAMES_PERDUES.fetch_add(perdues as u64, Ordering::Relaxed);
+                    eprintln!("[enregistrement] {flux} : {perdues} trames perdues : {e}");
                 }
             }
             trame = suivant_avec(&mut rx, |n| {
@@ -357,9 +354,49 @@ pub async fn enregistrer(
     }
 }
 
+/// Fichiers du jour `<nom>-AAAA-MM-JJ.db` de `base`, du plus ancien au plus récent.
+/// Aucun fichier : erreur, pour qu'un chemin inconnu ne donne pas un rejeu vide.
+fn fichiers_du_flux(base: &Path) -> Result<Vec<PathBuf>, ErreurJournal> {
+    let prefixe = format!(
+        "{}-",
+        base.file_stem().unwrap_or_default().to_string_lossy()
+    );
+    let dossier = match base.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut fichiers = Vec::new();
+    for entree in std::fs::read_dir(dossier).map_err(ErreurJournal::Dossier)? {
+        let chemin = entree.map_err(ErreurJournal::Dossier)?.path();
+        let jour = chemin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(prefixe.as_str()))
+            .and_then(|n| n.strip_suffix(".db"));
+        let date_valide = |d: &str| {
+            d.len() == 10
+                && d.bytes().enumerate().all(|(i, b)| match i {
+                    4 | 7 => b == b'-',
+                    _ => b.is_ascii_digit(),
+                })
+        };
+        if matches!(jour, Some(d) if date_valide(d)) {
+            fichiers.push(chemin);
+        }
+    }
+    if fichiers.is_empty() {
+        let absent = std::io::Error::new(std::io::ErrorKind::NotFound, "aucun fichier du jour");
+        return Err(ErreurJournal::Dossier(absent));
+    }
+    fichiers.sort();
+    Ok(fichiers)
+}
+
 /// Module supervisé : rejoue le flux enregistré sur `tx`, avec les mêmes écarts de temps.
+/// `chemin` est la base sans date (`donnees/enregistreur.db`) : tous ses fichiers du jour sont lus
+/// dans l'ordre, un trou entre deux jours compris.
 /// `facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite. Doit être > 0.
-/// La base doit exister : un chemin inconnu est une erreur, pas un rejeu vide.
+/// Aucun fichier : erreur, rien n'est créé.
 /// Termine après la dernière trame (`Ok`), ou tout de suite si plus personne n'écoute `tx`.
 /// Une relance recommence depuis le début.
 pub async fn rejouer(
@@ -374,7 +411,14 @@ pub async fn rejouer(
     // La lecture se fait trame par trame dans une tâche bloquante : rien n'est chargé en entier.
     let (envoi, mut recues) = mpsc::channel::<Enregistrement>(LOT);
     let lecture = tokio::task::spawn_blocking(move || -> Result<(), ErreurJournal> {
-        Journal::ouvrir_lecture(&chemin)?.lire_par(flux, |e| envoi.blocking_send(e).is_ok())
+        for fichier in fichiers_du_flux(&chemin)? {
+            if envoi.is_closed() {
+                break;
+            }
+            Journal::ouvrir_lecture(&fichier)?
+                .lire_par(flux, |e| envoi.blocking_send(e).is_ok())?;
+        }
+        Ok(())
     });
     let mut precedent: Option<i64> = None;
     while let Some(e) = recues.recv().await {
@@ -459,19 +503,38 @@ mod tests {
         CanFrame::new(0x123, false, &[octet]).unwrap()
     }
 
-    fn chemin_test(nom: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("journal-test-{}-{nom}.db", std::process::id()))
+    /// Aides des tests seulement : l'API publique passe par `ecrire_lot` et `lire_par`.
+    impl Journal {
+        fn ecrire(&mut self, flux: &str, trame: &CanFrame) -> Result<(), ErreurJournal> {
+            self.ecrire_lot(flux, &[(maintenant_us(), *trame)])
+        }
+
+        fn lire(&self, flux: &str) -> Result<Vec<Enregistrement>, ErreurJournal> {
+            let mut resultat = Vec::new();
+            self.lire_par(flux, |e| {
+                resultat.push(e);
+                true
+            })?;
+            Ok(resultat)
+        }
     }
 
-    fn effacer(chemin: &Path) {
-        let _ = std::fs::remove_file(chemin);
-        let _ = std::fs::remove_file(chemin.with_extension("db-wal"));
-        let _ = std::fs::remove_file(chemin.with_extension("db-shm"));
+    fn chemin_test(nom: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("journal-test-{}-{nom}.db", std::process::id()))
     }
 
     /// Fichier du jour d'aujourd'hui, celui qu'`enregistrer` écrit pour `chemin`.
     fn du_jour(chemin: &Path) -> PathBuf {
         fichier_du_jour(chemin, jour_de(maintenant_us()))
+    }
+
+    /// Efface `chemin` et le fichier du jour d'aujourd'hui, avec leurs fichiers annexes.
+    fn effacer(chemin: &Path) {
+        for c in [chemin.to_path_buf(), du_jour(chemin)] {
+            let _ = std::fs::remove_file(&c);
+            let _ = std::fs::remove_file(c.with_extension("db-wal"));
+            let _ = std::fs::remove_file(c.with_extension("db-shm"));
+        }
     }
 
     #[test]
@@ -525,7 +588,7 @@ mod tests {
         enregistrer(chemin.clone(), "bus", rx).await.unwrap();
 
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
-        rejouer(du_jour(&chemin), "bus", sortie, 1.0).await.unwrap();
+        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
         assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(2)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(3)));
@@ -537,7 +600,7 @@ mod tests {
         let chemin = chemin_test("ecarts");
         effacer(&chemin);
         {
-            let mut j = Journal::ouvrir(&chemin).unwrap();
+            let mut j = Journal::ouvrir(du_jour(&chemin)).unwrap();
             // 400 ms entre les deux trames ; facteur 2 : 200 ms de pause attendue.
             j.ecrire_lot("bus", &[(1_000_000, trame(1)), (1_400_000, trame(2))])
                 .unwrap();
@@ -620,6 +683,64 @@ mod tests {
         effacer(&du_jour(&chemin));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rejouer_lit_tous_les_jours_dans_l_ordre() {
+        let chemin = chemin_test("deux-jours");
+        effacer(&chemin);
+        for (jour, octet) in [(0i64, 1u8), (1, 2)] {
+            let mut j = Journal::ouvrir(fichier_du_jour(&chemin, jour)).unwrap();
+            j.ecrire_lot("bus", &[(jour * 86_400_000_000 + 1_000, trame(octet))])
+                .unwrap();
+        }
+        let (sortie, mut lecteur) = canal::<CanFrame>(16);
+        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(2)));
+        effacer(&chemin);
+        effacer(&fichier_du_jour(&chemin, 0));
+        effacer(&fichier_du_jour(&chemin, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_s_arrete_sur_une_ligne_invalide() {
+        let chemin = chemin_test("ligne-invalide");
+        effacer(&chemin);
+        // Valide, invalide, valide : la troisième trame ne doit jamais partir.
+        let mut j = Journal::ouvrir(du_jour(&chemin)).unwrap();
+        j.ecrire_lot("bus", &[(1_000, trame(1))]).unwrap();
+        // can_id 2048 : hors plage pour une trame standard, donc refusée à la lecture.
+        j.conn
+            .execute(
+                "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees)
+                 VALUES ('bus', 2000, 2048, 0, x'')",
+                [],
+            )
+            .unwrap();
+        j.ecrire_lot("bus", &[(3_000, trame(3))]).unwrap();
+        drop(j);
+        let (sortie, mut lecteur) = canal::<CanFrame>(16);
+        assert!(rejouer(chemin.clone(), "bus", sortie, 1.0).await.is_err());
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
+        assert_eq!(suivant(&mut lecteur).await, None);
+        effacer(&chemin);
+    }
+
+    #[test]
+    fn ecriture_compte_seulement_les_trames_non_ecrites() {
+        let base = chemin_test("compte-minuit");
+        for jour in [0, 1] {
+            effacer(&fichier_du_jour(&base, jour));
+        }
+        // Le fichier du lendemain est un dossier : son ouverture échoue après l'écriture de la veille.
+        std::fs::create_dir_all(fichier_du_jour(&base, 1)).unwrap();
+        let lot = [(1_000i64, trame(1)), (86_400_000_000, trame(2))];
+        let (mut courant, mut ecrites) = (None, 0);
+        assert!(ecrire_par_jour(&base, "bus", &mut courant, &lot, &mut ecrites).is_err());
+        assert_eq!(ecrites, 1);
+        let _ = std::fs::remove_dir(fichier_du_jour(&base, 1));
+        effacer(&fichier_du_jour(&base, 0));
+    }
+
     #[test]
     fn date_du_jour_suit_le_calendrier() {
         assert_eq!(date_du_jour(0), (1970, 1, 1));
@@ -637,7 +758,7 @@ mod tests {
         // 1 µs avant minuit UTC, puis minuit : deux jours différents.
         let lot = [(86_399_999_999i64, trame(1)), (86_400_000_000, trame(2))];
         let mut courant = None;
-        ecrire_par_jour(&base, "bus", &mut courant, &lot).unwrap();
+        ecrire_par_jour(&base, "bus", &mut courant, &lot, &mut 0).unwrap();
         drop(courant);
         for (jour, attendue) in [(0, trame(1)), (1, trame(2))] {
             let lus = Journal::ouvrir_lecture(fichier_du_jour(&base, jour))
@@ -683,7 +804,7 @@ mod tests {
         let chemin = chemin_test("sans-lecteur");
         effacer(&chemin);
         {
-            let mut j = Journal::ouvrir(&chemin).unwrap();
+            let mut j = Journal::ouvrir(du_jour(&chemin)).unwrap();
             // Deux secondes entre les trames : sans arrêt, le rejeu attendrait avant la seconde.
             j.ecrire_lot("bus", &[(1_000_000, trame(1)), (3_000_000, trame(2))])
                 .unwrap();
@@ -701,7 +822,7 @@ mod tests {
         let chemin = chemin_test("lecteur-parti");
         effacer(&chemin);
         {
-            let mut j = Journal::ouvrir(&chemin).unwrap();
+            let mut j = Journal::ouvrir(du_jour(&chemin)).unwrap();
             // Plus de trames que la file du rejeu (LOT) : sans fermeture de la file, la lecture reste bloquée.
             let lot: Vec<(i64, CanFrame)> =
                 (0..1_000i64).map(|i| (1_000_000 + i, trame(1))).collect();
@@ -759,7 +880,7 @@ mod tests {
         let chemin = chemin_test("saut");
         effacer(&chemin);
         {
-            let mut j = Journal::ouvrir(&chemin).unwrap();
+            let mut j = Journal::ouvrir(du_jour(&chemin)).unwrap();
             // Une heure de saut d'horloge entre deux trames : le rejeu n'attend que 10 s.
             j.ecrire_lot("bus", &[(1_000_000, trame(1)), (3_601_000_000, trame(2))])
                 .unwrap();
