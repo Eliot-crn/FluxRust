@@ -1,6 +1,7 @@
 //! Types et contrats partagés. Aucun module métier ni pilote n'est ici.
 
-use async_trait::async_trait;
+use std::future::Future;
+use tokio::sync::broadcast;
 
 /// Erreur d'un pilote. Renvoyée en `Result`, jamais en `panic!`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,11 +27,13 @@ impl std::fmt::Display for DriverError {
 impl std::error::Error for DriverError {}
 
 /// Trame CAN validée. Construire uniquement via [`CanFrame::new`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Copy` et sans allocation : une trame se copie à peu de frais entre modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanFrame {
     id: u32,
     extended: bool,
-    data: Vec<u8>,
+    len: u8,
+    data: [u8; 8],
 }
 
 impl CanFrame {
@@ -43,10 +46,13 @@ impl CanFrame {
         if data.len() > 8 {
             return Err(DriverError::Invalid("plus de 8 octets (CAN classique)"));
         }
+        let mut contenu = [0u8; 8];
+        contenu[..data.len()].copy_from_slice(data);
         Ok(Self {
             id,
             extended,
-            data: data.to_vec(),
+            len: data.len() as u8,
+            data: contenu,
         })
     }
 
@@ -57,17 +63,40 @@ impl CanFrame {
         self.extended
     }
     pub fn data(&self) -> &[u8] {
-        &self.data
+        &self.data[..self.len as usize]
     }
 }
 
-/// Contrat que chaque pilote CAN implémente.
-#[async_trait]
+/// Crée un flux entre modules. `tx.send(m)` publie sans attendre ; `rx` (ou `tx.subscribe()`)
+/// reçoit une copie de chaque message. Un abonné trop lent perd ses plus anciens messages :
+/// `suivant` les compte et les saute.
+/// `capacite` : messages gardés par abonné. Doit être ≥ 1.
+pub fn canal<T: Clone>(capacite: usize) -> (broadcast::Sender<T>, broadcast::Receiver<T>) {
+    assert!(capacite >= 1, "capacité du flux : au moins 1");
+    broadcast::channel(capacite)
+}
+
+/// Prochain message d'un abonné. Les pertes (`Lagged`) sont signalées dans les logs puis sautées :
+/// un module ne doit pas redémarrer pour une perte. `None` quand le flux est fermé.
+pub async fn suivant<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<T> {
+    loop {
+        match rx.recv().await {
+            Ok(message) => return Some(message),
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                eprintln!("[flux] {n} messages perdus");
+            }
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+/// Contrat que chaque pilote CAN implémente. Dans l'impl, écrire `async fn` :
+/// le futur renvoyé doit être `Send`.
 pub trait CanDriver: Send {
-    async fn open(&mut self, bus: &str) -> Result<(), DriverError>;
-    async fn send(&mut self, frame: CanFrame) -> Result<(), DriverError>;
-    async fn recv(&mut self) -> Result<CanFrame, DriverError>;
-    async fn close(&mut self);
+    fn open(&mut self, bus: &str) -> impl Future<Output = Result<(), DriverError>> + Send;
+    fn send(&mut self, frame: CanFrame) -> impl Future<Output = Result<(), DriverError>> + Send;
+    fn recv(&mut self) -> impl Future<Output = Result<CanFrame, DriverError>> + Send;
+    fn close(&mut self) -> impl Future<Output = ()> + Send;
 }
 
 #[cfg(test)]
@@ -82,5 +111,50 @@ mod tests {
         assert!(CanFrame::new(0x2000_0000, true, &[]).is_err());
         assert!(CanFrame::new(0x1, false, &[0; 9]).is_err());
         assert!(CanFrame::new(0x1, false, &[0; 8]).is_ok());
+    }
+
+    #[test]
+    fn trame_renvoie_les_octets_donnes() {
+        let trame = CanFrame::new(0x123, false, &[1, 2, 3]).unwrap();
+        assert_eq!(trame.data(), &[1, 2, 3]);
+        assert_eq!(CanFrame::new(0x1, false, &[]).unwrap().data(), &[] as &[u8]);
+    }
+
+    #[test]
+    #[should_panic(expected = "au moins 1")]
+    fn canal_refuse_capacite_nulle() {
+        let _ = canal::<u32>(0);
+    }
+
+    #[tokio::test]
+    async fn canal_ne_bloque_pas_et_signale_les_pertes() {
+        let (tx, mut lent) = canal(2);
+        let mut rapide = tx.subscribe();
+        // Publier plus que la capacité ne doit jamais bloquer : 5 messages, capacité 2.
+        for i in 0..5u32 {
+            assert!(tx.send(i).is_ok());
+        }
+        assert_eq!(
+            lent.recv().await,
+            Err(broadcast::error::RecvError::Lagged(3))
+        );
+        assert_eq!(lent.recv().await, Ok(3));
+        assert_eq!(
+            rapide.recv().await,
+            Err(broadcast::error::RecvError::Lagged(3))
+        );
+        assert_eq!(rapide.recv().await, Ok(3));
+    }
+
+    #[tokio::test]
+    async fn suivant_saute_les_pertes_puis_signale_la_fermeture() {
+        let (tx, mut lent) = canal(2);
+        for i in 0..5u32 {
+            let _ = tx.send(i);
+        }
+        assert_eq!(suivant(&mut lent).await, Some(3));
+        assert_eq!(suivant(&mut lent).await, Some(4));
+        drop(tx);
+        assert_eq!(suivant(&mut lent).await, None);
     }
 }
