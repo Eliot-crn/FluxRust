@@ -79,9 +79,18 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journa
 - Un horodatage vient de l'horloge système : un recul de l'horloge peut réduire un écart à 0 (géré), un saut en avant est plafonné à 10 s au rejeu.
 - `Dossier::fichier` ne contrôle pas quel module écrit quel fichier : c'est le système de fichiers qui décide des droits.
 - Tests exécutés ici en root : les refus de droits ne sont pas testés.
+- Pilote SocketCAN (banc) sans `SO_RCVBUF` : 6 à 24 % de trames perdues sur `vcan0`, même à 10 Mbit/s. Un plafond de débit seul ne suffit pas. Avec `SO_RCVBUF` 4 Mio : 0 perte (détail §11).
 
 ## 9. Non fait / hors périmètre actuel
 Pilote CAN réel · configuration depuis fichier · arrêt propre sur Ctrl+C · mesure de débit sous charge · chiffrement des données enregistrées.
 
 ## 10. Historique utile
 Audit fait (10 points) et corrigés : `/donnees` ignoré ; enregistrement par lots en transaction ; `busy_timeout` 5 s ; rejeu en lecture seule ; `signaler_pertes` ; handshake écho ; tests ajoutés.
+Pertes de trames sur vcan : réglées dans le pilote du banc par `SO_RCVBUF` 4 Mio ; le test de charge plafonne l'émission à 10 Mbit/s. Valeurs dans §11 et dans README « Valeurs testées ».
+
+## 11. Valeurs testées (vcan0, un seul poste)
+- Charge, trames de 1 octet, vitesse maximale, 50 000 trames : défaut noyau 0 à 24 % perdues (4 lancements) ; `SO_RCVBUF` 4 Mio 0 perte (8/8).
+- Charge, trames de 8 octets, plafond 10 Mbit/s : défaut noyau 6 à 15 % perdues (5/5) ; `SO_RCVBUF` 4 Mio 0 perte (5/5), émission en 556 ms (555 ms attendues).
+- Aller-retour standard et étendu OK ; bus silencieux respecte le délai ; enregistrer puis rejouer : 2 000 sur 2 000, même ordre.
+- Panne : `Disconnected` après 7,04 s (mesure du 19/12, non relancée ; une mesure antérieure donnait 3,8 s, non expliqué).
+- `rmem_default` 212 992 octets, `rmem_max` 4 194 304 octets sur ce poste. Les chiffres ne valent pas pour un bus réel.

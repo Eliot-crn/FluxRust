@@ -173,6 +173,30 @@ Chiffres mesurés (poste Linux, valables sur ce poste seulement) :
 - `rejouer` : ≈ 0,6 M trames/s ; hausse de mémoire de 2 Mo pour 1 M de lignes.
 - Handshake : capacité 8 192 avec 2 000 échanges simultanés, aucun échec. Capacité 16 : 72 % de `Delai`.
 
+## Valeurs testées
+
+Mesures sur `vcan0`, bus CAN virtuel du noyau Linux, sur un seul poste (Arch Linux, noyau 7.x, `rmem_default` 212 992 octets, `rmem_max` 4 194 304 octets). Elles valent pour ce poste seulement. Le banc de test est hors de ce dépôt (`FluxRust_tests_limites/banc`). Les tests dépendent du matériel, donc ne pas comparer ces chiffres à un bus réel sans les refaire.
+
+| Test | Réglage | Résultat mesuré |
+|---|---|---|
+| Aller-retour standard et étendu | — | OK |
+| Bus silencieux | délai de `recv` | le délai est respecté |
+| Charge : 50 000 trames de 1 octet, vitesse maximale | `SO_RCVBUF` par défaut | 48 895, 50 000, 37 885 et 47 932 reçues selon le lancement : 0 à 24 % perdues (4 lancements) |
+| Charge : 50 000 trames de 1 octet, vitesse maximale | `SO_RCVBUF` 4 Mio | 50 000 sur 50 000, 0 perte (8 lancements sur 8) |
+| Charge : 50 000 trames de 8 octets, plafond 10 Mbit/s | `SO_RCVBUF` par défaut | 42 579, 44 693, 43 853, 46 858 et 45 420 reçues : 6 à 15 % perdues (5 lancements). Le plafond seul ne suffit pas |
+| Charge : 50 000 trames de 8 octets, plafond 10 Mbit/s | `SO_RCVBUF` 4 Mio | 50 000 sur 50 000, 0 perte (5 lancements sur 5). Émission en 556 ms, contre 555 ms attendues à 10 Mbit/s |
+| Enregistrer puis rejouer sur le bus réel | `SO_RCVBUF` 4 Mio | 2 000 enregistrées sur 2 000, 2 000 rejouées sur 2 000, même ordre |
+| Panne du bus (interface coupée) | délai de vérification 200 ms | `Disconnected` détecté après 7,04 s (mesure du 19/12). Une mesure antérieure donnait 3,8 s : la différence n'est pas expliquée |
+
+Reproduire (`vcan0` demande les droits root pour sa création, pas pour le test) :
+
+```
+sudo sh banc/scripts/vcan_up.sh
+cargo test --release --test pilote_vcan -- --ignored --test-threads=1
+```
+
+Le test de panne coupe l'interface avec `sudo` et n'est pas lancé par la commande ci-dessus.
+
 ## Exemple : un petit moniteur de bus
 
 Cet exemple construit un logiciel complet avec le dépôt. Un module lit un pilote factice et publie chaque trame sur un flux. Un second module lit le flux et affiche le nombre de trames reçues. Les deux sont supervisés : si l'un tombe, il redémarre sans toucher à l'autre. Le pilote factice est remplaçable plus tard par un vrai pilote CAN.
@@ -318,7 +342,7 @@ Projet open source sous licence [MIT](LICENSE).
 3. Valider les trames avec `CanFrame::new` avant de les envoyer. Cette fonction refuse les ID hors plage (11 bits en standard, 29 bits en étendu) et les données de plus de 8 octets.
 4. Renvoyer les erreurs en `Result<_, DriverError>`. Ne pas utiliser `panic!` pour une erreur de bus.
 5. Renvoyer `DriverError::Disconnected` quand le bus tombe. Le noyau ne signale pas une interface CAN passée à l'état down à une socket brute en lecture : `recv` reste bloqué. Vérifier l'état de l'interface (`IFF_UP`) pendant les attentes. Mesuré sur `vcan0` : coupure détectée en 3,8 s, reconnexion correcte.
-6. Une file de réception du noyau peut déborder en rafale. Mesuré sur `vcan0` : 79 trames perdues sur 2 000 rejouées à vitesse maximale, sans erreur signalée. À vitesse réelle, aucune perte sur 12 essais. Augmenter `SO_RCVBUF`, ou limiter le débit d'émission.
+6. Une file de réception du noyau peut déborder, sans erreur signalée. Mesuré sur `vcan0` : sans réglage, de 0 à 24 % des trames perdues à vitesse maximale, et de 6 à 15 % à 10 Mbit/s (voir « Valeurs testées »). Limiter le débit ne suffit pas. Avec `SO_RCVBUF` à 4 Mio, aucune perte dans les deux cas. Le noyau plafonne `SO_RCVBUF` à `net.core.rmem_max` (4 Mio sur le poste de test). Le pilote du banc fixe la valeur à l'ouverture (`banc/src/socketcan.rs`).
 
 ## Règles à respecter
 
