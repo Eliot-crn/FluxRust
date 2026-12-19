@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/app"]
+members = ["crates/core", "crates/app", "crates/journal"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,3 +10,5 @@ rust-version = "1.75"
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 fluxrust-core = { path = "crates/core" }
+# bundled : SQLite compilé avec le projet, fichier local, aucun serveur.
+rusqlite = { version = "0.32", features = ["bundled"] }

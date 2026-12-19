@@ -90,6 +90,28 @@ pub async fn suivant<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<T> {
     }
 }
 
+/// Compte les messages perdus et n'affiche qu'un bilan par seconde, pour ne pas noyer les logs.
+/// Les pertes d'une seconde sans nouvelle perte attendent la suivante pour être affichées.
+pub fn signaler_pertes(n: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static EN_ATTENTE: AtomicU64 = AtomicU64::new(0);
+    static DERNIER_BILAN_S: AtomicU64 = AtomicU64::new(0);
+    EN_ATTENTE.fetch_add(n, Relaxed);
+    let maintenant = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dernier = DERNIER_BILAN_S.load(Relaxed);
+    if maintenant > dernier
+        && DERNIER_BILAN_S
+            .compare_exchange(dernier, maintenant, Relaxed, Relaxed)
+            .is_ok()
+    {
+        let total = EN_ATTENTE.swap(0, Relaxed);
+        eprintln!("[flux] {total} messages perdus depuis le dernier bilan");
+    }
+}
+
 /// Contrat que chaque pilote CAN implémente. Dans l'impl, écrire `async fn` :
 /// le futur renvoyé doit être `Send`.
 pub trait CanDriver: Send {

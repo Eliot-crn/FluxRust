@@ -1,0 +1,499 @@
+//! Aide pour les modules d'enregistrement, de rejeu et de handshake.
+//! Tout est local : un fichier SQLite, aucun serveur, aucun réseau.
+
+use fluxrust_core::{signaler_pertes, suivant, CanFrame, DriverError};
+use rusqlite::{params, Connection, OpenFlags};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast::{self, error::TryRecvError};
+
+/// Trames écrites en une seule transaction.
+const LOT: usize = 256;
+/// Attente maximale quand un autre processus tient la base.
+const ATTENTE_BASE: Duration = Duration::from_secs(5);
+
+/// Erreur de la base locale.
+#[derive(Debug)]
+pub enum ErreurJournal {
+    Sqlite(rusqlite::Error),
+    /// Une ligne de la base ne forme plus une trame valide.
+    Trame(DriverError),
+    /// Le dossier de données n'a pas pu être créé ou lu.
+    Dossier(std::io::Error),
+    /// Nom de module refusé (caractères hors lettres, chiffres, `-`, `_`).
+    Nom(String),
+}
+
+impl std::fmt::Display for ErreurJournal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(e) => write!(f, "base locale : {e}"),
+            Self::Trame(e) => write!(f, "trame enregistrée invalide : {e}"),
+            Self::Dossier(e) => write!(f, "dossier de données : {e}"),
+            Self::Nom(n) => write!(f, "nom de module invalide : {n:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ErreurJournal {}
+
+impl From<rusqlite::Error> for ErreurJournal {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+/// Une trame enregistrée, avec le flux d'origine et l'heure de réception.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enregistrement {
+    pub flux: String,
+    /// Microsecondes depuis l'époque Unix.
+    pub horodatage_us: i64,
+    pub trame: CanFrame,
+}
+
+/// Dossier commun de toutes les bases. Chaque module a son fichier `<nom>.db` dedans.
+/// Les droits d'accès sont ceux du système de fichiers : un refus remonte en erreur, rien n'est contourné.
+pub struct Dossier {
+    racine: PathBuf,
+}
+
+impl Dossier {
+    /// Ouvre le dossier, en le créant s'il n'existe pas.
+    pub fn ouvrir(racine: impl Into<PathBuf>) -> Result<Self, ErreurJournal> {
+        let racine = racine.into();
+        std::fs::create_dir_all(&racine).map_err(ErreurJournal::Dossier)?;
+        Ok(Self { racine })
+    }
+
+    /// Chemin du fichier du module `module` : `<racine>/<module>.db`.
+    /// Le nom ne peut contenir que lettres, chiffres, `-` et `_` : pas de `/` ni de `..`.
+    pub fn fichier(&self, module: &str) -> Result<PathBuf, ErreurJournal> {
+        let valide = !module.is_empty()
+            && module
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valide {
+            return Err(ErreurJournal::Nom(module.to_string()));
+        }
+        Ok(self.racine.join(format!("{module}.db")))
+    }
+}
+
+fn maintenant_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64
+}
+
+/// Base SQLite locale. Une seule connexion par processus et par fichier.
+pub struct Journal {
+    conn: Connection,
+}
+
+impl Journal {
+    /// Ouvre (ou crée) le fichier. `":memory:"` donne une base temporaire.
+    pub fn ouvrir(chemin: impl AsRef<Path>) -> Result<Self, ErreurJournal> {
+        let conn = Connection::open(chemin)?;
+        conn.busy_timeout(ATTENTE_BASE)?;
+        // WAL + synchronous NORMAL : écritures rapides, sans attendre chaque fsync.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS trames (
+                 id INTEGER PRIMARY KEY,
+                 flux TEXT NOT NULL,
+                 horodatage_us INTEGER NOT NULL,
+                 can_id INTEGER NOT NULL,
+                 etendu INTEGER NOT NULL,
+                 donnees BLOB NOT NULL
+             );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Ouvre une base existante en lecture seule : rien n'est créé, pas de droit d'écriture requis.
+    pub fn ouvrir_lecture(chemin: impl AsRef<Path>) -> Result<Self, ErreurJournal> {
+        let conn = Connection::open_with_flags(chemin, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(ATTENTE_BASE)?;
+        Ok(Self { conn })
+    }
+
+    /// Ajoute une trame au flux `flux`, horodatée maintenant.
+    pub fn ecrire(&mut self, flux: &str, trame: &CanFrame) -> Result<(), ErreurJournal> {
+        self.ecrire_lot(flux, &[(maintenant_us(), *trame)])
+    }
+
+    /// Ajoute un lot de trames (horodatage en µs, trame) en une seule transaction.
+    pub fn ecrire_lot(&mut self, flux: &str, lot: &[(i64, CanFrame)]) -> Result<(), ErreurJournal> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut insertion = tx.prepare(
+                "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (horodatage_us, trame) in lot {
+                insertion.execute(params![
+                    flux,
+                    horodatage_us,
+                    trame.id(),
+                    trame.is_extended(),
+                    trame.data()
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Toutes les trames du flux `flux`, dans l'ordre d'écriture.
+    pub fn lire(&self, flux: &str) -> Result<Vec<Enregistrement>, ErreurJournal> {
+        let mut requete = self.conn.prepare(
+            "SELECT horodatage_us, can_id, etendu, donnees FROM trames
+             WHERE flux = ?1 ORDER BY id",
+        )?;
+        let lignes = requete.query_map(params![flux], |l| {
+            Ok((
+                l.get::<_, i64>(0)?,
+                l.get::<_, u32>(1)?,
+                l.get::<_, bool>(2)?,
+                l.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut resultat = Vec::new();
+        for ligne in lignes {
+            let (horodatage_us, id, etendu, donnees) = ligne?;
+            resultat.push(Enregistrement {
+                flux: flux.to_string(),
+                horodatage_us,
+                trame: CanFrame::new(id, etendu, &donnees).map_err(ErreurJournal::Trame)?,
+            });
+        }
+        Ok(resultat)
+    }
+}
+
+/// Écrit un lot hors de la tâche async (SQLite est bloquant). Rend la connexion avec le résultat.
+async fn ecrire_en_tache(
+    journal: Journal,
+    flux: &'static str,
+    lot: Vec<(i64, CanFrame)>,
+) -> Result<(Journal, Result<(), ErreurJournal>), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut journal = journal;
+        let resultat = journal.ecrire_lot(flux, &lot);
+        (journal, resultat)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Module supervisé : écrit chaque trame du flux dans la base, par lots.
+/// S'arrête proprement (`Ok`) quand le flux est fermé.
+/// Une erreur d'écriture est signalée et le lot perdu ; le module ne redémarre pas pour cela.
+/// Un message perdu (abonné trop lent) n'est pas enregistré : voir `suivant`.
+pub async fn enregistrer(
+    chemin: PathBuf,
+    flux: &'static str,
+    mut rx: broadcast::Receiver<CanFrame>,
+) -> Result<(), String> {
+    let mut journal = Journal::ouvrir(&chemin).map_err(|e| e.to_string())?;
+    while let Some(trame) = suivant(&mut rx).await {
+        let mut lot = vec![(maintenant_us(), trame)];
+        // Prend ce qui est déjà en file, sans attendre, pour écrire en une transaction.
+        while lot.len() < LOT {
+            match rx.try_recv() {
+                Ok(t) => lot.push((maintenant_us(), t)),
+                Err(TryRecvError::Lagged(n)) => signaler_pertes(n),
+                Err(_) => break,
+            }
+        }
+        let n = lot.len();
+        let (j, resultat) = ecrire_en_tache(journal, flux, lot).await?;
+        journal = j;
+        if let Err(e) = resultat {
+            eprintln!("[enregistrement] {flux} : {n} trames perdues : {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Module supervisé : rejoue le flux enregistré sur `tx`, avec les mêmes écarts de temps.
+/// `facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite. Doit être > 0.
+/// La base doit exister : un chemin inconnu est une erreur, pas un rejeu vide.
+/// Termine après la dernière trame (`Ok`). Une relance recommence depuis le début.
+/// shortcut: tout le flux est chargé en mémoire, à utiliser pour des journaux de taille raisonnable.
+pub async fn rejouer(
+    chemin: PathBuf,
+    flux: &'static str,
+    tx: broadcast::Sender<CanFrame>,
+    facteur: f64,
+) -> Result<(), String> {
+    if facteur.is_nan() || facteur <= 0.0 {
+        return Err("facteur de rejeu : doit être > 0".into());
+    }
+    let enregistrements = Journal::ouvrir_lecture(&chemin)
+        .and_then(|j| j.lire(flux))
+        .map_err(|e| e.to_string())?;
+    let mut precedent: Option<i64> = None;
+    for e in enregistrements {
+        if let Some(p) = precedent {
+            let ecart = (e.horodatage_us - p).max(0) as f64 / facteur;
+            tokio::time::sleep(Duration::from_micros(ecart as u64)).await;
+        }
+        precedent = Some(e.horodatage_us);
+        let _ = tx.send(e.trame);
+    }
+    Ok(())
+}
+
+/// Échec d'un handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErreurHandshake {
+    /// Pas de réponse acceptée dans le délai.
+    Delai,
+    /// Le flux a été fermé avant la réponse.
+    Fermee,
+}
+
+impl std::fmt::Display for ErreurHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Delai => write!(f, "pas de réponse dans le délai"),
+            Self::Fermee => write!(f, "flux fermé avant la réponse"),
+        }
+    }
+}
+
+impl std::error::Error for ErreurHandshake {}
+
+/// Envoie `demande` sur `tx` et attend dans `rx` une trame qui satisfait `attendue`.
+/// `rx` doit être créé juste avant l'appel, sinon la réponse peut arriver avant l'abonnement.
+/// Notre propre demande revient par le flux : on la saute, une seule fois. Une réponse
+/// identique à la demande (écho) est donc acceptée si elle arrive ensuite.
+/// Les trames qui ne conviennent pas sont ignorées. Un module `enregistrer` abonné au même flux
+/// garde aussi les échanges.
+pub async fn handshake(
+    tx: &broadcast::Sender<CanFrame>,
+    rx: &mut broadcast::Receiver<CanFrame>,
+    demande: CanFrame,
+    attendue: impl Fn(&CanFrame) -> bool,
+    delai: Duration,
+) -> Result<CanFrame, ErreurHandshake> {
+    let _ = tx.send(demande);
+    let mut propre_pas_vue = true;
+    let reponse = tokio::time::timeout(delai, async {
+        loop {
+            match suivant(rx).await {
+                Some(trame) if propre_pas_vue && trame == demande => propre_pas_vue = false,
+                Some(trame) if attendue(&trame) => return Some(trame),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await
+    .map_err(|_| ErreurHandshake::Delai)?;
+    reponse.ok_or(ErreurHandshake::Fermee)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxrust_core::canal;
+
+    fn trame(octet: u8) -> CanFrame {
+        CanFrame::new(0x123, false, &[octet]).unwrap()
+    }
+
+    fn chemin_test(nom: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("journal-test-{}-{nom}.db", std::process::id()))
+    }
+
+    fn effacer(chemin: &Path) {
+        let _ = std::fs::remove_file(chemin);
+        let _ = std::fs::remove_file(chemin.with_extension("db-wal"));
+        let _ = std::fs::remove_file(chemin.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn dossier_donne_un_fichier_par_module_et_refuse_les_noms_dangereux() {
+        let racine = std::env::temp_dir().join(format!("journal-dossier-{}", std::process::id()));
+        let d = Dossier::ouvrir(&racine).unwrap();
+        assert!(racine.is_dir());
+        assert_eq!(d.fichier("bus_1-a").unwrap(), racine.join("bus_1-a.db"));
+        for mauvais in ["", "../x", "a/b", "a.b", "a b"] {
+            assert!(
+                matches!(d.fichier(mauvais), Err(ErreurJournal::Nom(_))),
+                "{mauvais}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&racine);
+    }
+
+    #[test]
+    fn ecrit_et_relit_par_flux() {
+        let mut j = Journal::ouvrir(":memory:").unwrap();
+        j.ecrire("bus", &trame(1)).unwrap();
+        j.ecrire("autre", &trame(9)).unwrap();
+        j.ecrire("bus", &trame(2)).unwrap();
+
+        let bus = j.lire("bus").unwrap();
+        assert_eq!(bus.len(), 2);
+        assert_eq!(bus[0].trame, trame(1));
+        assert_eq!(bus[1].trame, trame(2));
+        assert!(bus.iter().all(|e| e.flux == "bus" && e.horodatage_us > 0));
+        assert_eq!(j.lire("absent").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn relit_id_etendu_et_donnees_vides() {
+        let mut j = Journal::ouvrir(":memory:").unwrap();
+        let t = CanFrame::new(0x1FFF_FFFF, true, &[]).unwrap();
+        j.ecrire("x", &t).unwrap();
+        assert_eq!(j.lire("x").unwrap()[0].trame, t);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enregistre_puis_rejoue_dans_l_ordre() {
+        let chemin = chemin_test("rejeu");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(16);
+        for i in 1..=3 {
+            tx.send(trame(i)).unwrap();
+        }
+        // Émetteur fermé : `enregistrer` lit les trames déjà en file, puis s'arrête.
+        drop(tx);
+        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
+
+        let (sortie, mut lecteur) = canal::<CanFrame>(16);
+        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(2)));
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(3)));
+        effacer(&chemin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_respecte_les_ecarts_et_le_facteur() {
+        let chemin = chemin_test("ecarts");
+        effacer(&chemin);
+        {
+            let mut j = Journal::ouvrir(&chemin).unwrap();
+            // 400 ms entre les deux trames ; facteur 2 : 200 ms de pause attendue.
+            j.ecrire_lot("bus", &[(1_000_000, trame(1)), (1_400_000, trame(2))])
+                .unwrap();
+        }
+        let (sortie, mut lecteur) = canal::<CanFrame>(16);
+        let debut = tokio::time::Instant::now();
+        rejouer(chemin.clone(), "bus", sortie, 2.0).await.unwrap();
+        assert_eq!(debut.elapsed(), Duration::from_millis(200));
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(2)));
+        effacer(&chemin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_d_un_chemin_inconnu_est_une_erreur() {
+        let chemin = chemin_test("absent");
+        effacer(&chemin);
+        let (tx, _) = canal::<CanFrame>(1);
+        assert!(rejouer(chemin.clone(), "bus", tx, 1.0).await.is_err());
+        assert!(!chemin.exists(), "le rejeu ne doit rien créer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enregistrer_continue_apres_une_erreur_d_ecriture() {
+        let chemin = chemin_test("panne");
+        effacer(&chemin);
+        drop(Journal::ouvrir(&chemin).unwrap());
+        // Un déclencheur fait échouer chaque écriture.
+        let base = Connection::open(&chemin).unwrap();
+        base.execute_batch(
+            "CREATE TRIGGER panne BEFORE INSERT ON trames
+             BEGIN SELECT RAISE(ABORT, 'panne simulée'); END;",
+        )
+        .unwrap();
+        drop(base);
+
+        let (tx, rx) = canal::<CanFrame>(16);
+        tx.send(trame(1)).unwrap();
+        tx.send(trame(2)).unwrap();
+        drop(tx);
+        // Les erreurs sont signalées, mais le module ne tombe pas : il s'arrête à la fermeture.
+        assert!(enregistrer(chemin.clone(), "bus", rx).await.is_ok());
+        effacer(&chemin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_refuse_un_facteur_nul() {
+        let (tx, _) = canal::<CanFrame>(1);
+        let r = rejouer(chemin_test("inutile"), "bus", tx, 0.0).await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_recoit_la_reponse_attendue() {
+        let (tx, mut rx) = canal::<CanFrame>(16);
+        let mut repondeur = tx.subscribe();
+        tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                // Le pair répond à la demande (0x10) par un ack (0x11).
+                while let Some(t) = suivant(&mut repondeur).await {
+                    if t.id() == 0x10 {
+                        let _ = tx.send(CanFrame::new(0x11, false, &[]).unwrap());
+                        break;
+                    }
+                }
+            }
+        });
+        let demande = CanFrame::new(0x10, false, &[]).unwrap();
+        let r = handshake(
+            &tx,
+            &mut rx,
+            demande,
+            |t| t.id() == 0x11,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(r.unwrap().id(), 0x11);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_accepte_un_echo_identique_a_la_demande() {
+        let (tx, mut rx) = canal::<CanFrame>(16);
+        let mut pair = tx.subscribe();
+        tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                // Le pair renvoie la trame telle quelle : c'est une seconde copie, pas la nôtre.
+                while let Some(t) = suivant(&mut pair).await {
+                    if t.id() == 0x10 {
+                        let _ = tx.send(t);
+                        break;
+                    }
+                }
+            }
+        });
+        let demande = CanFrame::new(0x10, false, &[7]).unwrap();
+        let r = handshake(
+            &tx,
+            &mut rx,
+            demande,
+            |t| t.id() == 0x10,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(r, Ok(demande));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_expire_sans_reponse() {
+        let (tx, mut rx) = canal::<CanFrame>(16);
+        let demande = CanFrame::new(0x10, false, &[]).unwrap();
+        let r = handshake(&tx, &mut rx, demande, |_| true, Duration::from_millis(50)).await;
+        assert_eq!(r, Err(ErreurHandshake::Delai));
+    }
+}

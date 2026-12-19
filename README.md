@@ -1,5 +1,7 @@
 # FluxRust
 
+> Pour un agent IA : voir [`readmeIA.md`](readmeIA.md) (périmètre, règles, API, recettes, pièges).
+
 Application Rust découpée en modules. Une panne dans un module est isolée et le module est relancé automatiquement. L'application parle à des adaptateurs CAN via des pilotes.
 
 Ce dépôt est le **squelette** : il compile et il est testé, mais il ne contient ni pilote CAN réel ni module métier.
@@ -24,7 +26,7 @@ cargo test
 cargo run -p fluxrust
 ```
 
-Résultat attendu : les tests passent (11 au total) et le programme affiche `arrêt normal`.
+Résultat attendu : les tests passent (22 au total) et le programme affiche `arrêt normal`.
 
 Contrôles avant de committer :
 
@@ -42,6 +44,7 @@ FluxRust/
 ├── Cargo.toml            # workspace : liste des crates et dépendances partagées
 ├── crates/
 │   ├── core/             # types et contrats partagés (CanFrame, DriverError, trait CanDriver)
+│   ├── journal/          # aide : enregistrer, rejouer, handshake (SQLite local)
 │   └── app/              # binaire : superviseur qui relance les modules
 └── README.md
 ```
@@ -125,6 +128,39 @@ tokio::join!(
 
 Après une relance, le module repart sur les messages suivants, sans rattrapage. C'est le comportement voulu pour des données temps réel. Un module se termine proprement (`Ok`) quand le flux est fermé.
 
+## Enregistrer, rejouer, handshake (crate `journal`)
+
+Le crate `journal` fournit les briques pour les modules d'enregistrement, de rejeu et d'échange requête/réponse. Tout est local : un fichier SQLite (embarqué, compilé avec le projet grâce à `rusqlite` en mode `bundled`), aucun serveur, aucun port réseau. La compilation demande un compilateur C (`cc`).
+
+- **Enregistrer** : `enregistrer(chemin, "bus", rx)` écrit chaque trame du flux dans la base. Lancer avec `superviser`.
+- **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. La base doit exister : un chemin inconnu renvoie une erreur, et le rejeu ne crée jamais de fichier.
+- **Handshake** : `handshake(&tx, &mut rx, demande, |t| t.id() == 0x11, délai)` envoie une demande et attend la réponse qui satisfait le prédicat, avec une limite de temps. Créer `rx` juste avant l'appel. Les échanges passent par le flux : un module `enregistrer` abonné au même flux les enregistre aussi.
+- **Lire** : `Journal::ouvrir(chemin)?` puis `.lire("bus")?` donne les `Enregistrement` (flux, horodatage en µs, trame).
+- **Dossier de données** : `Dossier::ouvrir("donnees")` crée le dossier commun ; `dossier.fichier("nom")` donne `donnees/nom.db`, le fichier propre du module. Le nom n'accepte que lettres, chiffres, `-` et `_`. Les droits sont ceux du système de fichiers : si l'utilisateur du programme n'a pas le droit d'écrire dans le fichier, l'erreur remonte au module (et au superviseur), sans contournement.
+
+Exemple, dans `main` :
+
+```rust
+// Tous les fichiers de données vivent dans le dossier "donnees" ; chaque module a le sien.
+let dossier = journal::Dossier::ouvrir("donnees").expect("dossier de données");
+let chemin = dossier.fichier("enregistreur").expect("nom de module valide");
+let (tx, _) = canal::<CanFrame>(256);
+let pour_enregistrer = tx.clone();
+tokio::join!(
+    superviser("enregistrement", move || {
+        let rx = pour_enregistrer.subscribe();
+        journal::enregistrer(chemin.clone(), "bus", rx)
+    }),
+);
+```
+
+Limites connues :
+- `enregistrer` n'écrit pas les trames perdues quand le module est trop lent (voir « Échanger des données entre modules »). Une erreur d'écriture fait perdre le lot en cours, signalée dans les logs, sans relancer le module.
+- Les trames sont écrites par lots (jusqu'à 256 par transaction), hors de la tâche async.
+- Un processus qui attend une base occupée par un autre processus patiente jusqu'à 5 s, puis renvoie une erreur.
+- `rejouer` charge tout le flux en mémoire : à réserver à des journaux de taille raisonnable.
+- Une relance de `rejouer` recommence depuis le début du journal.
+
 ## Exemple : un petit moniteur de bus
 
 Cet exemple construit un logiciel complet avec le dépôt. Un module lit un pilote factice et publie chaque trame sur un flux. Un second module lit le flux et affiche le nombre de trames reçues. Les deux sont supervisés : si l'un tombe, il redémarre sans toucher à l'autre. Le pilote factice est remplaçable plus tard par un vrai pilote CAN.
@@ -205,6 +241,7 @@ members = ["crates/core", "crates/app", "crates/bus"]
 
 ```toml
 bus = { path = "../bus" }
+journal = { path = "../journal" }
 ```
 
 Dans `crates/app/src/main.rs`, remplacer la fonction `main` par celle-ci, et supprimer `module_exemple` (fonction et appel) :
@@ -214,11 +251,19 @@ Dans `crates/app/src/main.rs`, remplacer la fonction `main` par celle-ci, et sup
 async fn main() {
     let (tx, _) = fluxrust_core::canal::<fluxrust_core::CanFrame>(256);
     let pour_ui = tx.clone();
+    let pour_journal = tx.clone();
+    // Tous les fichiers de données vivent dans "donnees" ; chaque module a le sien.
+    let dossier = journal::Dossier::ouvrir("donnees").expect("dossier de données");
+    let fichier = dossier.fichier("enregistreur").expect("nom de module valide");
     tokio::join!(
         superviser("bus", move || bus::lire_bus(tx.clone())),
         superviser("ui", move || {
             let rx = pour_ui.subscribe();
             bus::afficher(rx)
+        }),
+        superviser("enregistrement", move || {
+            let rx = pour_journal.subscribe();
+            journal::enregistrer(fichier.clone(), "bus", rx)
         }),
     );
     println!("arrêt normal");
@@ -231,9 +276,22 @@ async fn main() {
 cargo run -p fluxrust
 ```
 
-Le programme affiche `50 trames reçues`, `100 trames reçues`, et ainsi de suite, environ une ligne toutes les 0,5 s. Il tourne jusqu'à `Ctrl+C`.
+Le programme affiche `50 trames reçues`, `100 trames reçues`, et ainsi de suite, environ une ligne toutes les 0,5 s. Il tourne jusqu'à `Ctrl+C`. Pendant ce temps, le fichier `donnees/enregistreur.db` se remplit : chaque trame du flux `bus` y est enregistrée.
 
 **Pour aller plus loin** : remplacer `Faux` par un pilote qui lit un vrai bus (voir « Ajouter un pilote CAN »), et ajouter un module qui réagit à certaines trames en s'abonnant au même flux avec `tx.subscribe()`.
+
+Pour rejouer le fichier enregistré, lancer un module `rejouer` dans un autre `superviser`. Il republie les trames sur le flux, avec les mêmes écarts de temps. Ajouter dans `main`, avant `tokio::join!`, les deux lignes `let pour_rejeu = tx.clone();` et `let fichier_rejeu = fichier.clone();`, puis dans la liste :
+
+```rust
+superviser("rejeu", move || {
+    let t = pour_rejeu.clone();
+    journal::rejouer(fichier_rejeu.clone(), "bus", t, 1.0)
+}),
+```
+
+Attention : rejouer sur le flux `bus` pendant que `enregistrement` l'écrit enregistre les trames une deuxième fois. Pour un rejeu seul, retirer le module `bus` et le module `enregistrement`, ou rejouer dans un autre flux.
+
+Pour un échange requête/réponse (handshake), utiliser `journal::handshake` depuis un module qui a créé son `rx` juste avant l'appel (voir « Enregistrer, rejouer, handshake »).
 
 Cet exemple a été compilé et exécuté dans une copie du dépôt, avec cet ordre et ce contenu. Il compile sans avertissement une fois `module_exemple` retiré.
 

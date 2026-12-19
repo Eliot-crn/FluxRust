@@ -1,0 +1,87 @@
+# readmeIA — FluxRust (pour agent IA)
+
+## 1. Projet
+- Workspace Rust, édition 2021, `rust-version` 1.75. Runtime : `tokio`.
+- But : application découpée en **modules supervisés** qui échangent des **trames CAN** via des **flux**. Un module qui tombe est relancé ; les autres ne bougent pas.
+- État : squelette. Pas de pilote CAN réel (SocketCAN prévu), pas de module métier. Un exemple `bus` est donné dans le README seulement (pas dans le dépôt).
+- Langue : docs, commentaires et messages d'erreur en français. Garder ce style.
+
+## 2. Carte du dépôt
+| Chemin | Rôle | API clé |
+|---|---|---|
+| `crates/core` (`fluxrust-core`) | Types et contrats partagés, pas de métier | `CanFrame` (Copy, ≤8 octets, ID 11/29 bits, `CanFrame::new` valide), `DriverError` (Disconnected/Invalid/Timeout), trait `CanDriver` (async open/send/recv/close, futurs `Send`), `canal::<T>(cap)` (broadcast, cap ≥ 1), `suivant(&mut rx)` (saute les pertes, `None` si fermé), `signaler_pertes(n)` (log ≤ 1/s) |
+| `crates/app` (binaire `fluxrust`) | Assemble les modules | `superviser(nom, fabrique)` dans `main.rs` ; `module_exemple` = démo à retirer |
+| `crates/journal` | Aide : enregistrer, rejouer, handshake, en SQLite local | voir §5 |
+| `README.md` | Doc humaine (tutoriel) | — |
+
+Dépendances : `tokio` (workspace), `rusqlite` 0.32 `bundled` (journal seulement). Aucune autre.
+
+## 3. Règles impératives
+1. Erreur de bus/pilote = `Result`, jamais `panic!`.
+2. Pas de `panic = "abort"` (l'isolation repose sur la panique attrapée).
+3. Pas de `Mutex` partagé entre modules : passer par `canal`.
+4. Toute attente (bus, réseau, délai) a une limite : `tokio::time::timeout`.
+5. Pas de blocage dans une tâche async : `std::thread::sleep`, lecture bloquante → API async ou `spawn_blocking` (SQLite est traité ainsi).
+6. Aucun port réseau ouvert sans accord explicite de l'utilisateur.
+7. Ne pas modifier/supprimer de fichier sans accord de l'utilisateur (sauf demande explicite de le faire).
+8. `donnees/` (bases des modules) : jamais versionné (`.gitignore`). Il contient des trames du bus.
+
+## 4. Commandes (depuis la racine)
+```
+cargo build
+cargo test --workspace            # attendu : 22 tests OK (6 app, 5 core, 11 journal)
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p fluxrust             # affiche "N trames reçues" si un bus existe ; "arrêt normal" à la fin
+```
+Avant de committer : fmt + clippy + tests doivent passer.
+
+## 5. Crate `journal` — API
+- `Dossier::ouvrir(racine)` crée le dossier. `dossier.fichier("nom")` → `<racine>/nom.db`. Nom : `[A-Za-z0-9_-]+` seulement, sinon `ErreurJournal::Nom`.
+- `Journal::ouvrir(chemin)` (crée + WAL + table `trames`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire(&mut, flux, &trame)` ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire(&self, flux)` → `Vec<Enregistrement{flux, horodatage_us, trame}>`.
+- `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance.
+- `async fn rejouer(chemin: PathBuf, flux: &'static str, tx: Sender<CanFrame>, facteur: f64) -> Result<(), String>` : rejoue avec les écarts réels / `facteur` ; facteur ≤ 0 ou NaN → `Err` ; base absente → `Err` (ne crée rien) ; charge tout le flux en mémoire.
+- `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::{Delai, Fermee}`. Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
+
+## 6. Recettes
+**Ajouter un module supervisé** (dans `app`) : fonction `async fn(...) -> Result<(), String>`. Dans `main`, la fabrique doit être `Fn() -> Fut + Clone` : capturer des clones (`tx.clone()`, `tx.subscribe()` dans la fabrique), jamais de `Receiver` déjà créé à l'extérieur.
+```rust
+tokio::join!(
+    superviser("bus", move || bus::lire_bus(tx.clone())),
+    superviser("ui", move || { let rx = pour_ui.subscribe(); bus::afficher(rx) }),
+);
+```
+Ajouter chaque module dans **une** `tokio::join!` (jamais `.await` seul : bloque les suivants). `Ok(())` = arrêt définitif (pas de relance) ; `Err` ou panique = relance avec attente 100 ms → ×2 → plafond 30 s ; reset à 100 ms après 60 s de marche.
+
+**Enregistrer un flux** :
+```rust
+let dossier = journal::Dossier::ouvrir("donnees")?;   // ou .expect
+let fichier = dossier.fichier("enregistreur")?;
+superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journal::enregistrer(fichier.clone(), "bus", rx) }),
+```
+**Rejouer** : `journal::rejouer(fichier.clone(), "bus", tx.clone(), 1.0)` dans un `superviser`. Ne pas rejouer sur le flux qu'on enregistre en même temps (doublons).
+
+**Handshake** : créer `rx = tx.subscribe()` **juste avant** l'appel, puis `handshake(&tx, &mut rx, demande, |t| …, Duration::from_millis(…))`. Les échanges passent par le flux : un enregistreur abonné les garde.
+
+**Nouveau pilote CAN** : crate `crates/<nom>`, `impl CanDriver`, valider les trames via `CanFrame::new`, erreurs en `DriverError`.
+
+**Nouveau crate** : ajouter à `members` du `Cargo.toml` racine ; `fluxrust-core.workspace = true`, `tokio.workspace = true` ; dans `app/Cargo.toml` sous `[dependencies]` (pas `[dev-dependencies]`).
+
+## 7. Tests
+- Temps simulé : `#[tokio::test(start_paused = true)]` (feature `test-util` en dev-dep). Pour les délais, ne pas attendre en vrai.
+- Fichiers temporaires : `std::env::temp_dir()` + `std::process::id()` ; nettoyer `.db`, `-wal`, `-shm`.
+- Un test de logique risquée (branche, lot, erreur) est attendu pour toute nouvelle logique.
+
+## 8. Pièges connus
+- `enregistrer` s'abonne dans la fabrique : une relance re-souscrit, les trames entre-temps sont perdues. Les erreurs d'écriture ne relancent pas le module ; une erreur d'ouverture, si.
+- `suivant` saute les pertes (`Lagged`) : ne jamais lire avec `recv()` + `?`.
+- `lire` / `rejouer` chargent tout le flux en RAM (`shortcut` documenté).
+- Un horodatage vient de l'horloge système : un recul de l'horloge peut réduire un écart à 0 (géré), un saut en avant allonge le rejeu.
+- `Dossier::fichier` ne contrôle pas quel module écrit quel fichier : c'est le système de fichiers qui décide des droits.
+- Tests exécutés ici en root : les refus de droits ne sont pas testés.
+
+## 9. Non fait / hors périmètre actuel
+Pilote CAN réel · configuration depuis fichier · arrêt propre sur Ctrl+C · mesure de débit sous charge · chiffrement des données enregistrées.
+
+## 10. Historique utile
+Audit fait (10 points) et corrigés : `/donnees` ignoré ; enregistrement par lots en transaction ; `busy_timeout` 5 s ; rejeu en lecture seule ; `signaler_pertes` ; handshake écho ; tests ajoutés.

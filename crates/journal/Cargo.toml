@@ -1,0 +1,14 @@
+[package]
+name = "journal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio.workspace = true
+fluxrust-core.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+# test-util : horloge simulée pour tester les délais sans attendre.
+tokio = { workspace = true, features = ["test-util"] }

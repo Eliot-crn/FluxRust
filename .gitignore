@@ -1,1 +1,4 @@
 /target
+
+# Données locales : bases des modules (contiennent des trames du bus, ne pas publier)
+/donnees
