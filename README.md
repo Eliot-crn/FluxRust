@@ -72,6 +72,10 @@ La fonction passée à `superviser` doit :
 
 Une panique à l'intérieur de la fonction ne fait pas tomber les autres modules.
 
+## Licence
+
+Projet open source sous licence [MIT](LICENSE).
+
 ## Ajouter un pilote CAN
 
 1. Créer le crate `crates/can-socketcan/` (ou un autre nom de pilote).
