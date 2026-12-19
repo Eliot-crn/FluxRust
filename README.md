@@ -26,7 +26,7 @@ cargo test
 cargo run -p fluxrust
 ```
 
-Résultat attendu : les tests passent (22 au total) et le programme affiche `arrêt normal`.
+Résultat attendu : les tests passent (25 au total) et le programme affiche `arrêt normal`.
 
 Contrôles avant de committer :
 
