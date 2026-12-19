@@ -213,7 +213,9 @@ pub async fn enregistrer(
     loop {
         // Une seule écriture à la fois (SQLite est bloquant, elle tourne hors de l'async).
         if ecriture.is_none() && !lot.is_empty() {
-            let j = journal.take().expect("journal présent hors écriture");
+            let Some(j) = journal.take() else {
+                return Err("journal absent hors écriture".into());
+            };
             let a_ecrire = std::mem::take(&mut lot);
             ecriture = Some(tokio::task::spawn_blocking(move || {
                 let mut j = j;
@@ -226,7 +228,13 @@ pub async fn enregistrer(
             return Ok(());
         }
         tokio::select! {
-            fini = async { ecriture.as_mut().expect("écriture en cours").await },
+            // La branche est désactivée sans écriture : `pending` ne sert jamais.
+            fini = async {
+                match ecriture.as_mut() {
+                    Some(h) => h.await,
+                    None => std::future::pending().await,
+                }
+            },
                 if ecriture.is_some() => {
                 ecriture = None;
                 let (j, n, resultat) = fini.map_err(|e| e.to_string())?;
