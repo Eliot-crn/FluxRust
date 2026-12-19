@@ -1,4 +1,4 @@
-# ApplicationRustType
+# FluxRust
 
 Application Rust découpée en modules. Une panne dans un module est isolée et le module est relancé automatiquement. L'application parle à des adaptateurs CAN via des pilotes.
 
@@ -18,10 +18,10 @@ cargo --version
 ## Mise en place
 
 ```
-cd ApplicationRustType
+cd FluxRust
 cargo build
 cargo test
-cargo run -p apprusttype
+cargo run -p fluxrust
 ```
 
 Résultat attendu : les tests passent (11 au total) et le programme affiche `arrêt normal`.
@@ -38,7 +38,7 @@ Le dossier `target/` est généré par le build. Il n'est pas versionné (déjà
 ## Organisation
 
 ```
-ApplicationRustType/
+FluxRust/
 ├── Cargo.toml            # workspace : liste des crates et dépendances partagées
 ├── crates/
 │   ├── core/             # types et contrats partagés (CanFrame, DriverError, trait CanDriver)
@@ -63,12 +63,12 @@ Ces valeurs sont en dur dans le code. Les changer demande de modifier le fichier
 
 1. Créer le crate : `crates/<nom>/` avec son `Cargo.toml` et `src/lib.rs`.
 2. Déclarer le crate dans `members` du `Cargo.toml` racine.
-3. Si le module utilise les types partagés : dans le `Cargo.toml` du crate, ajouter `apprusttype-core.workspace = true` (la dépendance `apprusttype-core` est déjà déclarée dans `[workspace.dependencies]`). Ajouter `tokio.workspace = true` s'il est asynchrone.
+3. Si le module utilise les types partagés : dans le `Cargo.toml` du crate, ajouter `fluxrust-core.workspace = true` (la dépendance `fluxrust-core` est déjà déclarée dans `[workspace.dependencies]`). Ajouter `tokio.workspace = true` s'il est asynchrone.
 4. Dans le `Cargo.toml` du crate `app`, ajouter une dépendance vers le nouveau crate, par exemple `bus = { path = "../bus" }`. Sans cela, `main` ne peut pas l'appeler.
 5. Lancer le module depuis `main` dans la même liste `tokio::join!` que les autres. Ne pas écrire un `.await` par module : le premier module qui tourne en continu bloquerait les suivants. Un module qui prend des arguments s'enveloppe dans une fermeture, car `superviser` attend une fonction sans argument :
 
 ```rust
-let (tx, _) = apprusttype_core::canal::<apprusttype_core::CanFrame>(256);
+let (tx, _) = fluxrust_core::canal::<fluxrust_core::CanFrame>(256);
 let pour_ui = tx.clone();
 tokio::join!(
     superviser("bus", move || bus::lire_bus(tx.clone())),
@@ -142,13 +142,13 @@ rust-version.workspace = true
 
 [dependencies]
 tokio.workspace = true
-apprusttype-core.workspace = true
+fluxrust-core.workspace = true
 ```
 
 **2. Écrire le module** `crates/bus/src/lib.rs` :
 
 ```rust
-use apprusttype_core::{suivant, CanDriver, CanFrame, DriverError};
+use fluxrust_core::{suivant, CanDriver, CanFrame, DriverError};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
@@ -212,7 +212,7 @@ Dans `crates/app/src/main.rs`, remplacer la fonction `main` par celle-ci, et sup
 ```rust
 #[tokio::main]
 async fn main() {
-    let (tx, _) = apprusttype_core::canal::<apprusttype_core::CanFrame>(256);
+    let (tx, _) = fluxrust_core::canal::<fluxrust_core::CanFrame>(256);
     let pour_ui = tx.clone();
     tokio::join!(
         superviser("bus", move || bus::lire_bus(tx.clone())),
@@ -228,7 +228,7 @@ async fn main() {
 **5. Lancer** :
 
 ```
-cargo run -p apprusttype
+cargo run -p fluxrust
 ```
 
 Le programme affiche `50 trames reçues`, `100 trames reçues`, et ainsi de suite, environ une ligne toutes les 0,5 s. Il tourne jusqu'à `Ctrl+C`.
@@ -244,7 +244,7 @@ Projet open source sous licence [MIT](LICENSE).
 ## Ajouter un pilote CAN
 
 1. Créer le crate `crates/can-socketcan/` (ou un autre nom de pilote).
-2. Implémenter le trait `CanDriver` de `apprusttype-core` : écrire `async fn` dans l'impl (le futur doit être `Send`).
+2. Implémenter le trait `CanDriver` de `fluxrust-core` : écrire `async fn` dans l'impl (le futur doit être `Send`).
 3. Valider les trames avec `CanFrame::new` avant de les envoyer. Cette fonction refuse les ID hors plage (11 bits en standard, 29 bits en étendu) et les données de plus de 8 octets.
 4. Renvoyer les erreurs en `Result<_, DriverError>`. Ne pas utiliser `panic!` pour une erreur de bus.
 

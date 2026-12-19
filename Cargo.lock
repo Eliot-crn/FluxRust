@@ -3,15 +3,15 @@
 version = 4
 
 [[package]]
-name = "apprusttype"
+name = "fluxrust"
 version = "0.1.0"
 dependencies = [
- "apprusttype-core",
+ "fluxrust-core",
  "tokio",
 ]
 
 [[package]]
-name = "apprusttype-core"
+name = "fluxrust-core"
 version = "0.1.0"
 dependencies = [
  "tokio",

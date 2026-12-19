@@ -101,7 +101,7 @@ mod tests {
     /// Le motif du README : un module supervisé capture un clone de l'émetteur et publie.
     #[tokio::test]
     async fn module_publie_dans_un_flux_capture() {
-        let (tx, mut lecteur) = apprusttype_core::canal::<u32>(8);
+        let (tx, mut lecteur) = fluxrust_core::canal::<u32>(8);
         superviser("test-flux", move || {
             let tx = tx.clone();
             async move {

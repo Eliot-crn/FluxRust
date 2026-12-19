@@ -9,4 +9,4 @@ rust-version = "1.75"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
-apprusttype-core = { path = "crates/core" }
+fluxrust-core = { path = "crates/core" }
