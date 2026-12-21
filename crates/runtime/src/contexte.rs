@@ -481,6 +481,15 @@ impl AbonnementModule {
         r
     }
 
+    /// Comme `AbonnementCan::fin_constatee` : la fin déjà survenue, sans rien consommer ; `None` tant
+    /// que le canal est ouvert. `Some(Ferme)` si le lancement qui l'a obtenu est terminé.
+    pub fn fin_constatee(&self) -> Option<FinAbonnement> {
+        if !self.vivant.load(Acquire) {
+            return Some(FinAbonnement::Ferme);
+        }
+        self.abonnement.fin_constatee()
+    }
+
     pub fn compteurs(&self) -> CompteursAbonnement {
         self.abonnement.compteurs()
     }
@@ -2376,6 +2385,22 @@ mod tests {
             Some(ErreurService::Fermee)
         );
         assert_eq!(h.cpt().indisponibles, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fin_constatee_du_module_suit_le_bus_et_le_temoin() {
+        let (f, mut pairs) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 2, 2)));
+        let mut abo = lire(&h, 8).await;
+        assert_eq!(abo.fin_constatee(), None);
+        // Rien n'est consommé : la trame en file est encore livrée après l'appel.
+        pairs[0].send(trame(5)).await.unwrap();
+        sleep(10 * MS).await;
+        assert_eq!(abo.fin_constatee(), None);
+        assert_eq!(recevoir(&mut abo).await.trame.id(), 5);
+        // Lancement terminé : `Ferme`, comme `suivante`.
+        h.vivant.store(false, Relaxed);
+        assert_eq!(abo.fin_constatee(), Some(FinAbonnement::Ferme));
     }
 
     // ---- D-05d : part de budget portée par la demande, purge des abonnements ----
