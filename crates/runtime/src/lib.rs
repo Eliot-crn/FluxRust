@@ -1,7 +1,9 @@
 //! Registre des modules : vérifie un assemblage et rend l'ordre de démarrage (rien n'est lancé).
 
 mod registre;
+mod virtuel;
 pub use registre::*;
+pub use virtuel::*;
 
 use fluxrust_core::Version;
 

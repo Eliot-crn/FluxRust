@@ -81,6 +81,7 @@ name = "fluxrust-runtime"
 version = "0.1.0"
 dependencies = [
  "fluxrust-core",
+ "tokio",
 ]
 
 [[package]]
