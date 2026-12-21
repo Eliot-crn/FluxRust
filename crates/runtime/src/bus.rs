@@ -557,6 +557,39 @@ impl AbonnementCan {
         }
     }
 
+    /// Comme `suivante`, sans attendre : `Ok(None)` si rien n'est disponible à l'instant.
+    /// Mêmes compteurs que `suivante`. En strict, la file est rendue en entier avant `Debordement`.
+    pub fn suivante_sans_attente(&mut self) -> Result<Option<Livraison>, FinAbonnement> {
+        match &mut self.entree {
+            Entree::Tele(rx) => match rx.try_recv() {
+                Ok(t) => {
+                    self.cpt.livrees.fetch_add(1, Relaxed);
+                    Ok(Some(Livraison::Trame(t)))
+                }
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    self.cpt.perdues.fetch_add(n, Relaxed);
+                    self.bus.perdues.fetch_add(n, Relaxed);
+                    Ok(Some(Livraison::Perte(n)))
+                }
+                Err(broadcast::error::TryRecvError::Empty) => Ok(None),
+                Err(broadcast::error::TryRecvError::Closed) => Err(FinAbonnement::Ferme),
+            },
+            Entree::Strict(rx) => match rx.try_recv() {
+                Ok(t) => {
+                    self.cpt.livrees.fetch_add(1, Relaxed);
+                    Ok(Some(Livraison::Trame(t)))
+                }
+                Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+                Err(mpsc::error::TryRecvError::Disconnected)
+                    if self.raison.load(Relaxed) == RAISON_DEBORDEMENT =>
+                {
+                    Err(FinAbonnement::Debordement)
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => Err(FinAbonnement::Ferme),
+            },
+        }
+    }
+
     pub fn compteurs(&self) -> CompteursAbonnement {
         CompteursAbonnement {
             livrees: self.cpt.livrees.load(Relaxed),
@@ -1333,6 +1366,83 @@ mod tests {
         let i = f.instantane(id).unwrap();
         assert_eq!((i.recues, i.perdues), (5, 3));
         f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lecture_sans_attente_rend_none_quand_rien_n_attend() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _tx) = banc(&mut f, cfg("a")).await;
+        let mut t = tele(&f, id, 4).await;
+        let mut s = strict(&f, id, 4).await;
+        for abo in [&mut t, &mut s] {
+            assert_eq!(abo.suivante_sans_attente(), Ok(None));
+            let c = abo.compteurs();
+            assert_eq!((c.livrees, c.perdues, c.filtrees), (0, 0, 0));
+        }
+        assert_eq!(f.instantane(id).unwrap().perdues, 0);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lecture_sans_attente_signale_la_perte_puis_les_trames() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut tx) = banc(&mut f, cfg("a")).await;
+        let mut abo = tele(&f, id, 2).await;
+        for n in 1..=5 {
+            tx.send(trame(n)).await.unwrap();
+        }
+        sleep(MS).await;
+        assert_eq!(abo.suivante_sans_attente(), Ok(Some(Livraison::Perte(3))));
+        for attendu in [4, 5] {
+            match abo.suivante_sans_attente() {
+                Ok(Some(Livraison::Trame(t))) => assert_eq!(t.seq, attendu),
+                autre => panic!("trame attendue, reçu {autre:?}"),
+            }
+        }
+        assert_eq!(abo.suivante_sans_attente(), Ok(None));
+        let c = abo.compteurs();
+        assert_eq!((c.livrees, c.perdues), (2, 3));
+        assert_eq!(f.instantane(id).unwrap().perdues, 3);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lecture_sans_attente_stricte_vide_la_file_avant_debordement() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut tx) = banc(&mut f, cfg("a")).await;
+        let mut abo = strict(&f, id, 2).await;
+        for n in 1..=3 {
+            tx.send(trame(n)).await.unwrap();
+        }
+        sleep(MS).await;
+        for attendu in [1, 2] {
+            match abo.suivante_sans_attente() {
+                Ok(Some(Livraison::Trame(t))) => assert_eq!(t.seq, attendu),
+                autre => panic!("trame attendue, reçu {autre:?}"),
+            }
+        }
+        assert_eq!(abo.suivante_sans_attente(), Err(FinAbonnement::Debordement));
+        let c = abo.compteurs();
+        assert_eq!((c.livrees, c.perdues), (2, 1));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lecture_sans_attente_rend_ferme_apres_l_arret() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut tx) = banc(&mut f, cfg("a")).await;
+        let mut t = tele(&f, id, 4).await;
+        let mut s = strict(&f, id, 4).await;
+        tx.send(trame(1)).await.unwrap();
+        sleep(MS).await;
+        f.arreter().await;
+        for abo in [&mut t, &mut s] {
+            assert!(matches!(
+                abo.suivante_sans_attente(),
+                Ok(Some(Livraison::Trame(_)))
+            ));
+            assert_eq!(abo.suivante_sans_attente(), Err(FinAbonnement::Ferme));
+        }
     }
 
     #[tokio::test(start_paused = true)]
