@@ -48,7 +48,7 @@ pub struct Manifeste {                         // valeur Rust statique fournie p
     pub besoins: &'static [Besoin],            // Besoin { capacite: "can.lire", role: "liaison" }
     pub dependances: &'static [Dependance],    // Dependance { id, version_min, optionnelle }
     pub fournit: &'static [&'static str],      // liens de messages offerts
-    pub budgets: Budgets, pub delai_arret: Duration, pub battement_max: Option<Duration>,
+    pub budgets: Budgets, pub delai_arret: Duration, pub delai_demarrage: Duration, pub battement_max: Option<Duration>,
 }
 pub enum EtatModule { Arrete, Demarrage, EnMarche, Degrade, EnEchec, Relance, EnArret, Quarantaine }
 pub enum ErreurModule { Transitoire(String), Permanente(String), Configuration(String), Dependance(String), Ressource(String) }
@@ -68,6 +68,7 @@ pub struct Bilan { pub complet: bool, pub resume: String }
 | `fournit` | noms des liens de messages que le module offre (MOD-31) |
 | `budgets` | limites déclarées (MOD-11, MOD-34) |
 | `delai_arret` | durée accordée entre la demande d'arrêt et l'interruption (MOD-21) |
+| `delai_demarrage` | durée accordée entre un passage en `Demarrage` (premier lancement et chaque relance) et `ctx.pret()` ; au-delà, le module est arrêté pour de bon (ADR-0006 D1) ; nul refusé, aucun plafond (Q-46) |
 | `battement_max` | si présent, silence maximal toléré entre deux `battement()` (MOD-27) |
 
 Le type `Budgets` regroupe les budgets d'ADR-0001 D7 (files d'entrée, sessions ouvertes,
@@ -136,11 +137,11 @@ Essai : à chaque transition, l'état observé change ; état inconnu impossible
 |---|---|---|---|
 | `Arrete` | `Demarrage` | démarrage demandé, dépendances prêtes | opérateur (assemblage) puis superviseur |
 | `Demarrage` | `EnMarche` | `ctx.pret()` | module |
-| `Demarrage` | `EnEchec` | `Err`, panique | superviseur |
+| `Demarrage` | `EnEchec` | `Err`, panique, délai de démarrage dépassé (ADR-0006) | superviseur |
 | `Demarrage` | `EnArret` | retour `Ok` avant `pret()` | module |
 | `Demarrage` | `EnArret` | arrêt demandé avant `pret()` | superviseur |
-| `EnMarche` | `Degrade` | `ctx.degrade(raison)` | module |
-| `Degrade` | `EnMarche` | `ctx.retabli()` | module |
+| `EnMarche` | `Degrade` | `ctx.degrade(raison)`, ou un prérequis tombé (ADR-0006 D2) | module ; orchestre |
+| `Degrade` | `EnMarche` | `ctx.retabli()` et aucun prérequis tombé | module ; orchestre |
 | `EnMarche`, `Degrade` | `EnEchec` | `Err`, panique, battement manqué (MOD-27) | superviseur |
 | `EnMarche`, `Degrade` | `EnArret` | arrêt demandé ; retour `Ok` (MOD-26) | opérateur ou superviseur ; module |
 | `EnArret` | `Arrete` | tâche terminée, ou interrompue après `delai_arret` | superviseur |
@@ -156,7 +157,7 @@ Tout état figure comme source et comme destination : aucun état orphelin (`Qua
 atteint depuis `EnEchec` et quitté vers `Arrete` ; `EnEchec` est atteint depuis trois états).
 
 **MOD-14 : transitions légales seulement.**
-Doit : seul le déclencheur du tableau peut provoquer une transition ; un module ne peut ni se mettre en `EnEchec` lui-même ni quitter `Quarantaine`.
+Doit : seul le déclencheur du tableau peut provoquer une transition ; un module ne peut ni se mettre en `EnEchec` lui-même ni quitter `Quarantaine`. Il ne peut pas non plus effacer la chute d'un prérequis : `ctx.retabli()` n'efface que la dégradation qu'il a lui-même demandée (ADR-0006 D2).
 État actuel : n'existe pas.
 Essai : essai de toutes les paires (état, état) : seules celles du tableau passent.
 
@@ -166,9 +167,9 @@ Doit : le démarrage suit l'ordre topologique du graphe des dépendances déclar
 Essai : chaîne A→B→C : démarrage C, B, A ; arrêt A, B, C (journal des états).
 
 **MOD-16 : dépendance qui n'est pas prête.**
-Doit : si une dépendance obligatoire n'atteint pas `EnMarche`, ses dépendants restent `Arrete` avec la cause (nom de la dépendance, son état). Ils ne passent jamais par `Demarrage`.
+Doit : si une dépendance obligatoire n'atteint pas `EnMarche`, ses dépendants restent `Arrete` avec la cause (nom de la dépendance, son état). Ils ne passent jamais par `Demarrage`. Une dépendance encore en `Demarrage` à l'expiration de son `delai_demarrage` est arrêtée définitivement (`EnEchec` puis `Arrete`, sans relance, erreur `Permanente` « délai de démarrage dépassé ») ; ses dépendants sont écartés avec la raison ``prérequis `<nom>` : <état> (<raison>)``, par exemple ``prérequis `b` : Arrete (erreur permanente : délai de démarrage dépassé)`` (ADR-0006 D1).
 État actuel : n'existe pas.
-Essai : dépendance en `EnEchec` : dépendants `Arrete`, cause lisible ; plan §8.3 n° 10.
+Essai : dépendance en `EnEchec` : dépendants `Arrete`, cause lisible ; plan §8.3 n° 10. Délai dépassé : `prerequis_jamais_pret_ecarte_ses_dependants_avec_la_raison`.
 
 ## 5. Point d'entrée et `ModuleContext`
 
@@ -390,15 +391,13 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 
 ## 13. Points ouverts
 
-- Cascade quand une dépendance obligatoire tombe en marche : ses dépendants s'arrêtent-ils
-  (`EnArret` avec cause) ou passent-ils en `Degrade` ? Aujourd'hui MOD-16 ne traite que le démarrage.
+- Cascade quand une dépendance obligatoire tombe en marche : **fermé** (Q-28, ADR-0006 D2, D-05b3) : ses dépendants passent `Degrade`.
 - Réserve d'exécution du superviseur et de l'arrêt (plan §2.2.3) : aucune garantie dans un seul
   runtime ; à étudier (ADR-0001 §5).
 - Contrôle de D6 (un module n'appelle pas `std::fs`, `std::net`, `rusqlite`) : lints clippy
   `disallowed_types` et `disallowed_methods`, contrôle des dépendances des crates de modules.
 - Forme exacte de `Budgets`, de `Besoin` et de `Dependance` : fixée en phase D, après mesures.
-- Échéance de `pret()` : le manifeste n'a pas de champ de délai de démarrage ; un module qui ne
-  rend jamais `pret()` reste `Demarrage`. À décider avec B-13.
+- Échéance de `pret()` : **fermé** (Q-27, ADR-0006 D1, D-05b3) : champ `delai_demarrage` du manifeste.
 - Nettoyage des ressources d'un module interrompu : le contrat repose sur `Drop` ; à vérifier avec le journal.
 - Fonctionnalité `signal` de tokio pour Ctrl+C (B-06) : à valider par le coordinateur.
 
@@ -421,7 +420,7 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - Un module n'est lancé que si ses prérequis sont en marche (`EnMarche`) ou `Degrade`. Sinon il est écarté, avec la raison, et ne passe jamais par `Demarrage` (MOD-16). Un écartement se propage à ses dépendants.
 - Un prérequis qui est passé par `EnMarche` puis a fini avant d'être vu compte comme en marche : l'historique de sa santé fait foi (`prerequis_en_marche`, `orchestre.rs`).
 - Arrêt en ordre inverse du plan (D-05a), un module après l'autre ; les prérequis précédant toujours leurs dépendants dans le plan, un module est arrêté avant ses prérequis : le suivant n'est arrêté qu'une fois le précédent fini, avec le délai de son manifeste appliqué par son superviseur.
-- Lancement non séquentiel (D-05a, corrige D03B-01) : chaque module attend ses propres prérequis, et seulement eux. Un module sans `battement_max` qui n'appelle jamais `pret()` retient seulement ceux qui en dépendent, jusqu'à l'arrêt. Les prérequis d'un même module sont attendus l'un après l'autre (D05A-02, limite connue). Aucun ordre de lancement n'est promis entre modules sans lien.
+- Lancement non séquentiel (D-05a, corrige D03B-01) : chaque module attend ses propres prérequis, et seulement eux. Un module sans `battement_max` qui n'appelle jamais `pret()` retient seulement ceux qui en dépendent, jusqu'à l'expiration de son délai de démarrage (D-05b3). Les prérequis d'un même module sont attendus l'un après l'autre (D05A-02, limite connue). Aucun ordre de lancement n'est promis entre modules sans lien.
 - Si l'`Orchestre` est lâché sans appeler `arreter`, les supervisions déjà lancées continuent (aucun `Drop` ne les arrête), et plus aucun module n'est lancé (D-05a, D03B-03).
 
 ## Précisions de la phase D (D-06a, liens de messages, relu par Fable, 21/12/2026)
@@ -451,7 +450,7 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 
 - `travaux` borne les émissions du module dont l'appel n'est pas revenu ou dont la demande est encore dans la file du bus ; il ne borne pas le débit. Après un `Echeance`, la part reste prise jusqu'à ce que le bus retire la demande : réémettre aussitôt peut rendre `FilePleine`, compté dans `travaux.refus` (Q-44).
 - Plafonds de sûreté du manifeste (Q-40) : `delai_arret` ≤ 60 s et `battement_max` ≤ 60 s, borne incluse. Au-delà : `ErreurRegistre::DureeHorsBornes { id, champ }` (`"delai_arret"` nommé d'abord, puis `"battement_max"`). Battement plus lent que 60 s : `battement_max: None`. Durées nulles acceptées. MOD-12 : 14 variantes.
-- A7b : `battement_max = Some(Duration::MAX)` faisait paniquer la supervision ; fermé pour tout manifeste par le plafond, ouvert (gravité basse) pour `superviser` appelé seul : correction en D-05b3 (`checked_add`).
+- A7b : `battement_max = Some(Duration::MAX)` faisait paniquer la supervision ; fermé pour tout manifeste par le plafond, corrigé en D-05b3 pour `superviser` appelé seul (`checked_add`).
 - `can_lire` garde son contrat : il attend tant que la file de commandes du bus est pleine, rend `Fermee` si le bus tombe pendant l'attente. Un `can_lire` oublié laisse un abonnement ouvert jusqu'à la purge et garde sa `session` : il ne pénalise que son module.
 - Un module dont un `Waker` panique perd son abonnement ou sa réponse, sans toucher le bus ni les autres modules.
 - Reste : aucun contrôle de la somme des `travaux` contre `capacite_emission` ; aucun budget de débit ; une demande morte garde sa place et sa part jusqu'à son tour ; `std::mem::forget` du futur d'`emettre` perd la part du module pour toujours (lui seul).
@@ -479,6 +478,25 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - Un fournisseur appelle `pret()` avant d'attendre `suivant` : ses consommateurs ne sont lancés qu'une fois le fournisseur en marche (MOD-31).
 - Types publics ajoutés sans ADR (services déjà au contrat §5, `lien_fourni` par Q-31) : `LienModule`, `LiensFournis`, `Stockage`, `GenreLien`, `LienAssemble`, champs `Ressources.liens` et `ModuleALancer.config`. `API` reste 0.1.0 (Q-46).
 - À corriger dans `liens.rs` quand le fichier sera ouvert : le commentaire de `CompteursLien::refus` dit « toujours 0 dans ce paquet » ; un `LienModule` y met désormais ses `Refus` (MOD-30).
+
+## Précisions de la phase D (D-05b3, délai de démarrage et cascade, niveau 2, ADR-0006, 21/12/2026)
+
+- Le délai de démarrage est compté à chaque lancement, depuis le passage en `Demarrage` (premier lancement et relances). Après `pret()` il ne coûte plus rien. Délai et battement au même instant : le délai gagne, sans relance.
+- Délai dépassé : tâche interrompue, poignées mortes, `Demarrage` → `EnEchec` → `Arrete`, raison « erreur permanente : délai de démarrage dépassé », pas de bilan, aucun échec compté dans la fenêtre. Le constat et le passage en `EnEchec` sont faits d'un seul geste : un `pret()` arrivé après l'échéance est refusé (D05B3-01).
+- Le délai n'agit qu'à un point d'attente (MOD-22). La minuterie a une résolution d'une milliseconde : un `pret()` dans la dernière milliseconde n'est pas garanti.
+- `Reglages.delai_demarrage` est une `Option` : `superviser` seul peut ne pas borner le démarrage (`None`). Par l'orchestre, c'est toujours `Some` (manifeste).
+- Délai nul refusé à l'assemblage : `ErreurRegistre::DureeHorsBornes { id, champ: "delai_demarrage" }`, contrôlé après `delai_arret` et `battement_max`. Aucun plafond (à décider en D-09) ; un délai qui déborde vaut « pas de minuterie ». `API` reste 0.1.0 (Q-46). MOD-12 : toujours 14 variantes.
+- Un prérequis est « tombé » s'il est en `Demarrage` (relance), `EnEchec`, `Relance`, `Quarantaine`, ou `Arrete` sans bilan. `EnMarche`, `Degrade`, `EnArret` et `Arrete` avec bilan (fin normale, arrêt demandé, erreur pendant l'arrêt) ne sont pas une chute (Q-34).
+- Un dépendant en marche dont un prérequis est tombé est `Degrade`, raison `prérequis tombé : a, b`, suivie de ` ; <raison du module>` s'il a aussi demandé `degrade`. Il n'est ni arrêté ni relancé. La liste des prérequis tombés survit à sa propre relance (`Degrade` dès son `pret()`) ; sa raison demandée, non.
+- Un prérequis `Degrade` n'est pas tombé : pas de propagation d'étage en étage.
+- Prérequis en quarantaine, arrêté sur erreur, ou dont le délai est dépassé pendant une relance : ses dépendants restent `Degrade` jusqu'à une action de l'opérateur (Q-47).
+- Un dépendant pas encore lancé dont un prérequis est déjà passé par `EnMarche` puis mort est lancé quand même (règle D-03b) et devient `Degrade` dès son `pret()`.
+- Raison d'écartement : ``prérequis `<nom>` : <état>``, suivie de ` (<raison>)` si la santé du prérequis en porte une.
+- Un second `ctx.degrade(raison)` en `Degrade` met la raison à jour. `degrade` avant `pret()` est sans effet.
+- `Sante.raison` est un texte, pas une preuve : un module peut écrire lui-même « prérequis tombé : x ». La santé du prérequis fait foi. Il ne peut pas masquer une chute réelle.
+- Les veilleurs (une tâche par prérequis qui a un dépendant) sortent dès l'arrêt demandé : pendant l'arrêt ordonné, plus rien n'est signalé. Ils sortent aussi si l'orchestre est lâché sans `arreter` : la santé des dépendants se fige alors (`Degrade` gardé à tort, ou chute non vue).
+- Arrêt d'un prérequis seul par son `Suivi` alors qu'il est en panne : pendant l'attente de relance, ses dépendants restent `Degrade` ; pendant le `Demarrage` de la relance, ils reviennent `EnMarche`. À revoir avec la remise en marche par l'opérateur (Q-36).
+- A7b : fermé aussi pour `superviser` seul. Un `battement_max` qui déborde vaut « aucune surveillance ».
 
 ## Liste d'audit des packs (Q-35, Q-49)
 
