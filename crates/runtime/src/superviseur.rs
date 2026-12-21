@@ -17,6 +17,8 @@ use tokio::time::Instant;
 pub struct Reglages {
     pub instance: String,
     pub delai_arret: Duration,
+    /// Durée accordée entre un lancement et `pret()`. `None` : aucune limite (superviseur seul).
+    pub delai_demarrage: Option<Duration>,
     pub battement_max: Option<Duration>,
     /// Échecs relançables tolérés sur `fenetre_relances` ; un de plus mène en quarantaine.
     pub relances: u32,
@@ -28,6 +30,7 @@ impl Reglages {
         Self {
             instance: instance.to_string(),
             delai_arret: m.delai_arret,
+            delai_demarrage: Some(m.delai_demarrage),
             battement_max: m.battement_max,
             relances: m.budgets.relances,
             fenetre_relances: m.budgets.fenetre_relances,
@@ -74,6 +77,10 @@ pub(crate) struct Interne {
     pub(crate) fini: bool,
     /// Les `REFUS_MAX` derniers refus de services, jamais vidés par une relance.
     pub(crate) refus: Vec<EvenementRefus>,
+    /// Dégradation demandée par le module ; remise à `None` à chaque lancement.
+    pub(crate) raison_module: Option<String>,
+    /// Instances des prérequis tombés ; gardée d'un lancement à l'autre.
+    pub(crate) prerequis_tombes: Vec<String>,
 }
 
 /// Seul point de changement d'état : refuse une transition illégale (rend `false`).
@@ -93,6 +100,36 @@ pub(crate) fn passer(i: &mut Interne, vers: EtatModule, note: &str) -> bool {
         note: note.to_string(),
     });
     true
+}
+
+/// Seul endroit qui décide de `Degrade` : le module l'a demandé, ou un prérequis est tombé.
+/// Rend vrai si quelque chose a changé.
+pub(crate) fn accorder(i: &mut Interne) -> bool {
+    let texte = if i.prerequis_tombes.is_empty() {
+        i.raison_module.clone()
+    } else {
+        let tombes = format!("prérequis tombé : {}", i.prerequis_tombes.join(", "));
+        Some(match &i.raison_module {
+            Some(m) => format!("{tombes} ; {m}"),
+            None => tombes,
+        })
+    };
+    match (i.sante.etat, texte) {
+        (EtatModule::EnMarche, Some(t)) => {
+            let ok = passer(i, EtatModule::Degrade, &t);
+            i.sante.raison = Some(t);
+            ok
+        }
+        (EtatModule::Degrade, None) => {
+            i.sante.raison = None;
+            passer(i, EtatModule::EnMarche, "rétabli")
+        }
+        (EtatModule::Degrade, Some(t)) if i.sante.raison.as_deref() != Some(&t) => {
+            i.sante.raison = Some(t);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Poignée d'observation et de commande. Clonable.
@@ -129,6 +166,27 @@ impl Suivi {
         })
     }
 
+    /// Appelé par l'orchestre : le prérequis `nom` est tombé (`true`) ou revenu (`false`). Sans doublon.
+    pub(crate) fn signaler_prerequis(&self, nom: &str, tombe: bool) {
+        self.etat.send_if_modified(|i| {
+            let present = i.prerequis_tombes.iter().position(|n| n == nom);
+            match (present, tombe) {
+                (None, true) => i.prerequis_tombes.push(nom.to_string()),
+                (Some(p), false) => {
+                    i.prerequis_tombes.remove(p);
+                }
+                _ => return false,
+            }
+            accorder(i);
+            true
+        });
+    }
+
+    /// Pour un veilleur : attendre un changement de ce module.
+    pub(crate) fn lecture(&self) -> watch::Receiver<Interne> {
+        self.lecture.clone()
+    }
+
     /// Attend que l'état courant soit `etat`. Rend `false` si la supervision se termine dans un autre état.
     /// Un état traversé brièvement peut ne pas être vu : pour savoir si le module y est passé,
     /// lire `sante().historique`.
@@ -161,6 +219,7 @@ enum Fin {
     Tache(Result<Result<Bilan, ErreurModule>, JoinError>),
     Arret,
     BattementManque,
+    DemarrageTropLong,
 }
 
 /// Lance la tâche de supervision d'un module. Le `JoinHandle` rend la santé finale.
@@ -193,6 +252,8 @@ pub(crate) fn superviser_avec(
         dernier_battement: Instant::now(),
         fini: false,
         refus: Vec::new(),
+        raison_module: None,
+        prerequis_tombes: Vec::new(),
     });
     let etat = Arc::new(etat);
     let (arret, _) = watch::channel(false);
@@ -222,14 +283,22 @@ async fn boucle(
     let mut attente = ATTENTE_INITIALE;
     let mut echecs: VecDeque<Instant> = VecDeque::new();
     let mut generation = 0u64;
+    // Un battement qui déborde vaut aucune surveillance (A7b).
+    let echeance_battement = || {
+        r.battement_max
+            .and_then(|d| lecture.borrow().dernier_battement.checked_add(d))
+    };
     'vie: loop {
         // 1. Lancement : l'appel de `entree` est dans la tâche, une panique de la fabrique est rattrapée.
         generation += 1;
         let debut = Instant::now();
+        let echeance_demarrage = r.delai_demarrage.and_then(|d| debut.checked_add(d));
+        let mut demarre = false;
         etat.send_modify(|i| {
             passer(i, EtatModule::Demarrage, "lancement");
             // La raison d'un lancement précédent ne se lit pas sur le nouveau (D03A-04).
             i.sante.raison = None;
+            i.raison_module = None;
             i.sante.lancements += 1;
             i.generation = generation;
             i.dernier_battement = debut;
@@ -248,18 +317,24 @@ async fn boucle(
         let entree_tache = entree.clone();
         let mut tache = tokio::spawn(async move { entree_tache(ctx).await });
 
-        // 2. Premier événement : fin de la tâche, arrêt demandé, battement manqué.
+        // 2. Premier événement : fin de la tâche, arrêt demandé, délai de démarrage, battement manqué.
+        // À délai et battement simultanés, le délai gagne (ordre des branches, `biased`).
         let fin = loop {
-            let echeance = r
-                .battement_max
-                .map(|d| lecture.borrow().dernier_battement + d);
+            let echeance = echeance_battement();
             tokio::select! {
                 biased;
                 res = &mut tache => break Fin::Tache(res),
                 _ = arret_rx.wait_for(|d| *d) => break Fin::Arret,
+                _ = tokio::time::sleep_until(echeance_demarrage.unwrap_or(debut)), if !demarre && echeance_demarrage.is_some() => {
+                    if lecture.borrow().sante.etat == EtatModule::Demarrage {
+                        break Fin::DemarrageTropLong;
+                    }
+                    // Prêt à temps : la minuterie ne sert plus pour ce lancement.
+                    demarre = true;
+                }
                 _ = tokio::time::sleep_until(echeance.unwrap_or(debut)), if echeance.is_some() => {
                     // Un battement a pu arriver pendant l'attente : on revérifie.
-                    let reel = r.battement_max.map(|d| lecture.borrow().dernier_battement + d);
+                    let reel = echeance_battement();
                     if reel.is_some_and(|e| Instant::now() >= e) {
                         break Fin::BattementManque;
                     }
@@ -314,6 +389,12 @@ async fn boucle(
                 let _ = (&mut tache).await;
                 vivant.store(false, Release);
                 ErreurModule::Transitoire("battement manqué".to_string())
+            }
+            Fin::DemarrageTropLong => {
+                tache.abort();
+                let _ = (&mut tache).await;
+                vivant.store(false, Release);
+                ErreurModule::Permanente("délai de démarrage dépassé".to_string())
             }
         };
 
@@ -394,14 +475,15 @@ mod tests {
     use super::*;
     use crate::{adapter, point_entree};
     use std::future::{ready, Ready};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use tokio::sync::Notify;
+    use tokio::sync::{mpsc, Notify};
 
     fn reglages(relances: u32) -> Reglages {
         Reglages {
             instance: "test".to_string(),
             delai_arret: Duration::from_secs(5),
+            delai_demarrage: None,
             battement_max: None,
             relances,
             fenetre_relances: Duration::from_secs(3600),
@@ -989,5 +1071,358 @@ mod tests {
             .any(|t| t.vers == EtatModule::Degrade));
         suivi.demander_arret();
         let _ = fin.await;
+    }
+
+    /// Régression A7b : un battement énorme ne fait pas paniquer la supervision.
+    #[tokio::test(start_paused = true)]
+    async fn battement_enorme_ne_fait_pas_paniquer_la_supervision() {
+        let r = Reglages {
+            battement_max: Some(Duration::MAX),
+            ..reglages(0)
+        };
+        let (s, fin) = superviser(r, module_sage());
+        assert!(s.attendre(EtatModule::EnMarche).await);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(s.etat(), EtatModule::EnMarche);
+        s.demander_arret();
+        let sante = fin.await.expect("la supervision ne panique pas");
+        assert_eq!(sante.etat, EtatModule::Arrete);
+        assert!(sante.bilan.is_some_and(|b| b.complet));
+    }
+
+    // --- D-05b3 : délai de démarrage et deux causes de `Degrade` ---
+
+    fn avec_delai(relances: u32, delai: Option<Duration>) -> Reglages {
+        Reglages {
+            delai_demarrage: delai,
+            ..reglages(relances)
+        }
+    }
+
+    /// N'appelle jamais `pret()` ; un témoin compte les tours de son corps.
+    fn muet(temoin: Arc<AtomicUsize>) -> PointEntree {
+        point_entree(move |_ctx| {
+            let temoin = temoin.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    temoin.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        })
+    }
+
+    fn vers(s: &Sante) -> Vec<EtatModule> {
+        s.historique.iter().map(|t| t.vers).collect()
+    }
+
+    /// Le module envoie son contexte au test puis attend `fin` ; il échoue si `echec` est levé.
+    fn module_a_contexte(
+        tx: mpsc::UnboundedSender<ModuleContext>,
+        fin: Arc<Notify>,
+        echec: Arc<AtomicBool>,
+    ) -> PointEntree {
+        point_entree(move |ctx| {
+            let (tx, fin, echec) = (tx.clone(), fin.clone(), echec.clone());
+            async move {
+                let _ = tx.send(ctx);
+                fin.notified().await;
+                if echec.load(Ordering::SeqCst) {
+                    return Err(ErreurModule::Transitoire("panne".into()));
+                }
+                Ok(bilan("propre"))
+            }
+        })
+    }
+
+    struct Banc {
+        suivi: Suivi,
+        fin: JoinHandle<Sante>,
+        contextes: mpsc::UnboundedReceiver<ModuleContext>,
+        arret_module: Arc<Notify>,
+        echec: Arc<AtomicBool>,
+    }
+
+    fn banc(r: Reglages) -> Banc {
+        let (tx, contextes) = mpsc::unbounded_channel();
+        let arret_module = Arc::new(Notify::new());
+        let echec = Arc::new(AtomicBool::new(false));
+        let (suivi, fin) = superviser(
+            r,
+            module_a_contexte(tx, arret_module.clone(), echec.clone()),
+        );
+        Banc {
+            suivi,
+            fin,
+            contextes,
+            arret_module,
+            echec,
+        }
+    }
+
+    impl Banc {
+        async fn contexte(&mut self) -> ModuleContext {
+            self.contextes.recv().await.unwrap()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delai_de_demarrage_depasse_arrete_le_module() {
+        let temoin = Arc::new(AtomicUsize::new(0));
+        let debut = Instant::now();
+        let (s, fin) = superviser(
+            avec_delai(5, Some(Duration::from_secs(10))),
+            muet(temoin.clone()),
+        );
+        tokio::time::sleep(Duration::from_millis(9_999)).await;
+        assert_eq!(s.etat(), EtatModule::Demarrage);
+        let sante = fin.await.unwrap();
+        assert_eq!(debut.elapsed(), Duration::from_secs(10));
+        assert_eq!(sante.etat, EtatModule::Arrete);
+        assert_eq!(
+            vers(&sante),
+            [
+                EtatModule::Demarrage,
+                EtatModule::EnEchec,
+                EtatModule::Arrete
+            ]
+        );
+        assert!(sante
+            .raison
+            .as_deref()
+            .is_some_and(|r| r.contains("délai de démarrage dépassé")));
+        assert_eq!(sante.lancements, 1);
+        assert_eq!(sante.bilan, None);
+        let vu = temoin.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            temoin.load(Ordering::SeqCst),
+            vu,
+            "la tâche est interrompue"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pret_avant_le_delai_desarme_la_minuterie() {
+        let entree = point_entree(|ctx| async move {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            ctx.pret();
+            ctx.arret().await;
+            Ok(bilan("propre"))
+        });
+        let (s, fin) = superviser(avec_delai(5, Some(Duration::from_secs(10))), entree);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(s.etat(), EtatModule::EnMarche);
+        s.demander_arret();
+        assert_eq!(fin.await.unwrap().lancements, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delai_s_applique_a_chaque_lancement() {
+        let appels = Arc::new(AtomicUsize::new(0));
+        let entree = point_entree(move |ctx| {
+            let appels = appels.clone();
+            async move {
+                if appels.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ctx.pret();
+                    return Err(ErreurModule::Transitoire("panne".into()));
+                }
+                ctx.arret().await;
+                Ok(bilan("propre"))
+            }
+        });
+        let debut = Instant::now();
+        let (_s, fin) = superviser(avec_delai(5, Some(Duration::from_secs(10))), entree);
+        let sante = fin.await.unwrap();
+        assert_eq!(sante.lancements, 2);
+        assert_eq!(sante.etat, EtatModule::Arrete);
+        // Attente initiale de relance (100 ms), puis le délai compté depuis le second lancement.
+        assert_eq!(debut.elapsed(), Duration::from_millis(10_100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sans_delai_aucune_limite() {
+        let (s, fin) = superviser(avec_delai(5, None), muet(Arc::new(AtomicUsize::new(0))));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(s.etat(), EtatModule::Demarrage);
+        s.demander_arret();
+        assert!(fin.await.unwrap().bilan.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delai_de_demarrage_enorme_ne_deborde_pas() {
+        let (s, fin) = superviser(
+            avec_delai(5, Some(Duration::MAX)),
+            muet(Arc::new(AtomicUsize::new(0))),
+        );
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(s.etat(), EtatModule::Demarrage);
+        s.demander_arret();
+        assert!(fin.await.unwrap().bilan.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delai_et_battement_au_meme_instant_le_delai_gagne() {
+        let r = Reglages {
+            battement_max: Some(Duration::from_secs(10)),
+            ..avec_delai(5, Some(Duration::from_secs(10)))
+        };
+        let (_s, fin) = superviser(r, muet(Arc::new(AtomicUsize::new(0))));
+        let sante = fin.await.unwrap();
+        assert_eq!(sante.etat, EtatModule::Arrete);
+        assert_eq!(sante.lancements, 1);
+        assert!(sante
+            .raison
+            .as_deref()
+            .is_some_and(|r| r.contains("délai de démarrage dépassé")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arret_demande_avant_le_delai_reste_un_arret() {
+        let entree = point_entree(|ctx| async move {
+            ctx.arret().await;
+            Ok(bilan("propre"))
+        });
+        let (s, fin) = superviser(avec_delai(5, Some(Duration::from_secs(10))), entree);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        s.demander_arret();
+        let sante = fin.await.unwrap();
+        assert_eq!(sante.bilan, Some(bilan("propre")));
+        assert_eq!(sante.lancements, 1);
+        assert!(sante.derniere_erreur.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_tombe_degrade_puis_retablit() {
+        let mut b = banc(reglages(5));
+        b.contexte().await.pret();
+        b.suivi.signaler_prerequis("p", true);
+        assert_eq!(b.suivi.etat(), EtatModule::Degrade);
+        assert_eq!(
+            b.suivi.sante().raison.as_deref(),
+            Some("prérequis tombé : p")
+        );
+        b.suivi.signaler_prerequis("p", true);
+        b.suivi.signaler_prerequis("p", false);
+        b.suivi.signaler_prerequis("p", false);
+        let sante = b.suivi.sante();
+        assert_eq!(sante.etat, EtatModule::EnMarche);
+        assert_eq!(sante.raison, None);
+        assert_eq!(
+            vers(&sante),
+            [
+                EtatModule::Demarrage,
+                EtatModule::EnMarche,
+                EtatModule::Degrade,
+                EtatModule::EnMarche
+            ]
+        );
+        b.arret_module.notify_one();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retabli_du_module_n_efface_pas_un_prerequis_tombe() {
+        let mut b = banc(reglages(5));
+        let ctx = b.contexte().await;
+        ctx.pret();
+        b.suivi.signaler_prerequis("p", true);
+        ctx.retabli();
+        assert_eq!(b.suivi.etat(), EtatModule::Degrade);
+        b.suivi.signaler_prerequis("p", false);
+        assert_eq!(b.suivi.etat(), EtatModule::EnMarche);
+        b.arret_module.notify_one();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_revenu_n_efface_pas_la_degradation_du_module() {
+        let mut b = banc(reglages(5));
+        let ctx = b.contexte().await;
+        ctx.pret();
+        ctx.degrade("x");
+        b.suivi.signaler_prerequis("p", true);
+        b.suivi.signaler_prerequis("p", false);
+        let sante = b.suivi.sante();
+        assert_eq!(sante.etat, EtatModule::Degrade);
+        assert_eq!(sante.raison.as_deref(), Some("x"));
+        ctx.retabli();
+        assert_eq!(b.suivi.etat(), EtatModule::EnMarche);
+        b.arret_module.notify_one();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_tombe_avant_pret_degrade_des_pret() {
+        let mut b = banc(reglages(5));
+        let ctx = b.contexte().await;
+        b.suivi.signaler_prerequis("p", true);
+        let avant = b.suivi.sante();
+        assert_eq!(avant.etat, EtatModule::Demarrage);
+        assert_eq!(vers(&avant), [EtatModule::Demarrage]);
+        ctx.pret();
+        let sante = b.suivi.sante();
+        assert_eq!(
+            vers(&sante),
+            [
+                EtatModule::Demarrage,
+                EtatModule::EnMarche,
+                EtatModule::Degrade
+            ]
+        );
+        assert_eq!(sante.raison.as_deref(), Some("prérequis tombé : p"));
+        b.arret_module.notify_one();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_tombe_survit_a_la_relance_du_dependant() {
+        let mut b = banc(reglages(5));
+        let ctx = b.contexte().await;
+        ctx.pret();
+        ctx.degrade("avant");
+        b.suivi.signaler_prerequis("p", true);
+        b.echec.store(true, Ordering::SeqCst);
+        b.arret_module.notify_one();
+        let ctx2 = b.contexte().await;
+        b.echec.store(false, Ordering::SeqCst);
+        ctx2.pret();
+        let sante = b.suivi.sante();
+        assert_eq!(sante.lancements, 2);
+        assert_eq!(sante.etat, EtatModule::Degrade);
+        assert_eq!(sante.raison.as_deref(), Some("prérequis tombé : p"));
+        b.arret_module.notify_one();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signalement_hors_marche_est_sans_transition() {
+        // `Relance`
+        let mut b = banc(reglages(5));
+        b.contexte().await;
+        b.echec.store(true, Ordering::SeqCst);
+        b.arret_module.notify_one();
+        assert!(b.suivi.attendre(EtatModule::Relance).await);
+        let avant = b.suivi.sante().historique.len();
+        b.suivi.signaler_prerequis("p", true);
+        assert_eq!(b.suivi.etat(), EtatModule::Relance);
+        assert_eq!(b.suivi.sante().historique.len(), avant);
+        b.suivi.demander_arret();
+        b.fin.await.unwrap();
+
+        // `Quarantaine`
+        let mut b = banc(reglages(0));
+        b.contexte().await;
+        b.echec.store(true, Ordering::SeqCst);
+        b.arret_module.notify_one();
+        assert!(b.suivi.attendre(EtatModule::Quarantaine).await);
+        let avant = b.suivi.sante().historique.len();
+        b.suivi.signaler_prerequis("p", true);
+        assert_eq!(b.suivi.etat(), EtatModule::Quarantaine);
+        assert_eq!(b.suivi.sante().historique.len(), avant);
+
+        // `Arrete`
+        let mut b = banc(reglages(5));
+        b.contexte().await;
+        b.arret_module.notify_one();
+        let sante = b.fin.await.unwrap();
+        b.suivi.signaler_prerequis("p", true);
+        assert_eq!(b.suivi.etat(), EtatModule::Arrete);
+        assert_eq!(b.suivi.sante().historique.len(), sante.historique.len());
     }
 }

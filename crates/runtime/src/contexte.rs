@@ -5,7 +5,7 @@
 //! est audité (analyse de menace D-05b, §4).
 
 use crate::bus::Jeton;
-use crate::superviseur::{passer, Interne, REFUS_MAX};
+use crate::superviseur::{accorder, passer, Interne, REFUS_MAX};
 use crate::{
     AbonnementCan, CompteursAbonnement, CompteursLien, Droit, EmetteurCan, ErreurBus,
     ErreurEmission, ErreurModule, Espace, EtatModule, Fabric, Filtre, FinAbonnement, GenreLien,
@@ -785,33 +785,35 @@ impl ModuleContext {
         &self.instance
     }
 
-    /// `Demarrage` → `EnMarche`. Sans effet dans un autre état.
+    /// `Demarrage` → `EnMarche`. Sans effet dans un autre état. Si un prérequis est déjà tombé,
+    /// le module passe aussitôt `Degrade`.
     pub fn pret(&self) {
         self.agir(|i| {
-            i.sante.etat == EtatModule::Demarrage && passer(i, EtatModule::EnMarche, "prêt")
+            let ok =
+                i.sante.etat == EtatModule::Demarrage && passer(i, EtatModule::EnMarche, "prêt");
+            if ok {
+                accorder(i);
+            }
+            ok
         });
     }
 
-    /// `EnMarche` → `Degrade`, avec la raison.
+    /// `EnMarche` → `Degrade`, avec la raison. Dans `Degrade`, met la raison à jour.
     pub fn degrade(&self, raison: &str) {
         self.agir(|i| {
-            let ok = passer(i, EtatModule::Degrade, raison);
-            if ok {
-                i.sante.raison = Some(raison.to_string());
+            if !matches!(i.sante.etat, EtatModule::EnMarche | EtatModule::Degrade) {
+                return false;
             }
-            ok
+            i.raison_module = Some(raison.to_string());
+            accorder(i)
         });
     }
 
-    /// `Degrade` → `EnMarche`.
+    /// `Degrade` → `EnMarche`, sauf si un prérequis est tombé : n'efface que la demande du module.
     pub fn retabli(&self) {
         self.agir(|i| {
-            let ok =
-                i.sante.etat == EtatModule::Degrade && passer(i, EtatModule::EnMarche, "rétabli");
-            if ok {
-                i.sante.raison = None;
-            }
-            ok
+            i.raison_module = None;
+            accorder(i)
         });
     }
 
@@ -1395,6 +1397,8 @@ mod tests {
             dernier_battement: Instant::now(),
             fini: false,
             refus: Vec::new(),
+            raison_module: None,
+            prerequis_tombes: Vec::new(),
         });
         let etat = Arc::new(etat);
         let (arret, arret_rx) = watch::channel(false);
@@ -1668,6 +1672,7 @@ mod tests {
         let reglages = Reglages {
             instance: "seul".to_string(),
             delai_arret: SEC,
+            delai_demarrage: None,
             battement_max: None,
             relances: 1,
             fenetre_relances: SEC,
@@ -1902,6 +1907,7 @@ mod tests {
             fournit: &[],
             budgets: b,
             delai_arret: SEC,
+            delai_demarrage: Duration::from_secs(3600),
             battement_max: None,
         }))
     }
@@ -2135,6 +2141,7 @@ mod tests {
         let reglages = Reglages {
             instance: "refus".to_string(),
             delai_arret: SEC,
+            delai_demarrage: None,
             battement_max: None,
             relances: 3,
             fenetre_relances: SEC,
@@ -2198,6 +2205,7 @@ mod tests {
         Reglages {
             instance: "poignees".to_string(),
             delai_arret: SEC,
+            delai_demarrage: None,
             battement_max: None,
             relances: 3,
             fenetre_relances: Duration::from_secs(60),
@@ -2318,6 +2326,7 @@ mod tests {
         let reglages = Reglages {
             instance: "issue".to_string(),
             delai_arret: SEC,
+            delai_demarrage: None,
             battement_max: matches!(issue, Issue::Battement).then_some(SEC),
             relances: 0,
             fenetre_relances: Duration::from_secs(60),

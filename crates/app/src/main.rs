@@ -22,6 +22,7 @@ static MANIFESTE_EXEMPLE: Manifeste = Manifeste {
         disque_octets: 0,
     },
     delai_arret: Duration::from_secs(5),
+    delai_demarrage: Duration::from_secs(5),
     battement_max: None,
 };
 

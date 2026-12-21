@@ -72,6 +72,8 @@ pub struct Manifeste {
     pub fournit: &'static [&'static str],
     pub budgets: Budgets,
     pub delai_arret: Duration,
+    /// Durée accordée entre un lancement et `ctx.pret()`. Passé ce délai, le module est arrêté pour de bon.
+    pub delai_demarrage: Duration,
     pub battement_max: Option<Duration>,
 }
 

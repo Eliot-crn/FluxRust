@@ -100,6 +100,7 @@ pub struct Ressources {
 
 /// Lance et arrête un ensemble de modules. Si l'orchestre est lâché sans `arreter`, les supervisions
 /// déjà lancées continuent et plus aucun module n'est lancé ; `arreter` est la seule fin propre.
+/// Les veilleurs de prérequis sortent alors aussi : l'émetteur de l'arrêt a disparu.
 /// Les contextes ne tiennent qu'un `Weak` de la `Fabric` : une fois l'orchestre lâché et l'`Arc` de
 /// l'appelant lâché, toute nouvelle demande de poignée rend `Fermee` ; les poignées déjà obtenues
 /// continuent.
@@ -108,7 +109,7 @@ pub struct Orchestre {
     instances: Vec<String>,
     postes: watch::Receiver<Vec<Poste>>,
     arret: watch::Sender<bool>,
-    lanceur: JoinHandle<Lances>,
+    lanceur: JoinHandle<(Lances, Vec<JoinHandle<()>>)>,
     /// Seul `Arc` fort de l'orchestre sur la `Fabric`, lâché par `arreter`.
     fabric: Option<Arc<Fabric>>,
     /// Compteurs de chaque instance (même `Arc` que dans son contexte).
@@ -261,7 +262,7 @@ impl Orchestre {
         arret.send_replace(true);
         let vus = postes.borrow().clone();
         match lanceur.await {
-            Ok(lances) => {
+            Ok((lances, veilleurs)) => {
                 // Un module après l'autre : le suivant n'est arrêté qu'une fois le précédent fini.
                 // Le délai est celui du module, appliqué par son superviseur.
                 for (k, fin) in lances.into_iter().rev() {
@@ -269,6 +270,10 @@ impl Orchestre {
                         s.demander_arret();
                     }
                     let _ = fin.await;
+                }
+                // Les veilleurs sortent à l'arrêt demandé : aucune tâche orpheline.
+                for v in veilleurs {
+                    let _ = v.await;
                 }
             }
             // Le lanceur ne panique pas ; par prudence, on demande quand même l'arrêt de ce qu'il a lancé.
@@ -400,24 +405,24 @@ async fn prerequis_en_marche(
     let Poste::Lance(s) = poste else {
         return Err(format!("prérequis `{nom}` : écarté"));
     };
-    // Pas de délai propre : l'attente dure tant que le prérequis est en `Demarrage` ou en `Relance`.
-    // Limite connue : un module sans `battement_max` qui n'appelle jamais `pret()` retient seulement
-    // ceux qui en dépendent, jusqu'à l'arrêt.
+    // L'attente dure tant que le prérequis est en `Demarrage` ou en `Relance` ; elle est bornée par
+    // son délai de démarrage (un module jamais prêt finit `Arrete`) et par l'arrêt demandé.
     tokio::select! {
         biased;
         _ = arret.wait_for(|a| *a) => Err(RAISON_ARRET.to_string()),
         en_marche = s.attendre_un(&[EtatModule::EnMarche, EtatModule::Degrade]) => {
+            // Une seule copie : l'état et la raison viennent du même instant.
+            let sante = s.sante();
             // Un module rapide a pu être en marche puis fini avant que l'attente le voie.
-            let passe_par_la = || {
-                s.sante()
-                    .historique
-                    .iter()
-                    .any(|t| matches!(t.vers, EtatModule::EnMarche))
-            };
-            if en_marche || passe_par_la() {
+            let passe_par_la = sante
+                .historique
+                .iter()
+                .any(|t| matches!(t.vers, EtatModule::EnMarche));
+            if en_marche || passe_par_la {
                 Ok(())
             } else {
-                Err(format!("prérequis `{nom}` : {:?}", s.etat()))
+                let raison = sante.raison.map(|r| format!(" ({r})")).unwrap_or_default();
+                Err(format!("prérequis `{nom}` : {:?}{raison}", sante.etat))
             }
         }
     }
@@ -489,7 +494,7 @@ async fn lancer(
     services: Vec<Services>,
     postes: watch::Sender<Vec<Poste>>,
     arret: watch::Receiver<bool>,
-) -> Lances {
+) -> (Lances, Vec<JoinHandle<()>>) {
     // Place dans le plan de chaque inscription.
     let mut place = vec![0usize; ordre.len()];
     for (k, &i) in ordre.iter().enumerate() {
@@ -523,6 +528,23 @@ async fn lancer(
             )),
         ));
     }
+    // Un veilleur par module qui a au moins un dépendant.
+    let mut veilleurs = Vec::new();
+    for (p, nom) in noms.iter().enumerate() {
+        let dependants: Vec<usize> = (0..prerequis.len())
+            .filter(|&i| prerequis[i].contains(&p))
+            .map(|i| place[i])
+            .collect();
+        if !dependants.is_empty() {
+            veilleurs.push(tokio::spawn(veiller(
+                place[p],
+                nom.clone(),
+                dependants,
+                postes.subscribe(),
+                arret.clone(),
+            )));
+        }
+    }
     let mut lances: Lances = Vec::new();
     for (k, tache) in taches {
         match tache.await {
@@ -541,7 +563,60 @@ async fn lancer(
             }
         }
     }
-    lances
+    (lances, veilleurs)
+}
+
+/// Un prérequis est tombé s'il est en panne : table du §4.5 de D-05b3. Une fin normale, un arrêt
+/// demandé (`Arrete` avec bilan) et un arrêt en cours ne sont pas une chute (Q-34).
+fn est_tombe(s: &Sante) -> bool {
+    use EtatModule::*;
+    match s.etat {
+        EnMarche | Degrade | EnArret => false,
+        Arrete => s.lancements > 0 && s.bilan.is_none(),
+        Demarrage | EnEchec | Relance | Quarantaine => true,
+    }
+}
+
+/// Signale aux dépendants lancés du module `p` (place `p`) qu'il est tombé ou revenu. Sans effet sur
+/// leur cycle de vie : seule leur santé change (`Degrade`).
+async fn veiller(
+    p: usize,
+    nom: String,
+    dependants: Vec<usize>,
+    mut postes: watch::Receiver<Vec<Poste>>,
+    mut arret: watch::Receiver<bool>,
+) {
+    // Écarté, arrêt demandé ou orchestre lâché : rien à surveiller.
+    let Some(Poste::Lance(s)) = poste_decide(&mut postes, p, &mut arret).await else {
+        return;
+    };
+    let mut lecture = s.lecture();
+    // Le lanceur finit avant les modules et son émetteur de postes disparaît : `changed()` rend alors
+    // `Err` aussitôt et pour toujours. La branche est désactivée à la première erreur (pas de boucle à vide).
+    let mut postes_clos = false;
+    loop {
+        // Copies prises avant l'attente et marquées vues : un changement postérieur réveille.
+        let tombe = est_tombe(&lecture.borrow_and_update().sante);
+        let copie = postes.borrow_and_update().clone();
+        for &d in &dependants {
+            if let Some(Poste::Lance(dep)) = copie.get(d) {
+                dep.signaler_prerequis(&nom, tombe);
+            }
+        }
+        tokio::select! {
+            biased;
+            // `Ok` (arrêt demandé) comme `Err` (orchestre lâché) : on sort.
+            _ = arret.wait_for(|a| *a) => return,
+            r = lecture.changed() => {
+                if r.is_err() {
+                    return;
+                }
+            }
+            r = postes.changed(), if !postes_clos => {
+                postes_clos = r.is_err();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -552,6 +627,7 @@ mod tests {
         ReglagesVirtuels, ReseauVirtuel, API,
     };
     use fluxrust_core::{Besoin, Budgets, Dependance, Manifeste, Version};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::time::{sleep, Instant};
@@ -603,6 +679,7 @@ mod tests {
             fournit,
             budgets,
             delai_arret,
+            delai_demarrage: Duration::from_secs(3600),
             battement_max: None,
         }))
     }
@@ -1048,7 +1125,7 @@ mod tests {
         let etats = o.etats();
         assert_eq!(
             etat(&etats, "y").non_lance.as_deref(),
-            Some("prérequis `x` : Arrete")
+            Some("prérequis `x` : Arrete (erreur permanente : fatal)")
         );
         assert_eq!(
             etat(&etats, "z").sante.as_ref().unwrap().etat,
@@ -1204,7 +1281,10 @@ mod tests {
         let etats = o.etats();
         let a = etat(&etats, "a");
         assert_eq!(a.sante, None);
-        assert_eq!(a.non_lance.as_deref(), Some("prérequis `b` : Quarantaine"));
+        assert_eq!(
+            a.non_lance.as_deref(),
+            Some("prérequis `b` : Quarantaine (quarantaine : trop d'échecs dans la fenêtre)")
+        );
         assert_eq!(
             etat(&etats, "b").sante.as_ref().unwrap().etat,
             EtatModule::Quarantaine
@@ -1235,7 +1315,7 @@ mod tests {
         let etats = o.etats();
         assert_eq!(
             etat(&etats, "a").non_lance.as_deref(),
-            Some("prérequis `b` : Arrete")
+            Some("prérequis `b` : Arrete (erreur permanente : fatal)")
         );
         o.arreter().await;
     }
@@ -1259,7 +1339,7 @@ mod tests {
         let etats = o.etats();
         assert_eq!(
             etat(&etats, "b").non_lance.as_deref(),
-            Some("prérequis `c` : Arrete")
+            Some("prérequis `c` : Arrete (erreur permanente : fatal)")
         );
         assert_eq!(
             etat(&etats, "a").non_lance.as_deref(),
@@ -1382,7 +1462,7 @@ mod tests {
         let etats = o.arreter().await;
         assert_eq!(
             etat(&etats, "c").non_lance.as_deref(),
-            Some("prérequis `z` : Arrete")
+            Some("prérequis `z` : Arrete (erreur permanente : fatal)")
         );
         for nom in ["a", "b"] {
             assert_eq!(
@@ -1760,5 +1840,308 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(PLAFOND.as_secs() + 1), o.arreter())
             .await
             .unwrap();
+    }
+
+    // --- D-05b3 : délai de démarrage et cascade `Degrade` ---
+
+    fn avec_delai(m: &'static Manifeste, d: Duration) -> &'static Manifeste {
+        Box::leak(Box::new(Manifeste {
+            delai_demarrage: d,
+            ..*m
+        }))
+    }
+
+    /// Prêt, tient `tenu`, puis rend `fin`.
+    fn tient_puis(tenu: Duration, fin: Result<Bilan, ErreurModule>) -> PointEntree {
+        point_entree(move |ctx| {
+            let fin = fin.clone();
+            async move {
+                ctx.pret();
+                sleep(tenu).await;
+                fin
+            }
+        })
+    }
+
+    /// Premier lancement : prêt, tient `tenu`, échoue (relançable). Les suivants : prêts après `retour`.
+    fn tombe_puis_revient(tenu: Duration, retour: Duration) -> PointEntree {
+        let n = Arc::new(AtomicUsize::new(0));
+        point_entree(move |ctx| {
+            let n = n.clone();
+            async move {
+                if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ctx.pret();
+                    sleep(tenu).await;
+                    return Err(ErreurModule::Transitoire("panne".into()));
+                }
+                sleep(retour).await;
+                ctx.pret();
+                ctx.arret().await;
+                Ok(bilan("propre"))
+            }
+        })
+    }
+
+    fn sante_de(o: &Orchestre, instance: &str) -> Sante {
+        o.suivi(instance).unwrap().sante()
+    }
+
+    fn a_ete_degrade(s: &Sante) -> bool {
+        s.historique.iter().any(|t| t.vers == EtatModule::Degrade)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_jamais_pret_ecarte_ses_dependants_avec_la_raison() {
+        let j = journal();
+        let m_a = man("ma", deps(vec![dep("mb", false)]));
+        let m_b = avec_delai(man("mb", &[]), Duration::from_secs(5));
+        let o = demarrer(vec![
+            simple("a", m_a, sage("a", &j)),
+            simple("b", m_b, sans_pret("b", &j)),
+            simple("c", man("mc", &[]), sage("c", &j)),
+        ])
+        .unwrap();
+        laisser_faire(4).await;
+        assert_eq!(sante_de(&o, "b").etat, EtatModule::Demarrage);
+        laisser_faire(2).await;
+        let etats = o.etats();
+        assert_eq!(
+            etat(&etats, "b").sante.as_ref().unwrap().etat,
+            EtatModule::Arrete
+        );
+        assert_eq!(etat(&etats, "a").sante, None);
+        assert_eq!(
+            etat(&etats, "a").non_lance.as_deref(),
+            Some("prérequis `b` : Arrete (erreur permanente : délai de démarrage dépassé)")
+        );
+        assert_eq!(
+            etat(&etats, "c").sante.as_ref().unwrap().etat,
+            EtatModule::EnMarche
+        );
+        assert!(!lu(&j).contains(&"lance:a".to_string()));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_en_relance_degrade_ses_dependants_sans_les_arreter() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("a", man("ma", deps(vec![dep("mb", false)])), sage("a", &j)),
+            simple(
+                "b",
+                man("mb", &[]),
+                tombe_puis_revient(Duration::from_secs(5), Duration::from_secs(10)),
+            ),
+        ])
+        .unwrap();
+        laisser_faire(1).await;
+        assert_eq!(sante_de(&o, "a").etat, EtatModule::EnMarche);
+        laisser_faire(8).await;
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::Degrade);
+        assert_eq!(a.raison.as_deref(), Some("prérequis tombé : b"));
+        assert_eq!(a.lancements, 1);
+        laisser_faire(10).await;
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::EnMarche);
+        assert_eq!(a.raison, None);
+        assert_eq!(a.lancements, 1);
+        assert_eq!(sante_de(&o, "b").lancements, 2);
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_en_quarantaine_laisse_ses_dependants_degrades() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("a", man("ma", deps(vec![dep("mb", false)])), sage("a", &j)),
+            simple(
+                "b",
+                man("mb", &[]),
+                tient_puis(
+                    Duration::from_secs(1),
+                    Err(ErreurModule::Transitoire("panne".into())),
+                ),
+            ),
+        ])
+        .unwrap();
+        laisser_faire(60).await;
+        assert_eq!(sante_de(&o, "b").etat, EtatModule::Quarantaine);
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::Degrade);
+        assert_eq!(a.lancements, 1);
+        let etats = tokio::time::timeout(Duration::from_secs(10), o.arreter())
+            .await
+            .unwrap();
+        let a = etat(&etats, "a").sante.as_ref().unwrap();
+        assert_eq!(a.bilan, Some(bilan("propre")));
+        assert_eq!(a.etat, EtatModule::Arrete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_fini_normalement_ne_degrade_pas() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("a", man("ma", deps(vec![dep("mb", false)])), sage("a", &j)),
+            simple(
+                "b",
+                man("mb", &[]),
+                tient_puis(Duration::from_secs(2), Ok(bilan("fini"))),
+            ),
+        ])
+        .unwrap();
+        laisser_faire(10).await;
+        assert_eq!(sante_de(&o, "b").etat, EtatModule::Arrete);
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::EnMarche);
+        assert!(!a_ete_degrade(&a));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prerequis_arrete_sur_erreur_permanente_degrade() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("a", man("ma", deps(vec![dep("mb", false)])), sage("a", &j)),
+            simple(
+                "b",
+                man("mb", &[]),
+                tient_puis(
+                    Duration::from_secs(2),
+                    Err(ErreurModule::Permanente("fatal".into())),
+                ),
+            ),
+        ])
+        .unwrap();
+        laisser_faire(10).await;
+        assert_eq!(sante_de(&o, "b").etat, EtatModule::Arrete);
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::Degrade);
+        assert_eq!(a.raison.as_deref(), Some("prérequis tombé : b"));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dependant_lance_pendant_la_chute_est_degrade() {
+        let j = journal();
+        // `b` est prêt puis échoue aussitôt ; sa relance ne devient prête qu'après une heure.
+        let o = demarrer(vec![
+            simple("a", man("ma", deps(vec![dep("mb", false)])), sage("a", &j)),
+            simple(
+                "b",
+                man("mb", &[]),
+                tombe_puis_revient(Duration::ZERO, Duration::from_secs(3600)),
+            ),
+        ])
+        .unwrap();
+        laisser_faire(5).await;
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::Degrade);
+        assert_eq!(a.lancements, 1);
+        assert!(a_ete_degrade(&a));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aucun_arret_en_chaine() {
+        let j = journal();
+        let [ma, mb, mc] = chaine();
+        let o = demarrer(vec![
+            simple("a", ma, sage("a", &j)),
+            simple("b", mb, sage("b", &j)),
+            simple(
+                "c",
+                mc,
+                tombe_puis_revient(Duration::from_secs(5), Duration::from_secs(3600)),
+            ),
+        ])
+        .unwrap();
+        laisser_faire(10).await;
+        assert_eq!(sante_de(&o, "c").etat, EtatModule::Demarrage);
+        assert_eq!(sante_de(&o, "b").etat, EtatModule::Degrade);
+        // `b` est `Degrade`, pas tombé : la dégradation ne se propage pas.
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::EnMarche);
+        assert!(!a_ete_degrade(&a));
+        for (nom, n) in [("a", 1), ("b", 1), ("c", 2)] {
+            assert_eq!(sante_de(&o, nom).lancements, n, "{nom}");
+        }
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deux_prerequis_tombes_puis_un_seul_revient() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple(
+                "a",
+                man("ma", deps(vec![dep("mb", false), dep("mc", false)])),
+                sage("a", &j),
+            ),
+            simple(
+                "b",
+                man("mb", &[]),
+                tombe_puis_revient(Duration::from_secs(5), Duration::from_secs(10)),
+            ),
+            simple(
+                "c",
+                man("mc", &[]),
+                tombe_puis_revient(Duration::from_secs(5), Duration::from_secs(3600)),
+            ),
+        ])
+        .unwrap();
+        laisser_faire(8).await;
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::Degrade);
+        let raison = a.raison.unwrap();
+        assert!(raison.contains('b') && raison.contains('c'), "{raison}");
+        laisser_faire(10).await;
+        let a = sante_de(&o, "a");
+        assert_eq!(a.etat, EtatModule::Degrade);
+        assert_eq!(a.raison.as_deref(), Some("prérequis tombé : c"));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn veilleurs_finis_apres_arreter() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("a", man("ma", deps(vec![dep("mb", false)])), sage("a", &j)),
+            simple(
+                "b",
+                man("mb", &[]),
+                tient_puis(
+                    Duration::from_secs(1),
+                    Err(ErreurModule::Transitoire("panne".into())),
+                ),
+            ),
+        ])
+        .unwrap();
+        // Une heure : le lanceur a fini, l'émetteur des postes a disparu. Une boucle à vide bloquerait ici.
+        laisser_faire(3600).await;
+        assert_eq!(sante_de(&o, "b").etat, EtatModule::Quarantaine);
+        assert_eq!(sante_de(&o, "a").etat, EtatModule::Degrade);
+        laisser_faire(3600).await;
+        tokio::time::timeout(Duration::from_secs(10), o.arreter())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arret_ordonne_ne_degrade_personne() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("a", man("ma", deps(vec![dep("mb", false)])), sage("a", &j)),
+            simple("b", man("mb", deps(vec![dep("mc", false)])), sage("b", &j)),
+            simple("c", man("mc", &[]), sage("c", &j)),
+        ])
+        .unwrap();
+        laisser_faire(1).await;
+        let etats = o.arreter().await;
+        for e in &etats {
+            let s = e.sante.as_ref().unwrap();
+            assert_eq!(s.etat, EtatModule::Arrete, "{}", e.instance);
+            assert!(!a_ete_degrade(s), "{}", e.instance);
+        }
     }
 }
