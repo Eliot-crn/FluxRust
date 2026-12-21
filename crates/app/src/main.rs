@@ -23,7 +23,9 @@ const GRAINE: u64 = 1;
 const ATTENTE_RECONNEXION: Duration = Duration::from_millis(100);
 const SEUIL_DEGRADE: u32 = 3;
 const DELAI_ARRET_MODULE: Duration = Duration::from_secs(5);
-const DELAI_DEMARRAGE: Duration = Duration::from_secs(5);
+// Plus long que l'ouverture du journal, faite d'appels SQLite bornés chacun à 5 s (JRN-42) : sinon une
+// base occupée arrête l'enregistreur pour de bon (délai de démarrage) au lieu de le faire relancer.
+const DELAI_DEMARRAGE: Duration = Duration::from_secs(30);
 const DELAI_ARRET_CAPTURE: Duration = Duration::from_secs(2);
 const ECHEANCE_EMISSION: Duration = Duration::from_millis(100);
 const ECART_MAX_REJEU: Duration = Duration::from_secs(10);
