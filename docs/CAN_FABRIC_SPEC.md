@@ -378,3 +378,16 @@ Scénarios du plan §8.3 :
 - `open()` et `close()` d'un backend ne sont pas bornés par le bus logiciel : un backend qui ne rend jamais la main retient l'arrêt (l'arrêt interrompt `open` pendant une reconnexion, pas `close`). Délais à mesurer ; point ouvert.
 - Après la panique de sa tâche, un bus passe `Arrete`, ses abonnements sont fermés et `Instantane.abonnements` vaut 0 ; la relance automatique (FAB-04) est reportée à D-05.
 - Télémétrie : une perte est comptée quand l'abonné lit la marque `Perte(n)` (FAB-21) ; un abonné qui ne lit plus n'apparaît pas dans `perdues`.
+
+## Précisions de la phase D (D-04b2, relu par Fable, 21/12/2026)
+
+- FAB-15 gagne la variante `BusArrete` (arrêt demandé ou panique de la tâche du bus). `DroitRefuse` existe mais n'est jamais rendu par le bus : il est réservé au contexte des modules (D-05).
+- Un `DriverError::Timeout` du pilote à l'émission est rendu `Echeance` à l'appelant ; son sort est indéterminé si la trame avait été remise.
+- La « rejetée » de FAB-21 est répartie en `rejetees` (file pleine), `invalides` (FD sur bus classique ou `Invalid` du pilote) et `emissions_coupees` (bus déconnecté, y compris les demandes en file vidées à la coupure). Une demande dont l'appelant est déjà parti, écartée de la file sans être envoyée (échéance, abandon, coupure ou arrêt), est comptée dans `echeances`, jamais dans `emissions_coupees` (D04B2-02).
+- `Degrade` n'est atteint que par des `Timeout` consécutifs (`seuil_degrade`), en réception comme en émission ; retour à `Actif` au premier succès ; compte remis à zéro à la déconnexion. La dégradation par saturation durable de la file d'émission (FAB-03) reste sans définition mesurée.
+- Partage entre réception et émission : au plus une émission servie après chaque retour de `recv` (un pour un sous charge) ; aucune mesure ne le justifie encore (point ouvert §14).
+- Pendant un `send`, la tâche du bus ne lit pas le backend et ne sert pas les commandes : effet de tête de file, borné par l'échéance de l'appelant.
+- `LivreePairVirtuel` (FAB-14) se lit sur `CompteursVirtuels.livrees` du réseau virtuel, jamais sur le bus logiciel.
+- Les transitions d'état sont comptées (`Instantane.transitions`) et tracées sur la sortie d'erreur (numéro de bus, ancien et nouvel état), sans contenu de trame.
+- La file d'émission est vidée en trois points de la reconnexion (entrée, attente, après chaque `open`) : rien de ce qui a été demandé avant ou pendant la coupure ne part après. Fenêtre résiduelle entre le dernier vidage et le passage `Actif`, sans `.await` entre les deux, atteignable seulement en multi-thread par un appelant suspendu pendant toute la coupure (D04B2-05).
+- L'exigence d'annulation sûre de `recv` et `send` est écrite dans le commentaire du trait `CanDriver` (`crates/core/src/lib.rs`).
