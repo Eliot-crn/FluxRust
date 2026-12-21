@@ -9,7 +9,7 @@
 ## 2. Carte du dépôt
 | Chemin | Rôle | API clé |
 |---|---|---|
-| `crates/core` (`fluxrust-core`) | Types et contrats partagés, pas de métier | `CanFrame` (Copy, ≤8 octets, ID 11/29 bits, `CanFrame::new` valide), `DriverError` (Disconnected/Invalid/Timeout), trait `CanDriver` (async open/send/recv/close, futurs `Send`), `canal::<T>(cap)` (broadcast, cap ≥ 1), `suivant(&mut rx)` (saute les pertes, `None` si fermé), `signaler_pertes(n)` (log ≤ 1/s) |
+| `crates/core` (`fluxrust-core`) | Types et contrats partagés, pas de métier | `CanFrame` (Copy, 76 octets sur ce poste, ID 11/29 bits, champs privés ; trois constructeurs validés : `new` classique ≤ 8 octets, `new_fd` longueurs 0 à 8, 12, 16, 20, 24, 32, 48, 64 avec `brs` et `esi`, `new_remote` trame distante `dlc` 0 à 8 ; accesseurs `is_fd`, `brs`, `esi`, `is_remote`, `dlc`), `IdBus` (numéro de bus), `Sens` (Recue/Emise), `TrameBus` (enveloppe bus, séquence, horodatage, sens, trame : remplie par le futur bus logiciel), `DriverError` (Disconnected/Invalid/Timeout), trait `CanDriver` (async open/send/recv/close, futurs `Send`), `canal::<T>(cap)` (broadcast, cap ≥ 1), `suivant(&mut rx)` (saute les pertes, `None` si fermé), `signaler_pertes(n)` (log ≤ 1/s) |
 | `crates/app` (binaire `fluxrust`) | Assemble les modules | `superviser(nom, fabrique)` dans `main.rs` ; `module_exemple` = démo à retirer |
 | `crates/journal` | Aide : enregistrer, rejouer, handshake, en SQLite local | voir §5 |
 | `README.md` | Doc humaine (tutoriel) | — |
@@ -29,7 +29,7 @@ Dépendances : `tokio` (workspace), `rusqlite` 0.32 `bundled` (journal seulement
 ## 4. Commandes (depuis la racine)
 ```
 cargo build
-cargo test --workspace            # attendu : 36 tests OK (6 app, 6 core, 24 journal)
+cargo test --workspace            # attendu : 47 tests OK (6 app, 15 core, 26 journal)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # affiche "N trames reçues" si un bus existe ; "arrêt normal" à la fin
@@ -40,6 +40,7 @@ Avant de committer : fmt + clippy + tests doivent passer.
 - `Dossier::ouvrir(racine)` crée le dossier. `dossier.fichier("nom")` → `<racine>/nom.db`. Nom : `[A-Za-z0-9_-]+` seulement, sinon `ErreurJournal::Nom`.
 - `Journal::ouvrir(chemin)` (crée + WAL + table `trames`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire_par(&self, flux, voir)` → `Enregistrement{flux, horodatage_us, trame}` trame par trame (`voir` renvoie `false` pour arrêter). Pas de `ecrire` ni `lire` seuls : retirés de l'API, les tests ont leurs aides.
 - `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture (horodatage = heure de dépilement du flux, pas de réception sur le bus, JRN-27) ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance ; `synchronous = FULL`.
+- `enregistrer` et `ecrire_lot` n'enregistrent pas une trame FD ou distante : `ecrire_lot` rend `ErreurJournal::Trame` sans rien écrire, `enregistrer` l'écarte et la compte perdue (Q-21).
 - `async fn rejouer(chemin: PathBuf, flux: &'static str, tx: Sender<CanFrame>, facteur: f64) -> Result<(), String>` : rejoue avec les écarts réels / `facteur` ; pause plafonnée à `ECART_MAX` (10 s) ; facteur ≤ 0 ou NaN → `Err` ; `chemin` = base sans date (`donnees/enregistreur.db`) : lit tous les fichiers `<nom>-AAAA-MM-JJ.db` dans l'ordre, trou entre jours compris ; aucun fichier → `Err` (ne crée rien) ; lit trame par trame (pas de chargement complet).
 - `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::Delai` (seule variante ; la fermeture du flux est impossible, `tx` étant emprunté). Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
 
@@ -81,6 +82,7 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journa
 - `Dossier::fichier` ne contrôle pas quel module écrit quel fichier : c'est le système de fichiers qui décide des droits.
 - Tests exécutés ici en root : les refus de droits ne sont pas testés.
 - Pilote SocketCAN (banc) sans `SO_RCVBUF` : 6 à 24 % de trames perdues sur `vcan0`, même à 10 Mbit/s. Un plafond de débit seul ne suffit pas. Avec `SO_RCVBUF` 4 Mio : 0 perte (détail §11).
+- Une trame FD ou distante n'est pas enregistrée par le journal actuel (comptée perdue dans `trames_perdues()`).
 
 ## 9. Non fait / hors périmètre actuel
 Bus virtuel en mémoire (B-10, non fait) · pilote d'interface (hors périmètre, C-01) · configuration depuis fichier · arrêt propre sur Ctrl+C · mesure de débit sous charge · chiffrement des données enregistrées.

@@ -51,7 +51,7 @@ Décisions Q-15 à Q-24 (`SDK_REQUIREMENTS.md`). Documents : ADR-0002, ADR-0003,
 
 ## Backlog de la phase D (ordre fixé par la direction technique)
 
-1. `CanFrame` FD et enveloppe `TrameBus` (ADR-0002).
+1. `CanFrame` FD et enveloppe `TrameBus` (ADR-0002) — fait (D-01, relu, fusionné le 21/12/2026).
 2. Crate `fluxrust-runtime` : registre et manifeste (ADR-0003, `MODULE_CONTRACTS.md`).
 3. Bus CAN logiciel et bus virtuel (`CAN_FABRIC_SPEC.md`).
 4. Superviseur : états, limite de relances, quarantaine (B-13).

@@ -50,7 +50,7 @@ cargo test
 cargo run -p fluxrust
 ```
 
-Résultat attendu : les tests passent (36 au total) et le programme affiche `arrêt normal`.
+Résultat attendu : les tests passent (47 au total : 6 app, 15 core, 26 journal) et le programme affiche `arrêt normal`.
 
 Contrôles avant de committer :
 
@@ -168,7 +168,7 @@ Exemple, dans `main` :
 // Tous les fichiers de données vivent dans le dossier "donnees" ; chaque module a le sien.
 let dossier = journal::Dossier::ouvrir("donnees").expect("dossier de données");
 let chemin = dossier.fichier("enregistreur").expect("nom de module valide");
-let (tx, _) = canal::<CanFrame>(65_536); // ≈ 1 Mo : absorbe une rafale de 65 536 trames
+let (tx, _) = canal::<CanFrame>(65_536); // ≈ 5 Mo (65 536 × 76 octets) : absorbe une rafale de 65 536 trames
 let pour_enregistrer = tx.clone();
 tokio::join!(
     superviser("enregistrement", move || {
@@ -182,6 +182,7 @@ Limites connues :
 - `enregistrer` n'écrit pas les trames perdues quand le module est trop lent (voir « Échanger des données entre modules »). Elles sont comptées dans `trames_perdues()`, avec les erreurs d'écriture. Une erreur d'écriture fait perdre le lot en cours, signalée dans les logs, sans relancer le module.
 - La capacité du canal fixe la taille de rafale absorbée : avec 256, une rafale de 300 000 trames ne garde que 256 trames (mesuré) ; l'exemple utilise 65 536.
 - L'index `trames_flux` est créé à l'ouverture en écriture : un fichier ancien l'obtient à sa prochaine écriture. Une ouverture en lecture seule ne le crée pas.
+- Une trame FD ou distante n'est pas enregistrée (Q-21) : `enregistrer` l'écarte et la compte dans `trames_perdues()` ; `ecrire_lot` refuse le lot entier par une erreur.
 - Les trames sont écrites par lots (jusqu'à 256 par transaction), hors de la tâche async.
 - Un processus qui attend une base occupée par un autre processus patiente jusqu'à 5 s, puis renvoie une erreur.
 - Chaque lot est validé sur disque (`synchronous = FULL`) : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.

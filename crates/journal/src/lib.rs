@@ -12,13 +12,18 @@ use tokio::task::JoinHandle;
 /// Trames écrites en une seule transaction.
 const LOT: usize = 256;
 
-/// Trames perdues depuis le démarrage (tous modules confondus) : erreurs d'écriture et trames sautées
-/// faute de place dans la file d'`enregistrer`.
+/// Trames perdues depuis le démarrage (tous modules confondus) : erreurs d'écriture, trames sautées
+/// faute de place dans la file d'`enregistrer`, trames FD ou distantes écartées (Q-21).
 static TRAMES_PERDUES: AtomicU64 = AtomicU64::new(0);
 
 /// Nombre de trames perdues par `enregistrer`.
 pub fn trames_perdues() -> u64 {
     TRAMES_PERDUES.load(Ordering::Relaxed)
+}
+
+/// Le format actuel ne garde ni les drapeaux FD ni la trame distante (Q-21).
+fn non_representable(trame: &CanFrame) -> bool {
+    trame.is_fd() || trame.is_remote()
 }
 /// Attente maximale quand un autre processus tient la base.
 const ATTENTE_BASE: Duration = Duration::from_secs(5);
@@ -146,6 +151,11 @@ impl Journal {
 
     /// Ajoute un lot de trames (horodatage en µs, trame) en une seule transaction.
     pub fn ecrire_lot(&mut self, flux: &str, lot: &[(i64, CanFrame)]) -> Result<(), ErreurJournal> {
+        if lot.iter().any(|(_, t)| non_representable(t)) {
+            return Err(ErreurJournal::Trame(DriverError::Invalid(
+                "trame FD ou distante non enregistrable dans ce format",
+            )));
+        }
         let tx = self.conn.transaction()?;
         {
             let mut insertion = tx.prepare_cached(
@@ -347,6 +357,10 @@ pub async fn enregistrer(
                 TRAMES_PERDUES.fetch_add(n, Ordering::Relaxed);
                 signaler_pertes(n);
             }), if ouvert && lot.len() < LOT => match trame {
+                Some(t) if non_representable(&t) => {
+                    TRAMES_PERDUES.fetch_add(1, Ordering::Relaxed);
+                    signaler_pertes(1);
+                }
                 Some(t) => lot.push((maintenant_us(), t)),
                 None => ouvert = false,
             },
@@ -961,5 +975,51 @@ mod tests {
         let demande = CanFrame::new(0x10, false, &[]).unwrap();
         let r = handshake(&tx, &mut rx, demande, |_| true, Duration::from_millis(50)).await;
         assert_eq!(r, Err(ErreurHandshake::Delai));
+    }
+
+    #[test]
+    fn ecrire_lot_refuse_une_trame_fd_ou_distante() {
+        let fd = CanFrame::new_fd(0x1, false, &[1], false, false).unwrap();
+        let distante = CanFrame::new_remote(0x1, false, 2).unwrap();
+        for refusee in [fd, distante] {
+            let mut j = Journal::ouvrir(":memory:").unwrap();
+            let lot = [(1, trame(1)), (2, refusee)];
+            assert!(matches!(
+                j.ecrire_lot("bus", &lot),
+                Err(ErreurJournal::Trame(_))
+            ));
+            assert!(j.lire("bus").unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn enregistrer_ecarte_les_trames_fd_et_distantes() {
+        let chemin = chemin_test("fd-distante");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(16);
+        let avant = trames_perdues();
+        tx.send(trame(1)).unwrap();
+        tx.send(CanFrame::new_fd(0x1, false, &[2], true, false).unwrap())
+            .unwrap();
+        tx.send(CanFrame::new_remote(0x1, false, 1).unwrap())
+            .unwrap();
+        tx.send(trame(4)).unwrap();
+        drop(tx);
+        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
+        // `>=` : le compteur est global au processus.
+        assert!(trames_perdues() >= avant + 2);
+        let relues: Vec<CanFrame> = Journal::ouvrir(du_jour(&chemin))
+            .unwrap()
+            .lire("bus")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.trame)
+            .collect();
+        assert_eq!(relues, vec![trame(1), trame(4)]);
+        let (sortie, mut lecteur) = canal::<CanFrame>(16);
+        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
+        assert_eq!(suivant(&mut lecteur).await, Some(trame(4)));
+        effacer(&chemin);
     }
 }

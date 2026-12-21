@@ -5,6 +5,7 @@
 - Niveau d'audit : 2 (API publique)
 - Références plan (`FLUXRUST_MASTER_DEVELOPMENT_v2.2.md`) : §2.4 (« CAN FD support designed into the data model and API from the beginning », « Timestamping policy, ordering guarantees, and clock-source documentation »)
 - Décisions du propriétaire (`docs/SDK_REQUIREMENTS.md`) : Q-17 (colonnes FD du journal : plus tard), Q-18 (un seul type `CanFrame`, 64 octets, `Copy`), Q-21 (trame FD ou RTR devant l'enregistreur v1 : refus compté, trou `non_representable`), OWN-01, OWN-05
+- Ajout à l'implémentation (D-01, relu par Fable) : `IdBus::new(u16)` et `IdBus::numero()`, nécessaires car le champ est privé et le registre vit dans un autre crate ; `IdBus` dérive aussi `Hash`. Tailles mesurées sur la machine de référence : `CanFrame` 76 octets, `TrameBus` 96 octets.
 - Backlog (`docs/PROJECT_STATUS.md`) : B-09 (cet ADR) ; liés : B-10 (Fabric), B-08 (contrats de module)
 - Cahiers liés : `docs/JOURNAL_STORAGE_SPEC.md` (JRN-09, JRN-27, JRN-35, JRN-39, JRN-40), `docs/CAN_FABRIC_SPEC.md`
 
