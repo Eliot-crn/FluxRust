@@ -41,6 +41,7 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | Q-23 | Précision d'ADR-0001 D8 | Acceptée : enregistreur `can.lire:<bus>`, rejeu `can.emettre:<bus>` sur un autre bus, `flux.*` réservé aux liens (ADR-0003 D7). | DECIDED (phase C) |
 | Q-24 | ADR-0002, ADR-0004, CAN_FABRIC_SPEC, démonstrateur | Acceptés après corrections de la relecture Fable. | DECIDED (phase C) |
 | Q-25 | Option tokio `signal` (Ctrl+C, D-03b) | Acceptée malgré Q-20 : ajoute le paquet tiers `signal-hook-registry` (téléchargé, inscrit dans `Cargo.lock`) et fait compiler `mio`. Aucun port. Correction : la première question disait à tort « aucune nouvelle dépendance ». | DECIDED (phase D) |
+| Q-26 | Paquets inscrits par l'option `signal` (D-03b) | Acceptés : errno 0.3.15, mio 1.2.6, signal-hook-registry 1.4.9 (compilés sur Linux) ; wasi 0.11.1, windows-sys 0.61.2, windows-link 0.2.1 (inscrits, non compilés ici). Aucune version existante changée. | DECIDED (phase D) |
 
 ## Contradictions relevées en phase A
 

@@ -8,7 +8,7 @@ edition = "2021"
 rust-version = "1.85"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 fluxrust-core = { path = "crates/core" }
 fluxrust-runtime = { path = "crates/runtime" }
 # bundled : SQLite compilé avec le projet, fichier local, aucun serveur.

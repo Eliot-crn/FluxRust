@@ -54,8 +54,8 @@ Décisions Q-15 à Q-24 (`SDK_REQUIREMENTS.md`). Documents : ADR-0002, ADR-0003,
 1. `CanFrame` FD et enveloppe `TrameBus` (ADR-0002) — fait (D-01, relu, fusionné le 21/12/2026).
 2. Crate `fluxrust-runtime` : registre et manifeste (ADR-0003, `MODULE_CONTRACTS.md`) — fait (D-02, relu niveau 3, fusionné le 21/12/2026).
 3. Bus CAN logiciel et bus virtuel (`CAN_FABRIC_SPEC.md`) — en cours : D-04a (bus virtuel) et D-04b1 (bus logiciel, réception) faits et fusionnés le 21/12/2026 ; D-04b2 (émission, `Degrade`) à venir.
-4. Superviseur : états, limite de relances, quarantaine (B-13) — en cours : D-03a (supervision d'un module) fait et fusionné le 21/12/2026 ; D-03b (orchestration, Ctrl+C, Q-25) à venir.
-5. Journal porté sur le bus logiciel, format v1, cause `non_representable` (B-05, B-06) — en cours : D-07a1 (format v1, stockage) et D-07a2 (enregistrer : niveaux, trous, bilan) faits et fusionnés le 21/12/2026 ; D-07c (rejeu), D-07b (bus logiciel) à venir.
+4. Superviseur : états, limite de relances, quarantaine (B-13) — en cours : D-03a (supervision d'un module) et D-03b (orchestration, arrêt ordonné, Ctrl+C, Q-25/Q-26) faits et fusionnés le 21/12/2026 ; lancement non séquentiel à faire en D-05 (D03B-01).
+5. Journal porté sur le bus logiciel, format v1, cause `non_representable` (B-05, B-06) — en cours : D-07a1 (format v1, stockage), D-07a2 (enregistrer : niveaux, trous, bilan) et D-07c (rejeu avec bilan) faits et fusionnés le 21/12/2026 ; D-07b (portage sur le bus logiciel, arrêt sur signal) à venir.
 6. Liens de messages et harnais de conformité.
 7. `packs/modele`, `pico-liaison`, `pico-requete` (B-12).
 8. Campagnes de mesure (B-15).
