@@ -11,7 +11,7 @@
 |---|---|---|
 | `crates/core` (`fluxrust-core`) | Types et contrats partagés, pas de métier | `CanFrame` (Copy, 76 octets sur ce poste, ID 11/29 bits, champs privés ; trois constructeurs validés : `new` classique ≤ 8 octets, `new_fd` longueurs 0 à 8, 12, 16, 20, 24, 32, 48, 64 avec `brs` et `esi`, `new_remote` trame distante `dlc` 0 à 8 ; accesseurs `is_fd`, `brs`, `esi`, `is_remote`, `dlc`), `IdBus` (numéro de bus), `Sens` (Recue/Emise), `TrameBus` (enveloppe bus, séquence, horodatage, sens, trame : remplie par le futur bus logiciel), `Manifeste`, `Version`, `Besoin`, `Dependance`, `Budgets`, `nom_valide`, `DriverError` (Disconnected/Invalid/Timeout), trait `CanDriver` (async open/send/recv/close, futurs `Send`), `canal::<T>(cap)` (broadcast, cap ≥ 1), `suivant(&mut rx)` (saute les pertes, `None` si fermé), `signaler_pertes(n)` (log ≤ 1/s) |
 | `crates/app` (binaire `fluxrust`) | Assemble et appelle le runtime | `main.rs` ; `module_exemple` = démo à retirer |
-| `crates/runtime` (`fluxrust-runtime`) | Registre, superviseur d'un module, bus virtuel | Registre : `verifier(&Assemblage) -> Result<Plan, ErreurRegistre>` (`Assemblage`, `Inscription`, `Liaison`, `Plan`, `Droit`, `ErreurRegistre`, `API`) ; superviseur d'un module : `superviser(Reglages, PointEntree) -> (Suivi, JoinHandle<Sante>)`, `Reglages`, `Suivi`, `Sante`, `EtatModule` (8 états), `ErreurModule`, `Bilan`, `ModuleContext`, `adapter`, `point_entree` ; `virtuel.rs` : réseau CAN en mémoire reproductible par graine (`ReseauVirtuel`, `NoeudVirtuel` qui implémente `CanDriver`) : latence, gigue, perte, duplication, réordonnancement, altération, déconnexion, erreur injectée, saturation ; ni arbitrage ni débit ; ne prouve rien sur du matériel |
+| `crates/runtime` (`fluxrust-runtime`) | Registre, superviseur d'un module, bus virtuel | Registre : `verifier(&Assemblage) -> Result<Plan, ErreurRegistre>` (`Assemblage`, `Inscription`, `Liaison`, `Plan`, `Droit`, `ErreurRegistre`, `API`) ; superviseur d'un module : `superviser(Reglages, PointEntree) -> (Suivi, JoinHandle<Sante>)`, `Reglages`, `Suivi`, `Sante`, `EtatModule` (8 états), `ErreurModule`, `Bilan`, `ModuleContext`, `adapter`, `point_entree` ; `virtuel.rs` : réseau CAN en mémoire reproductible par graine (`ReseauVirtuel`, `NoeudVirtuel` qui implémente `CanDriver`) : latence, gigue, perte, duplication, réordonnancement, altération, déconnexion, erreur injectée, saturation ; ni arbitrage ni débit ; ne prouve rien sur du matériel ; `bus.rs` : bus CAN logiciel côté réception (`Fabric` : un bus logique par tâche, trames datées et numérotées, abonnés à file bornée en télémétrie ou strict avec frein, filtres accordé ET demandé, reconnexion) ; émission et état `Degrade` au paquet suivant |
 | `crates/journal` | Aide : enregistrer, rejouer, handshake, en SQLite local | voir §5 |
 | `README.md` | Doc humaine (tutoriel) | — |
 
@@ -30,7 +30,7 @@ Dépendances : `tokio` (workspace), `rusqlite` 0.32 `bundled` (journal seulement
 ## 4. Commandes (depuis la racine)
 ```
 cargo build
-cargo test --workspace            # attendu : 147 tests OK (0 app, 18 core, 68 runtime, 61 journal)
+cargo test --workspace            # attendu : 171 tests OK (0 app, 18 core, 92 runtime, 61 journal)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # affiche "N trames reçues" si un bus existe ; "arrêt normal" à la fin
@@ -77,6 +77,7 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); let (f
 - Fichiers temporaires : `std::env::temp_dir()` + `std::process::id()` ; nettoyer `.db`, `-wal`, `-shm`.
 - Un test de logique risquée (branche, lot, erreur) est attendu pour toute nouvelle logique.
 - Essai de bus : `#[tokio::test(start_paused = true)]`, `ReseauVirtuel::new("nom", graine, ReglagesVirtuels::neutres(cap, fd))` puis réglages voulus, un `noeud()` par participant, `send`/`recv` via `CanDriver` ; l'horloge simulée avance seule, jamais d'attente réelle.
+- Essai d'un bus logiciel : `ReseauVirtuel::new(..)`, `Fabric::new(Horloge::avec_epoque(0))`, `fabric.ajouter_bus(config, reseau.noeud()).await`, un second `reseau.noeud()` pour émettre ; `fabric.abonner(..)` donne un `AbonnementCan` dont `suivante().await` rend `Livraison::Trame` ou `Perte(n)` ; terminer par `fabric.arreter().await`.
 - Reproductibilité du bus virtuel = même nom, même graine, mêmes réglages, mêmes appels, horloge en pause, runtime à un seul thread ⇒ mêmes trames aux mêmes instants ; rien n'est garanti en multi-thread.
 
 ## 8. Pièges connus

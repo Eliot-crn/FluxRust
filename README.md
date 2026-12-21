@@ -50,7 +50,7 @@ cargo test
 cargo run -p fluxrust
 ```
 
-Résultat attendu : les tests passent (147 au total : 18 core, 68 runtime, 61 journal ; `app` n'a plus de test, le superviseur est dans le runtime) et le programme affiche `arrêt normal`.
+Résultat attendu : les tests passent (171 au total : 18 core, 92 runtime, 61 journal ; `app` n'a plus de test, le superviseur est dans le runtime) et le programme affiche `arrêt normal`.
 
 Contrôles avant de committer :
 

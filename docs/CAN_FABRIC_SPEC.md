@@ -371,3 +371,10 @@ Scénarios du plan §8.3 :
 - Valeurs de capacité, de `delai_frein`, d'attente de reconnexion et seuils de `Degrade` : à mesurer (Q-06/Q-07).
 - Horodatage fourni par un backend physique (hors programme) : la règle de FAB-16 suppose l'horloge de la Fabric.
 - Le marqueur de trou dans le flux rejoué (JRN-35) reste reporté : voir FAB-25.
+
+## Précisions de la phase D (D-04b1, relu par Fable, 21/12/2026)
+
+- `CanDriver::recv` doit être sûr à l'annulation : la tâche de bus l'interrompt pour servir une commande ou l'arrêt. Vrai pour le bus virtuel ; à écrire dans le commentaire du trait en D-04b2.
+- `open()` et `close()` d'un backend ne sont pas bornés par le bus logiciel : un backend qui ne rend jamais la main retient l'arrêt (l'arrêt interrompt `open` pendant une reconnexion, pas `close`). Délais à mesurer ; point ouvert.
+- Après la panique de sa tâche, un bus passe `Arrete`, ses abonnements sont fermés et `Instantane.abonnements` vaut 0 ; la relance automatique (FAB-04) est reportée à D-05.
+- Télémétrie : une perte est comptée quand l'abonné lit la marque `Perte(n)` (FAB-21) ; un abonné qui ne lit plus n'apparaît pas dans `perdues`.
