@@ -1,0 +1,112 @@
+# ADR-0005 : API du journal v1 (erreurs, sessions, trous, capture)
+
+- Statut : `Accepté` (décision du coordinateur le 21/12/2026 : enregistre des changements couverts par les accords du propriétaire sur la spécification du journal ; relecture Fable `MANUAL_FALLBACK`)
+- Date : 21/12/2026
+- Niveau d'audit : 2 (API publique)
+- Spécification : [`docs/JOURNAL_STORAGE_SPEC.md`](../JOURNAL_STORAGE_SPEC.md) (JRN-02, JRN-05 à JRN-07, JRN-10 à JRN-22, JRN-39 à JRN-41)
+- Décisions du propriétaire ([`docs/SDK_REQUIREMENTS.md`](../SDK_REQUIREMENTS.md)) : Q-08, Q-09, Q-17, Q-21
+- Paquets : D-07a1, D-07a2 (déjà fusionnés)
+- Constats ([`docs/reports/audits/2026-12-21-phase-d.md`](../reports/audits/2026-12-21-phase-d.md)) : D01-05, D07A1-03, D07A2-01 à D07A2-05
+
+Cet ADR enregistre l'API publique du crate `journal` telle qu'elle est dans le code. Il ne décide rien de nouveau.
+Numéros de la forme `crates/journal/src/lib.rs:ligne`, vérifiés sur le commit `a6dc691` (abrégés `lib.rs:ligne`).
+
+## 1. Contexte
+
+- Avant ces paquets, l'API exposait `ErreurJournal::Sqlite(rusqlite::Error)` et un `impl From<rusqlite::Error>`
+  publics, `enregistrer(chemin, flux, rx) -> Result<(), String>` et un compteur global `trames_perdues()`.
+  Le fichier ne gardait aucune trace des pertes. Ces éléments ont été retirés ; ils ne sont plus dans le code.
+- Exigences : JRN-02 (aucun type SQLite public), JRN-22 (un bilan, jamais de succès nu après des pertes),
+  JRN-13 (compteurs par session), Q-21 (trame FD ou distante refusée et comptée).
+
+## 2. Décision
+
+### D1. Erreurs sans type SQLite
+`pub enum ErreurJournal` (`lib.rs:31`) : `Base(String)`, `Occupee`, `Plein`, `Trame(DriverError)`,
+`NonRepresentable`, `Dossier(std::io::Error)`, `Nom(String)`, `Version(i64)`, `Schema(String)`.
+La conversion est privée : `fn base(e: rusqlite::Error) -> ErreurJournal` (`lib.rs:79`). Elle rend `Occupee`
+pour une base occupée ou verrouillée, `Plein` pour un disque plein, sinon `Base` avec le texte de l'erreur.
+`NonRepresentable` signale une trame FD ou distante refusée à l'écriture (Q-21 ; prédicat privé `non_representable`, `lib.rs:16`).
+Il clôt le constat D01-05.
+
+### D2. Sessions et trous
+- `pub enum Niveau { Strict, Telemetrie }` (`lib.rs:89`) ; `texte()` rend `"strict"` ou `"telemetrie"` (`lib.rs:96`).
+- `pub enum EtatSession { Ouverte, Close, Echouee, Interrompue }` (`lib.rs:114`) ; textes `ouverte`, `close`,
+  `echouee`, `interrompue` (`lib.rs:123`).
+- `pub enum Cause` (`lib.rs:145`) : `AbonneLent`, `EcritureEchec`, `BaseOccupee`, `DisquePlein`,
+  `PaniqueEcriture`, `Relance`, `ArretDelai`, `ArretNonPropre`, `Corruption`, `NonRepresentable` ;
+  textes en minuscules avec `_` (`abonne_lent`, `ecriture_echec`, `base_occupee`, `disque_plein`,
+  `panique_ecriture`, `relance`, `arret_delai`, `arret_non_propre`, `corruption`, `non_representable`, `lib.rs:160`).
+- `pub struct Compteurs { observees, commitees, perdues : u64 }` (`lib.rs:194`).
+- `pub struct Session { id, flux, niveau, debut_us, fin_us: Option<i64>, etat, compteurs: Option<Compteurs> }`
+  (`lib.rs:202`) ; `compteurs` vaut `None` tant que la session n'est pas close.
+- `pub struct Trou { session, flux, apres_trame: Option<i64>, debut_us, fin_us, nombre: Option<u64>, cause }` (`lib.rs:215`).
+- Méthodes de `Journal` :
+  - `pub fn version(&self) -> Result<i64, ErreurJournal>` (`lib.rs:362`)
+  - `pub fn ouvrir_session(&mut self, flux: &str, niveau: Niveau, debut_us: i64) -> Result<i64, ErreurJournal>` (`lib.rs:439`)
+  - `pub fn clore_session(&mut self, session: i64, etat: EtatSession, fin_us: i64, compteurs: Compteurs) -> Result<(), ErreurJournal>` (`lib.rs:455`) ;
+    refuse l'état `Ouverte` et une session absente ou déjà close
+  - `pub fn ecrire_trou(&mut self, trou: &Trou) -> Result<(), ErreurJournal>` (`lib.rs:491`)
+  - `pub fn derniere_session(&self, flux: &str) -> Result<Option<Session>, ErreurJournal>` (`lib.rs:496`)
+  - `pub fn derniere_trame(&self, flux: &str) -> Result<Option<(i64, i64)>, ErreurJournal>` (`lib.rs:396`)
+  - `pub fn interrompre_session(&mut self, session: i64, maintenant_us: i64) -> Result<(), ErreurJournal>` (`lib.rs:502`) ;
+    une seule transaction : état `interrompue` et trou `arret_non_propre` (JRN-16)
+  - `pub fn sessions(&self, flux: &str) -> Result<Vec<Session>, ErreurJournal>` (`lib.rs:541`) ; vide pour un fichier v0
+  - `pub fn trous_par(&self, flux: &str, voir: impl FnMut(Trou) -> bool) -> Result<(), ErreurJournal>` (`lib.rs:595`) ; `voir` rend `false` pour arrêter
+- Règle : une session par fichier du jour. `changer_de_jour` (`lib.rs:999-1013`) appelle `quitter_le_jour` (`lib.rs:1015`),
+  qui clôt la session du fichier quitté, puis ouvre une session dans le fichier suivant.
+
+### D3. Capture
+- `pub struct ReglagesCapture { niveau: Niveau, tentatives: u32 }` (`lib.rs:748`), sans valeur par défaut.
+  `tentatives` : nombre total d'essais d'écriture d'un lot en strict, au moins 1 ; ignoré en télémétrie (`lib.rs:1064-1068`).
+- `pub async fn enregistrer(chemin: PathBuf, flux: &'static str, reglages: ReglagesCapture, rx: broadcast::Receiver<CanFrame>) -> Result<BilanCapture, ErreurCapture>` (`lib.rs:1378`).
+- `pub struct BilanCapture { session: i64, etat: EtatSession, compteurs: Compteurs, trous: u64, fin_incomplete: bool, fusions_en_echec: u64 }` (`lib.rs:757`).
+  Les compteurs couvrent toute la capture, tous fichiers du jour confondus.
+- `pub fn complet(&self) -> bool` (`lib.rs:775`) : `perdues == 0 && !fin_incomplete`. Aucune perte dans cette
+  capture et fin écrite en entier. Un trou `relance` écrit au démarrage ne la rend pas incomplète (D07A2-01).
+- `pub enum ErreurCapture { Reglage(&'static str), Ouverture(ErreurJournal), Perte { cause: Cause, bilan: BilanCapture } }` (`lib.rs:782`).
+- Strict : échec à la première perte, `Err(Perte)`, session `echouee`. Télémétrie : la capture continue ; la
+  session finit `close` ; ce sont les trous et `perdues` qui disent qu'elle est incomplète. Un flux fermé donne `Ok(bilan)` (`lib.rs:1450-1453`).
+  Une panique de la tâche d'écriture donne `Err(Perte { cause: PaniqueEcriture, .. })` aux deux niveaux (`lib.rs:1478-1481`).
+
+### D4. Reprise au démarrage
+`demarrer` (`lib.rs:1231`) fusionne d'abord les `-wal` de tous les fichiers du jour du flux (`fusionner_wal`, `lib.rs:1563` ; JRN-17),
+puis appelle `reprendre` (`lib.rs:1290`) sur le dernier fichier : une session restée `ouverte` devient `interrompue`
+avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` écrit dans la nouvelle session
+(`lib.rs:1265-1283`). Les fusions en échec sont comptées dans `fusions_en_echec`.
+
+### D5. Retraits
+`trames_perdues()` et son statique ; `ErreurJournal::Sqlite` ; `impl From<rusqlite::Error>`. Plus aucune occurrence dans le crate.
+
+### D6. Ce qui ne change pas
+- Le format du fichier : tables `trames`, `sessions`, `trous`, version 1 (`VERSION_SCHEMA`, `lib.rs:25`), accepté le 21/12/2026.
+- Aucune colonne CAN FD (Q-17) : le format n'est pas rouvert.
+- `rejouer` (`lib.rs:1598`) et `handshake` (`lib.rs:1668`) : leur évolution relève du paquet D-07c ; cet ADR sera alors complété.
+
+## 3. Alternatives rejetées
+
+- Garder `Result<(), String>` et un compteur global : contraire à JRN-13 et JRN-22.
+- Exposer `rusqlite::Error` dans une variante : contraire à JRN-02.
+- Un trou final unique par capture au lieu d'un trou placé à son rang : on perdrait la position de la perte.
+- Clore en `echouee` une session dont un trou n'a pas pu être écrit : la ligne annoncerait des pertes sans trou.
+  La session reste `ouverte` et le démarrage suivant la marque (JRN-11 ; `lib.rs:1212-1214` ; constat D07A2-02).
+
+## 4. Conséquences
+
+- Tout appelant d'`enregistrer` change : réglages en entrée, bilan en sortie. Pour l'ancienne forme de module
+  (`Result<(), String>`), la conversion est `.map(|_| ()).map_err(|e| e.to_string())`.
+- Les tests ne lisent plus de compteur global : comparaisons en égalité exacte.
+- Limites connues :
+  - après une panique de la tâche d'écriture, tout le lot en cours est compté perdu, même s'il était écrit en
+    partie : la perte peut être surestimée, jamais sous-estimée (`apres_panique`, `lib.rs:1308`, `apres_panique_async`, `lib.rs:1497`) ;
+  - si la tâche de fin de capture panique elle-même, un trou `panique_ecriture` de nombre 0 est écrit et le
+    résultat reste `Ok` en télémétrie (`lib.rs:1438-1449`, `lib.rs:1450-1453` ; constat D07A2-05) ;
+  - en strict, les essais d'écriture s'enchaînent sans pause (`lib.rs:1070-1076`) ;
+  - un trou en attente n'est réessayé qu'à l'écriture suivante et à la fin, sans minuteur (`lib.rs:1123`, appelée en `lib.rs:1140` et `lib.rs:1208`).
+
+## 5. Points ouverts
+
+- Nombre d'essais et pause entre essais en strict : à mesurer (Q-06, Q-07, Q-09).
+- Arrêt sur signal et drain borné (JRN-23 à JRN-25), horodatage à la source (JRN-27), quota (JRN-31) : paquet D-07b.
+- API du rejeu : paquet D-07c.
+- Colonnes CAN FD : migration v2 ultérieure, par ADR (Q-17).
