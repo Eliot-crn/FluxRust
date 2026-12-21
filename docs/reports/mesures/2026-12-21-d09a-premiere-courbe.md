@@ -37,7 +37,7 @@ Compléments (6.1) :
 - Fils du runtime des essais `multi_thread` : 8 (`available_parallelism=8`, ligne `m0_environnement`).
 - Charge (`uptime`, moyennes sur 1, 5, 15 minutes) : avant 11,32 / 11,85 / 10,73 ; après la passe 1 : 10,50 / 10,44 / 10,40 ; après la passe 2 : 8,40 / 9,17 / 9,84 ; après M5b : 8,34 / 9,13 / 9,82. Au départ, deux processus d'autres worktrees consommaient environ 186 % et 47 % d'un cœur (`ps`, dans la sortie brute). Aucun réglage du poste n'a été changé.
 - Le filtre `lscpu | grep 'Model name'` de 6.1 n'a rien trouvé (sortie en français) : le modèle du processeur vient d'un ajout manuel en fin de sortie brute (`LC_ALL=C lscpu`).
-- `VmHWM` est la crête du processus d'essai entier, donc cumulative d'une mesure à la suivante (elle ne fait que monter). Crête de la passe 1 : 26 755 072 octets ; de la passe 2 : 32 362 496 octets.
+- `VmHWM` est la crête du processus d'essai entier, cumulée d'une mesure à la suivante et lue de façon approchée (elle peut baisser de quelques centaines de kilo-octets d'une lecture à l'autre ; exemple de la sortie brute, passe 1 : 26 755 072 puis 26 214 400). Crête de la passe 1 : 26 755 072 octets ; de la passe 2 : 32 362 496 octets.
 
 ## 2. Méthode
 
@@ -199,7 +199,7 @@ Demandeur de mesure, deux liaisons sur un bus, répondeur, sous `pico_requete::M
 
 ### 4.6 M4, sessions du journal (`m4_derniere_session_selon_le_nombre_de_sessions`)
 
-Une session = `ouvrir_session` puis `clore_session` (deux validations). Durées de `derniere_session` et de `sessions` : médiane et maximum sur 100 appels. Le palier de 10 000 sessions n'a pas été atteint : la création a dépassé `LIMITE_MESURE` (120 s) à 4 059 sessions (passe 1) et 4 181 (passe 2), lignes `etat=non_terminee`. `taille_db_octets` est la taille du seul fichier `.db`, lue base ouverte : le `-wal` n'est pas additionné (présent, voir la sortie brute), donc la colonne ne mesure pas l'espace occupé tant que la base n'est pas close.
+Une session = `ouvrir_session` puis `clore_session` (deux validations). Durées de `derniere_session` et de `sessions` : médiane et maximum sur 100 appels. Le palier de 10 000 sessions n'a pas été atteint : la création a dépassé `LIMITE_MESURE` (120 s) à 4 059 sessions (passe 1) et 4 181 (passe 2), lignes `etat=non_terminee`. `taille_db_octets` est la taille du seul fichier `.db`, lue base ouverte : le `-wal` n'est pas additionné (présent, voir la sortie brute), donc la colonne ne mesure pas l'espace occupé tant que la base n'est pas close. La première campagne, base ouverte, sous-estime fortement la taille : l'outil imprime désormais `taille_wal_octets` et une ligne M4 `base_close=true` qui donne la taille du `.db` après fermeture. Exemple à 100 sessions : 4 096 octets base ouverte contre 20 480 base close, avec un `-wal` de 844 632 octets. Ces chiffres seront refaits à la campagne au calme.
 
 | sessions | passe | n rép. | creation_cumulee_ns | derniere_session_p50_ns | derniere_session_max_ns | sessions_p50_ns | sessions_max_ns | taille_db_octets |
 |---|---|---|---|---|---|---|---|---|
@@ -233,7 +233,7 @@ Une session = `ouvrir_session` puis `clore_session` (deux validations). Durées 
 
 ### 4.8 M5b (`m5_registre_profondeur_limite`, destructif, lancé seul)
 
-Fil de 2 Mio de pile, ordre inverse, `N` doublé depuis 1 000. Sortie brute, dernières lignes de la commande :
+Fil de 2 Mio de pile, ordre inverse, `N` doublé depuis 1 000. Extrait de la sortie brute (lignes `tentee` de 1 000 à 8 000 omises), dernières lignes de la commande :
 
 ```
 MESURE;m5_profondeur;reussie=1000;duree_ns=24778556;resultat_ok=true
@@ -252,11 +252,11 @@ La dernière ligne `tentee` sans `reussie` est 16 000 : la pile de 2 Mio débord
 
 - **Émission (première courbe).** Le débit obtenu suit l'offert jusqu'à 32 000 par seconde (écart de l'ordre de 0,2 %). À 64 000 offertes il tombe à 45 603 (passe 1) et 41 995 (passe 2) en médiane, et la boucle fermée de M1 capacité plafonne au même ordre de grandeur (de 37 000 à 48 000 par seconde). Aucune perte n'est comptée sur la courbe : toutes les trames émises sont livrées. Le décrochage est celui de l'émission seule, sans que l'outil distingue l'émetteur du bus (aucun crochet, A17).
 - **Latence d'émission.** p50 de 29 µs au premier palier à 16 µs au palier de 64 000 ; p99 en médiane de 156 µs au plus à 2 000 offertes jusqu'à 30 µs au palier de 64 000 ; maximum de 0,4 à 2,3 ms sans tendance lisible. La latence médiane baisse quand le débit monte ; cet effet n'est pas expliqué ici.
-- **Réception.** Le débit obtenu suit l'offert jusqu'à 256 000 par seconde ; à 512 000 offertes il vaut de 371 644 à 407 360, avec de 104 011 à 140 158 trames saturées dans la file du réseau. L'abonné ne perd rien dans cette montée (`perdues` à 0) : ce qui sature en premier est la file de nœud du bus, pas l'abonné. La latence de réception est de l'ordre de 1,1 ms dès le premier palier, contre quelques dizaines de microsecondes en émission : cet écart n'est pas expliqué ici (hypothèse non vérifiée : la résolution d'une milliseconde de l'attente de tokio).
+- **Réception.** Le débit obtenu suit l'offert jusqu'à 256 000 par seconde ; à 512 000 offertes il vaut de 371 644 à 407 360, avec de 104 011 à 140 158 trames saturées dans la file du réseau. L'abonné ne perd rien dans cette montée (`perdues` à 0) : ce qui sature en premier est la file de nœud du bus, pas l'abonné. La latence de réception est de l'ordre de 1,09 ms dès le premier palier, contre quelques dizaines de microsecondes en émission. Cause : `NoeudVirtuel::recv` (`crates/runtime/src/virtuel.rs:388-393`) attend toujours `tokio::time::sleep_until(remise.echeance)`, même quand la latence est nulle ; la roue de minuterie de tokio arrondit à la milliseconde supérieure et l'outil émet sur un `interval` d'1 ms, donc chaque trame attend le tic suivant. Preuve, par une expérience faite hors dépôt et sans la minuterie : p50 à 1 000/s de 1 090 µs avec minuterie contre 28 à 32 µs sans ; trames saturées à 512 000/s de 104 000 à 140 000 contre 19 600 à 23 500 ; débit obtenu à 512 000/s de 372 000 à 407 000 contre 488 000 à 492 000 ; dernier palier atteint 512 000 contre 1 024 000. Le décrochage en réception dépend donc de `CAPACITE_RESEAU` = 1 024 et de la minuterie, pas de la vitesse du bus.
 - **Capacité de file.** Seule la capacité de 16 compte des pertes (maximum 82 en passe 1 et 254 en passe 2) ; de 64 à 65 536, aucune perte en boucle fermée. Le débit obtenu ne varie pas de façon lisible avec la capacité, à ce bruit.
 - **Enregistreur.** Le débit d'écriture est de 7 641 à 19 320 trames par seconde pour toutes les formes mesurées ; en strict, c'est l'enregistreur qui freine l'émission (l'émission de 100 000 trames dure de 5,2 à 6,2 s, contre 2,1 à 2,8 s en télémétrie), alors que la clôture est brève (de 0,15 à 0,29 s). En télémétrie, l'émission finit plus tôt mais la clôture dure de 2,8 à 4,2 s à 100 000 trames : la file de 65 536 se vide après l'émission. Une répétition de la passe 2 (télémétrie, 100 000 trames de 8 octets) a perdu 22 195 trames, écrites dans 20 trous ; aucune autre. Taille par trame : 50 octets pour 0 octet utile, de 57 à 58 pour 8 octets, stable d'un point à l'autre. Les 1 000 000 de trames en strict ont duré de 57,6 à 60,2 s d'émission.
 - **Lien.** En aller simple, la capacité 16 donne environ trois fois le débit de la capacité 1, et la taille du message baisse peu le nombre de messages par seconde. En aller-retour, l'échange dure de 17 à 20 µs en médiane quelle que soit la taille ou la capacité ; la dispersion du maximum est large (de 0,5 à 3 ms).
-- **Chaîne Pico.** Un échange de 0, de 6 octets ou `Compter` coûte de 21 à 37 µs en médiane selon les répétitions, soit de 26 600 à 44 200 échanges par seconde ; l'écho de 447 octets (64 trames par sens) coûte environ 1 ms et donne près de 1 000 échanges par seconde. L'écart avec la médiane de réception de M1 (1,1 ms) n'est pas expliqué.
+- **Chaîne Pico.** Un échange de 0, de 6 octets ou `Compter` coûte de 21 à 37 µs en médiane selon les répétitions, soit de 26 600 à 44 200 échanges par seconde ; l'écho de 447 octets (64 trames par sens) coûte environ 1 ms et donne près de 1 000 échanges par seconde. Déduction, non mesurée : 128 trames à environ 8 µs chacune suffisent à faire 1 ms. Les liaisons Pico sont sur la même `Fabric`, sans `recv`.
 - **Ce qui varie beaucoup d'une répétition à l'autre.** Les maxima de latence (facteur 2 à 10), le débit de l'écho de 64 octets en aller-retour de capacité 1 (de 29 340 à 52 709 échanges par seconde en passe 1), les durées de clôture en télémétrie, et le palier de 64 000 en émission (de 38 387 à 47 276).
 - **M4.** La durée de `derniere_session` croît avec le nombre de sessions, à peu près proportionnellement : de 28 µs (1 session) à 1,27 ms (1 000 sessions) en médiane. La création d'une session (deux validations, `synchronous = FULL`) prend de 25 à 29 ms.
 - **M5.** `verifier` croît plus vite que le nombre de modules : de 9 à 13 µs pour 10, de 0,32 à 0,54 ms pour 100, de 24 à 32 ms pour 1 000. Les deux ordres d'inscription donnent le même ordre de grandeur.
@@ -270,8 +270,11 @@ La dernière ligne `tentee` sans `reussie` est 16 000 : la pile de 2 Mio débord
 - Machine non isolée : voir l'en-tête et le §1.
 - L'enregistreur est arrêté par `Ferme`, pas par signal (JRN-24) ; les durées de clôture ne disent rien d'un arrêt sur signal.
 - Bus sans arbitrage ni débit binaire : « débit » est un nombre de trames par seconde du logiciel, pas une charge de bus.
-- `VmHWM` est cumulatif sur le processus ; aucune mesure du processeur.
-- M4 : la taille ne compte que le `.db` (voir §4.6) ; la création du palier de 10 000 sessions n'a pas fini en 120 s.
+- `VmHWM` est une crête du processus entier, lue de façon approchée (voir §1) ; aucune mesure du processeur.
+- M1 réception n'est pas exploitable pour un profil en l'état ; constat produit sur `virtuel.rs` ouvert pour D-09b (cause au §5).
+- M1 réception : `obtenu_par_s` compte des trames tirées pendant le drain, après la fenêtre d'émission. Le biais est d'au plus 1 024 trames par seconde, soit environ 0,25 % au décrochage.
+- M2 : `ecrites_par_s` inclut l'ouverture de la base et de la session, soit environ 25 à 29 ms d'après M4. Ce coût pèse à N = 10 000 (12 000 à 15 000 trames/s) plus qu'à N = 100 000 (17 000 à 18 000).
+- M4 : `taille_db_octets` de la première campagne ne compte que le `.db`, base ouverte, et sous-estime fortement la taille (voir §4.6). Le palier de 10 000 sessions reste hors d'atteinte : à 25 à 29 ms par session, il faut environ 280 s, au-delà de la limite de 120 s ; c'est un résultat, pas un défaut de l'outil.
 - M5b : la chaîne fabriquée par `Box::leak` est de dépendance simple ; l'ordre inverse est celui qui descend en profondeur (d'après la lecture de `visiter`, un parcours en ordre direct reste à une profondeur de 1 ; non mesuré) ; le temps de `verifier` croît plus vite que `N`, ce qui fixerait de toute façon la durée du doublement.
 
 ## 7. Constats repris
@@ -282,7 +285,7 @@ La dernière ligne `tentee` sans `reussie` est 16 000 : la pile de 2 Mio débord
 ## 8. Ce qui reste à mesurer
 
 - Familles laissées (A19) : isolation multi-bus (2), éventail d'abonnés (3), échelle du runtime (6), isolation des pannes (7), montée en capacité (8), endurance (9) ; coût de copie de `CanFrame` (Q-18).
-- Non obtenu faute de crochet (A17) : savoir si le décrochage en émission vient de l'émetteur ou de la tâche du bus ; savoir ce qui, dans le chemin de réception, donne une latence de l'ordre de 1,1 ms.
+- Non obtenu faute de crochet (A17) : savoir si le décrochage en émission vient de l'émetteur ou de la tâche du bus.
 - Non obtenu faute de temps ou d'outil : M4 à 10 000 sessions (création trop lente pour `LIMITE_MESURE`) ; la pile du fil principal d'`app` (8 Mio) ; la taille de la base avec son `-wal` ; la profondeur de débordement précise entre 8 000 et 16 000 ; une mesure statistique de la dispersion (A1).
 - Plafonds de durée (Q-40, Q-46), bornes de `open` et `close` (Q-36) : non mesurés ici.
 
