@@ -384,10 +384,14 @@ async fn lance(orchestre: &Orchestre, instance: &str) -> Option<Suivi> {
 }
 
 async fn en_marche(orchestre: &Orchestre, instance: &str) -> bool {
-    match lance(orchestre, instance).await {
-        Some(s) => s.attendre(EtatModule::EnMarche).await,
-        None => false,
-    }
+    let sonde = async {
+        match lance(orchestre, instance).await {
+            Some(s) => s.attendre(EtatModule::EnMarche).await,
+            None => false,
+        }
+    };
+    // Un module resté `Degrade` (prérequis tombé) ne finit pas et n'est jamais `EnMarche`.
+    timeout(LIMITE_MISE_EN_MARCHE, sonde).await.unwrap_or(false)
 }
 
 /// Relève les compteurs de chaque module, puis arrête l'orchestre.
@@ -706,10 +710,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Le capteur de signal n'est posé qu'au premier sondage du futur : on le sonde ici, avant tout
+    // travail. Un Ctrl+C reçu plus tôt (lancement du processus) le tue encore : rien n'est ouvert.
+    let mut signal = std::pin::pin!(tokio::signal::ctrl_c());
+    let deja =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(signal.as_mut().poll(cx).is_ready()))
+            .await;
     println!("démonstrateur FluxRust, bases dans {}", dossier.display());
     // Ctrl+C, ou une erreur du capteur de signal, vaut demande d'arrêt.
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async move {
+        if !deja {
+            let _ = signal.await;
+        }
     };
     match demonstration(dossier, ctrl_c).await {
         Ok(r) => {
