@@ -42,7 +42,7 @@ observée ──> en file ──> commitée ──> durable
 
 **JRN-03 : pas de trame sans destin.**
 Doit : toute trame observée finit commitée ou perdue (et alors comptée, JRN-13).
-État : acquis (D-07a1/D-07a2), chaque lot décidé est compté : commitées ou perdues (J:1139-1205, `ecrire`), un abonné lent en `Retard` (J:1355), une panique par `apres_panique` (J:1308) ; test `invariant_des_compteurs` (J:3405). L'arrêt sur délai (`arret_delai`) reste à faire.
+État : acquis (D-07a1/D-07a2), chaque lot décidé est compté : commitées ou perdues (J:1139-1205, `ecrire`), un abonné lent en `Retard` (J:1355), une panique par `apres_panique` (J:1308) ; test `invariant_des_compteurs` (J:3405). L'arrêt sur délai compte le reste (`arret_delai`, D-07b2).
 Essai : après arrêt propre, observées = commitées + perdues sur tous les scénarios du §14.
 
 **JRN-04 : jamais « enregistrée » avant commit.**
@@ -94,7 +94,7 @@ Comportement attendu par niveau :
 
 **JRN-10 : tout trou est écrit.**
 Doit : toute perte connue donne une ligne dans la table `trous` du fichier du jour, commitée comme une trame.
-État : acquis (D-07a1/D-07a2), `ecrire_marque` / `ecrire_ou_attendre` (J:1081-1121) écrivent un trou par perte connue ; tests `trou_s_ecrit_et_se_relit` (J:2597), `telemetrie_ecrit_un_trou_pour_un_abonne_lent` (J:2998). La cause `arret_delai` existe (J:152) mais aucune capture ne l'émet encore (arrêt sur signal).
+État : acquis (D-07a1/D-07a2), `ecrire_marque` / `ecrire_ou_attendre` (J:1081-1121) écrivent un trou par perte connue ; tests `trou_s_ecrit_et_se_relit` (J:2597), `telemetrie_ecrit_un_trou_pour_un_abonne_lent` (J:2998). La cause `arret_delai` est émise par `enregistrer_bus` quand le délai d'arrêt est dépassé (D-07b2).
 Essai : pour chaque cause du §14, un trou relisible avec cause, bornes et flux.
 
 **JRN-11 : trou non écrivable.**
@@ -162,6 +162,7 @@ Essai : démarrage puis arrêt propre : une ligne `close`, `fin_us` renseigné.
 Doit : au démarrage, on regarde la dernière session du flux dans le fichier du jour le plus récent. `ouverte` : elle passe à `interrompue` et un trou `arret_non_propre` de nombre inconnu est écrit, de la dernière trame commitée à l'heure de reprise (kill, coupure, panique). `echouee` : un trou `relance` de nombre inconnu est écrit, de son `fin_us` à l'heure de reprise (relance par le superviseur après une erreur). `close` : aucun trou.
 État : acquis (D-07a1/D-07a2), `reprendre` (J:1290-1306) et `Journal::interrompre_session` (J:502-539), trou `relance` écrit dans `demarrer` (J:1262-1282) ; tests J:3275, J:3300, J:3315.
 Essai : kill pendant une écriture, redémarrage : session `interrompue`, trou `arret_non_propre` ; relance par le superviseur : trou `relance`.
+Précision (D-07b2, ADR-0007 N5, Q-45) : `relance` est aussi la cause du trou écrit quand le bus tombe en panne pendant la capture (nombre inconnu, une perte comptée). Un fichier écrit après une panne porte donc deux trous `relance` de nombre inconnu à la suite : fin de la session `echouee`, puis démarrage suivant. Une cause dédiée `bus_en_panne` est à décider avec la migration v2 (D-11).
 
 **JRN-17 : fusion de tous les `-wal` du jour.**
 Doit : au démarrage, tous les fichiers du jour de la base qui ont un `-wal` sont fusionnés (`wal_checkpoint(TRUNCATE)`) puis passés hors WAL. L'opération est bornée ; un échec est signalé et n'empêche pas l'enregistrement.
@@ -204,17 +205,17 @@ Essai : après une perte, le résultat de `enregistrer` indique un bilan incompl
 
 **JRN-23 : arrêt sur signal.**
 Doit : l'enregistreur s'arrête sur un signal d'arrêt du runtime, pas seulement à la fermeture du flux. La capture de Ctrl+C appartient à `app` (B-06).
-État : écart (A1), l'arrêt n'a lieu que sur `None` du flux (J:351) et rien dans `app` ne ferme le flux ; la feature tokio `signal` est absente (`Cargo.toml`:11).
+État : acquis sur `enregistrer_bus` (D-07b2) : paramètre `arret` (un futur ; `std::future::pending()` = jamais). Tout ce qui a été lu avant que la capture voie le signal est écrit ou compté ; rien n'est lu après ; le bus n'est pas fermé. Tests `bus_arret_sur_signal_sort_sans_fermeture_du_bus`, `bus_arret_sans_trame_clot_une_session_vide`, `bus_arret_deja_demande_ecrit_ce_qui_etait_lu`. `enregistrer` (flux `broadcast`) ne reçoit pas le signal. La capture de Ctrl+C reste à `app` (B-06) ; le branchement comme module est D-07b3.
 Essai : signal d'arrêt émis : l'enregistreur sort sans attendre la fermeture du flux.
 
 **JRN-24 : drain ordonné sous délai.**
 Doit : sous un délai configurable (à mesurer), dans l'ordre : arrêt de la lecture, écriture de la file, écriture des trous en attente, clôture de la session, point de contrôle, sortie du WAL. Passé le délai, le reste est compté, trou `arret_delai`.
-État : écart (A1), pas de drain borné ; la sortie du WAL n'a lieu qu'à la fermeture du flux (J:318-327).
+État : acquis sur `enregistrer_bus` (D-07b2) : paramètre `delai_arret`, sans valeur par défaut, valeur à mesurer. L'ordre est tenu par le code existant (`vider_attente`, `clore`, `finir`). Passé le délai, les groupes restants ne sont plus tentés et aucun nouvel essai d'un groupe n'est fait : un trou `arret_delai` par groupe ; strict : `Err(Perte)`, session `echouee` ; télémétrie : `Ok` non complet, session `close`. Limites : le délai n'interrompt pas un appel SQLite en cours (borné par `ATTENTE_BASE`) ; trous en attente, clôture et sortie du WAL sont toujours tentés, et les trous qui suivent le délai sont écrits un par un (les fusionner changerait leur ordre) ; un groupe compté après le délai est rangé dans le fichier du jour ouvert, même si ses trames sont d'un autre jour (ses bornes gardent les vraies heures) ; un délai nul est permis mais son effet sur le lot en cours n'est pas reproductible. Borne ultime : le `delai_arret` du module (60 s au plus) ; s'il coupe la capture, la session reste `ouverte` et JRN-16 s'applique. Tests `bus_delai_d_arret_depasse_donne_un_trou_arret_delai`, `bus_delai_d_arret_depasse_en_strict_echoue`, `ecrivain_apres_le_delai_compte_le_reste`, `ecrivain_apres_le_delai_garde_les_autres_trous`, `ecrivain_sans_delai_depasse_ecrit_tout`, `ecrivain_ne_refait_aucun_essai_apres_le_delai`.
 Essai : arrêt avec file pleine : tout est commité avant le délai ; délai dépassé : trou `arret_delai` et bilan incomplet.
 
 **JRN-25 : échec de `finir` sans relance.**
 Doit : un échec de `finir` à l'arrêt est inscrit au bilan et ne devient pas une erreur qui relance le module.
-État : écart (A3), l'échec remonte par `?` (J:322-325).
+État : acquis (D-07b2) : `sortir_du_wal` logge l'échec, marque `fin_incomplete` et la capture rend `Ok(bilan)` non complet, session `close`. Essai par échec injecté (flux `sortie-wal-echec`), et non par lecteur ouvert, qui ferait attendre 5 s réelles : test `echec_de_la_sortie_du_wal_va_au_bilan_sans_erreur`.
 Essai : lecteur ouvert pendant l'arrêt : `finir` échoue, le bilan l'indique, retour `Ok` avec bilan.
 
 ## 9. Horodatage et rotation

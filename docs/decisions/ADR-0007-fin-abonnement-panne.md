@@ -3,14 +3,14 @@
 - Statut : `Accepté` (21/12/2026, règle Q-39 : traduction fidèle de Q-36, Q-45, vérifiée par relecture de Fable)
 - Date : 21/12/2026
 - Niveau d'audit : 2 (API publique du runtime)
-- Décision du propriétaire ([`docs/SDK_REQUIREMENTS.md`](../../docs/SDK_REQUIREMENTS.md)) : Q-36 (« Distinguer
+- Décision du propriétaire ([`docs/SDK_REQUIREMENTS.md`](../SDK_REQUIREMENTS.md)) : Q-36 (« Distinguer
   panne et arrêt d'un abonnement : nouvelle variante de `FinAbonnement` dans D-07b2, avec un ADR ») ;
-  Q-45 (cause `relance`, précisions N1 à N6 du §3 acceptées) ; Q-39 pour le passage au statut `Accepté`
-- Spécifications touchées : [`docs/CAN_FABRIC_SPEC.md`](../../docs/CAN_FABRIC_SPEC.md) FAB-04, FAB-05, FAB-11,
-  FAB-25 et les précisions D-07b1 et D-05c ; [`docs/JOURNAL_STORAGE_SPEC.md`](../../docs/JOURNAL_STORAGE_SPEC.md)
+  Q-45 (cause `relance`, précisions N1 à N6 du §3 acceptées) ; Q-39 pour le passage au statut `Accepté`.
+  Décision du coordinateur sous Q-50 : Q-51 (D6, `fin_constatee`)
+- Spécifications touchées : [`docs/CAN_FABRIC_SPEC.md`](../CAN_FABRIC_SPEC.md) FAB-04, FAB-05, FAB-11,
+  FAB-25 et les précisions D-07b1 et D-05c ; [`docs/JOURNAL_STORAGE_SPEC.md`](../JOURNAL_STORAGE_SPEC.md)
   JRN-06, JRN-10, JRN-16
 - Paquet : D-07b2 (cahier `.claude/cahiers/cahier-D07b2.md`)
-- Projet rangé dans `.claude/cahiers/` ; sa place finale est `docs/decisions/` (les liens seront à refaire).
 
 Cet ADR traduit Q-36 et Q-45. Ce qui n'est pas dans le texte de Q-36 est listé au §3, un par un ; Q-45 l'a accepté.
 Numéros de la forme fichier:ligne, relevés sur le commit `dfeefd1`. `B` = `crates/runtime/src/bus.rs`,
@@ -78,6 +78,18 @@ Sur `Panne`, l'enregistreur écrit un trou de nombre inconnu à son rang, clôt 
 `Err(ErreurCapture::Perte)`, quel que soit le niveau. Le superviseur le relance ; la capture relancée
 écrit le trou `relance` du démarrage (JRN-16, code existant). Le format du fichier ne change pas.
 
+### D6. Lire la fin sans consommer (ajout du 22/12/2026, Q-51)
+
+`AbonnementCan::fin_constatee(&self) -> Option<FinAbonnement>` rend `None` tant que le canal est ouvert, sinon la fin que
+`suivante` rendrait une fois la file vidée ; les trames en file restent en file. `enregistrer_bus` l'appelle une fois, au
+signal d'arrêt, si la lecture est encore ouverte. Une panne ou un débordement déjà survenus donnent alors le trou et
+l'`Err(Perte)` de D5, même si des trames restent en file ; elles ne sont ni lues ni comptées, le trou de nombre inconnu
+les couvre. `AbonnementModule` ne l'expose pas. La version d'API reste 0.1.0.
+
+Pourquoi : sans elle, une panne survenue avant le signal et cachée par plus d'un lot en file donnait une fin `Ok` sans
+trou (attaque J1 de la relecture de D-07b2). Ce point dépasse Q-36 et Q-45 : il est accepté par le coordinateur (Q-51),
+sous la délégation Q-50.
+
 ## 3. Ce qui traduit Q-36, et ce qui est nouveau
 
 | Point | Nature |
@@ -110,7 +122,7 @@ N1 à N6 dépassaient le texte de Q-36 ; le propriétaire les a acceptés un par
 
 - Changement de contrat public : tout `match` exhaustif sur `FinAbonnement` ne compile plus sans le bras
   `Panne`. Un seul dans le dépôt : `fin_du_bus` (J:1408).
-- Tout code qui comparait à `Ferme` après une panique doit attendre `Panne` : quatre assertions de tests
+- Tout code qui comparait à `Ferme` après une panique doit attendre `Panne` : cinq assertions de tests, dont une de D-05d
   dans `bus.rs` (B:1948, 3095, 3102, 3471). Aucun code hors tests.
 - Textes à corriger à l'intégration : FAB-04 (« ses abonnements reçoivent `FinAbonnement::Ferme` »), la
   précision D-05c (« `AbonnementCan` refermé (`Ferme`) »), la précision D-07b1 (« `Ferme` […] ne distingue
@@ -125,6 +137,7 @@ N1 à N6 dépassaient le texte de Q-36 ; le propriétaire les a acceptés un par
 ## 6. Points ouverts
 
 - Cause dédiée `bus_en_panne` dans le fichier : à décider avec la migration v2 (D-11), Q-45.
-- Le recalage sur le code de D-05d (purge des abonnements fermés) : cahier §10.
+- Le recalage sur le code de D-05d est fait : la purge ne retire que des abonnés partis ; l'abonné fautif (réveil en
+  panique) a sa propre raison, `RAISON_REVEIL`, et lit `Ferme` (D05D-10).
 - Un abonné ne sait pas, par sa poignée, si le bus reviendra : inchangé (D3).
 - Bornes sur `open` et `close`, levée de quarantaine : hors de cet ADR (Q-36).

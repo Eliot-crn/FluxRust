@@ -55,7 +55,8 @@ pub enum ErreurModule { Transitoire(String), Permanente(String), Configuration(S
 pub struct Bilan { pub complet: bool, pub resume: String }
 // Point d'entrée d'un module : async fn(ctx: ModuleContext) -> Result<Bilan, ErreurModule>
 // ModuleContext : pret(), arret() (futur), degrade(raison), retabli(), battement(), config(cle),
-//   can_lire(role, &[Filtre], Politique, capacite), can_emettre(role), lien(role), stockage(role), compteurs(), log(...)
+//   can_lire(role, &[Filtre], Politique, capacite), can_emettre(role), lien(role), lien_fourni(nom), stockage(role),
+//   compteurs(), log(...)
 ```
 
 | Champ | Sens |
@@ -182,6 +183,7 @@ Le contexte ne contient que les services ci-dessous. Chaque ligne donne la capac
 | `can_lire(role, &[Filtre], Politique, capacite)` | `can.lire:<bus>` | `DroitRefuse`, `NonLie` ; capacité de file hors du budget : `BudgetEpuise` | file d'entrée |
 | `can_emettre(role)` | `can.emettre:<bus>` | `DroitRefuse`, `NonLie` | travail en cours (émissions en file) |
 | `lien(role)` | `flux.publier:<lien>` pour `envoyer`, `flux.abonner:<lien>` pour `recevoir` | `DroitRefuse`, `NonLie` | sessions ouvertes, file d'entrée |
+| `lien_fourni(nom)` | aucune capacité : `nom` doit être dans `fournit` du manifeste (Q-31) | `DroitRefuse` ; `BudgetEpuise` | sessions ouvertes (une par `LiensFournis`, une par extrémité sortie), file d'entrée (par extrémité sortie) |
 | `stockage(role)` | `stockage.lire:<espace>` ou `stockage.ecrire:<espace>` | `DroitRefuse`, `NonLie` | espace disque, sessions ouvertes |
 | `compteurs()` | aucune : lecture de ses propres compteurs (MOD-34) | sans objet | aucun |
 | `log(...)` | aucune : journal de diagnostic du module, sans contenu de trame | sans objet | aucun |
@@ -397,7 +399,6 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - Forme exacte de `Budgets`, de `Besoin` et de `Dependance` : fixée en phase D, après mesures.
 - Échéance de `pret()` : le manifeste n'a pas de champ de délai de démarrage ; un module qui ne
   rend jamais `pret()` reste `Demarrage`. À décider avec B-13.
-- Forme de la poignée de stockage (dossier propre à l'instance) : phase D, avec le journal.
 - Nettoyage des ressources d'un module interrompu : le contrat repose sur `Drop` ; à vérifier avec le journal.
 - Fonctionnalité `signal` de tokio pour Ctrl+C (B-06) : à valider par le coordinateur.
 
@@ -435,7 +436,7 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 
 ## Précisions de la phase D (D-05b1, droits et budgets du CAN, niveau 3, 21/12/2026)
 
-- `can_lire(role, filtres, capacite)` est asynchrone et rend un `AbonnementModule` ; il n'a pas d'échéance propre (le module le borne par `ctx.arret()` ou son battement). Il consomme une `session` et `capacite` de `file_entree`. `can_emettre(role)` est synchrone, rend un `EmetteurModule` et ne prend aucun budget à l'obtention.
+- `can_lire(role, filtres, politique, capacite)` est asynchrone et rend un `AbonnementModule` ; il n'a pas d'échéance propre (le module le borne par `ctx.arret()` ou son battement). Il consomme une `session` et `capacite` de `file_entree`. `can_emettre(role)` est synchrone, rend un `EmetteurModule` et ne prend aucun budget à l'obtention.
 - Un rôle absent ou déclaré pour une autre capacité : `DroitRefuse` (lire n'implique jamais émettre). Un rôle déclaré sans ressource, lié à un bus absent, ou dont le droit ne correspond pas à la capacité du besoin : `NonLie`.
 - Conversions : `Fermee` (lancement terminé, bus arrêté, `Fabric` lâchée, orchestre arrêté) → `ErreurModule::Dependance` (relançable) ; `DroitRefuse` et `NonLie` → `Configuration` (non relançable) ; `BudgetEpuise` → `Ressource` (relançable).
 - `can_lire` refuse par `BudgetEpuise` plus de 32 filtres ou une capacité supérieure à 65 536 (plafonds de sûreté contre l'attaque A2 et l'avortement du processus A8 ; à revoir en D-09).
@@ -455,6 +456,29 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - Un module dont un `Waker` panique perd son abonnement ou sa réponse, sans toucher le bus ni les autres modules.
 - Reste : aucun contrôle de la somme des `travaux` contre `capacite_emission` ; aucun budget de débit ; une demande morte garde sa place et sa part jusqu'à son tour ; `std::mem::forget` du futur d'`emettre` perd la part du module pour toujours (lui seul).
 - Liste d'audit des packs : points 12 à 15 ajoutés (Q-49), voir « Liste d'audit des packs ».
+
+## Précisions de la phase D (D-05b2, liens, stockage, configuration, niveau 3, 22/12/2026)
+
+- `ctx.lien(role)` est synchrone et rend un `LienModule` (`PointAcces`). Ses droits sont les capacités `flux.*` du rôle : `envoyer` exige `flux.publier`, `recevoir` exige `flux.abonner`. L'opération non permise rend `ErreurTransport::Refus`, comptée dans `compteurs().refus` de la poignée et dans `refus_droits` du module, sans événement ; rien n'est envoyé ni retiré. File pleine : `Echeance` (Q-30).
+- Une seule extrémité ouverte par lien et par consommateur : un second `lien()` tant que la première vit rend `BudgetEpuise` (`sessions.refus`). Deux rôles d'un même consommateur liés au même lien partagent cette extrémité.
+- `ctx.lien_fourni(nom)` (Q-31) rend un `LiensFournis` si `nom` est dans `fournit`, sinon `DroitRefuse`. Chaque `LiensFournis` ouvert prend une `session` du fournisseur (`BudgetEpuise` au-delà), rendue quand il est lâché. `consommateurs()` donne les instances consommatrices dans l'ordre des inscriptions (liste vide si personne ne consomme le lien). `suivant(echeance)` rend `(consommateur, LienModule)` pour chaque extrémité déposée (une paire par consommateur, Q-32), `Ok(None)` à l'échéance, `Fermee` si le lancement est terminé ; il est sûr à l'annulation. Le fournisseur a les deux sens. `BudgetEpuise` de `suivant` laisse l'extrémité en attente.
+- Relances : un consommateur relancé dépose une nouvelle extrémité sous le même nom, et l'ancienne extrémité du fournisseur rend `Ferme`. Un fournisseur relancé ferme l'extrémité du consommateur (`Ferme`), qui doit la lâcher puis rappeler `lien(role)`. Une extrémité déposée puis lâchée avant d'être prise sort quand même chez le fournisseur, morte (`Ferme`), jusqu'au `lien()` suivant qui la remplace.
+- Budgets : chaque `LienModule` prend 1 `session`, et `capacite` de `file_entree` s'il peut lire (toujours côté fournisseur). Le budget `sessions` d'un fournisseur couvre donc ses `LiensFournis` ouverts plus ses extrémités. `Stockage` prend 1 `session`. Un lien ne consomme pas `travaux`. Le lien virtuel retient `capacite + 1` messages par sens ; le budget compte `capacite`.
+- Registre (`budgets_requis`) : `sessions` est exigé pour `can.lire`, `flux.abonner`, `flux.publier`, `stockage.lire`, `stockage.ecrire` ou un `fournit` non vide ; `file_entree` pour `can.lire`, `flux.abonner` ou un `fournit` non vide. Écart gardé : `travaux` reste exigé pour `flux.publier` alors qu'un lien n'en consomme pas.
+- `ctx.stockage(role)` rend un `Stockage` : `dossier()` (chemin donné par l'assemblage), `ecriture()`, `limite_octets()` (budget `disque_octets`, 0 sans `stockage.ecrire`), `declarer_occupation(octets)`. Le runtime ne crée, ne lit et ne mesure rien sur le disque (Q-35) : l'occupation est la parole du module. `disque_octets` est un seul compteur par module, commun à tous ses `Stockage` : chaque déclaration remplace la précédente, le module déclare donc son total. Au-delà de la limite : `BudgetEpuise` et `disque_octets.refus` ; le module ne doit plus écrire (MOD-35). `courant` garde la dernière valeur quand le `Stockage` est lâché. Ferme le point « forme de la poignée de stockage » du §13.
+- `ctx.config(cle)` rend `Ok(Some(valeur))`, `Ok(None)` si la clé n'existe pas, `DroitRefuse` sans besoin `config.lire`. Les valeurs sont données par instance dans `ModuleALancer.config` (Q-15). Ni clé ni valeur dans un événement, une trace ou une erreur.
+- `EvenementRefus.service` prend aussi `"lien"`, `"lien_fourni"`, `"stockage"`, `"config"`. Pour `"lien_fourni"` et `"config"`, `role` vaut toujours `None` : le texte demandé n'est jamais comparé.
+- Poignées d'un lancement terminé : `envoyer` et `recevoir` rendent `Refus` (un message arrivé pendant l'attente est jeté) ; `declarer_occupation`, `suivant` et les quatre services rendent `Fermee`. `dossier()` reste lisible. Une poignée de lien gardée après la fin de son lancement garde la case : le lancement suivant du même consommateur lit `BudgetEpuise`. Le module ne pénalise que lui.
+- Assemblage : `Ressources.liens` porte un `LienAssemble { ressource: "<fournisseur>.<nom>", genre }` par lien consommé (`GenreLien::Memoire` ou `GenreLien::Virtuel`, MOD-32) ; les mêmes réglages servent à chaque paire du lien ; un réglage que personne ne consomme est ignoré. Contrôles de `Orchestre::demarrer`, avant tout lancement :
+  - deux réglages du même lien : `RessourceExclusive` ;
+  - lien consommé sans réglage, ou réglage invalide : `RoleNonLie` du premier consommateur ;
+  - dossier d'espace relatif ou contenant `..`, deux espaces de même nom, deux dossiers égaux ou imbriqués : `RessourceExclusive` (nom de l'espace).
+  Le message de `RessourceExclusive` (« a deux écrivains ») est inexact pour ces cas (Q-46). Les dossiers se comparent par leur texte, sans accès au disque : les liens symboliques ne sont pas vus (`app` est de confiance).
+- Une table par lien fourni (un `watch` par ressource `<fournisseur>.<nom>`), sans `Mutex` : `lien()` ne réveille que les `LiensFournis` de son lien. Ce réveil est gardé : un `Waker` de fournisseur qui panique ne touche pas le consommateur du même lien, et les fournisseurs des autres liens ne sont pas concernés. La panique attrapée n'est pas comptée. Lâcher un `LienModule` ne réveille personne. Réveil piégé entre les deux bouts d'un même lien (files du lien) : classe D05D-11, couverte par le point 12 de la liste d'audit (Q-49).
+- Limite connue (multi-thread) : un `LiensFournis` gardé par une sous-tâche détachée d'un lancement qui finit peut prendre une extrémité à l'instant où le témoin s'éteint ; la poignée obtenue est morte (`Refus`). Les effets restent entre les deux bouts du lien (liste d'audit, point 5).
+- Un fournisseur appelle `pret()` avant d'attendre `suivant` : ses consommateurs ne sont lancés qu'une fois le fournisseur en marche (MOD-31).
+- Types publics ajoutés sans ADR (services déjà au contrat §5, `lien_fourni` par Q-31) : `LienModule`, `LiensFournis`, `Stockage`, `GenreLien`, `LienAssemble`, champs `Ressources.liens` et `ModuleALancer.config`. `API` reste 0.1.0 (Q-46).
+- À corriger dans `liens.rs` quand le fichier sera ouvert : le commentaire de `CompteursLien::refus` dit « toujours 0 dans ce paquet » ; un `LienModule` y met désormais ses `Refus` (MOD-30).
 
 ## Liste d'audit des packs (Q-35, Q-49)
 
