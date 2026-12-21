@@ -2,9 +2,9 @@
 
 | Champ | Valeur |
 |---|---|
-| Version | 0.2 |
+| Version | 0.3 |
 | Date | 21/12/2026 |
-| Statut | Accepté le 21/12/2026 par le propriétaire, format des tables `sessions` et `trous` compris (relecture Fable `MANUAL_FALLBACK`) ; v0.2 : renvois de la phase C, cause `non_representable` (Q-21) |
+| Statut | Accepté le 21/12/2026 par le propriétaire, format des tables `sessions` et `trous` compris (relecture Fable `MANUAL_FALLBACK`) ; v0.2 : renvois de la phase C, cause `non_representable` (Q-21) ; v0.3 : état d'implémentation après D-07a1, D-07a2, D-07c (les renvois `J:` de l'état des exigences non touchées valent pour l'ancien code) |
 | Tâche | B-04, niveau d'audit 2 |
 | Périmètre | `crates/journal` : `enregistrer`, `rejouer`, `Journal`, schéma des fichiers du jour |
 | Sources | `docs/SDK_REQUIREMENTS.md` (Q-08, Q-09, Q-11 : font foi), `docs/reports/PHASE_A_BASELINE.md` §3, `readmeIA.md` §5 et §8, plan §2.8 |
@@ -42,7 +42,7 @@ observée ──> en file ──> commitée ──> durable
 
 **JRN-03 : pas de trame sans destin.**
 Doit : toute trame observée finit commitée ou perdue (et alors comptée, JRN-13).
-État : non garanti ; une perte `Lagged` est comptée globalement (J:347), une relance ou une panique ne l'est pas (E4, L5).
+État : acquis (D-07a1/D-07a2), chaque lot décidé est compté : commitées ou perdues (J:1139-1205, `ecrire`), un abonné lent en `Retard` (J:1355), une panique par `apres_panique` (J:1308) ; test `invariant_des_compteurs` (J:3405). L'arrêt sur délai (`arret_delai`) reste à faire.
 Essai : après arrêt propre, observées = commitées + perdues sur tous les scénarios du §14.
 
 **JRN-04 : jamais « enregistrée » avant commit.**
@@ -56,17 +56,17 @@ Propriété à part : un fichier n'est lisible sans `-wal` (autonome) qu'après 
 
 **JRN-05 : niveau explicite.**
 Doit : le niveau (`strict` ou `telemetrie`) est un paramètre obligatoire de chaque capture, sans défaut implicite, et il est écrit dans la base (`sessions.niveau`).
-État : écart, `enregistrer` n'a pas de niveau (J:281-285).
+État : acquis (D-07a1/D-07a2), `ReglagesCapture.niveau` sans valeur par défaut (J:748-753), écrit dans `sessions.niveau` par `ouvrir_session` (J:439-453) ; test `session_s_ouvre_et_se_clot` (J:2556).
 Essai : une capture sans niveau ne compile pas ; le niveau se relit dans `sessions`.
 
 **JRN-06 : niveau strict.**
 Doit : aucune perte silencieuse. À la première perte, le trou est écrit, la capture est marquée `echouee` et le module rend une erreur. Un lot dont l'écriture échoue est retenté un nombre borné de fois (à mesurer) avant l'échec.
-État : écart, une erreur d'écriture est loggée et le lot perdu sans suite (J:341-344).
+État : acquis (D-07a1/D-07a2), `tentatives` essais bornés (`ecrire_groupe`, J:1063-1078), première perte = lecture arrêtée, session `echouee`, `Err(ErreurCapture::Perte)` (J:1451) ; tests `strict_reessaie_puis_echoue` (J:3131), `strict_echoue_a_la_premiere_perte` (J:3024).
 Essai : écriture en échec injectée : après les tentatives, session `echouee`, trou présent, erreur rendue.
 
 **JRN-07 : niveau télémétrie.**
 Doit : une perte est permise si elle est comptée et marquée comme trou ; un lot en échec n'est pas retenté ; l'enregistrement continue.
-État : partiel, la perte est comptée globalement (J:342) mais non marquée dans la base (E2).
+État : acquis (D-07a1/D-07a2), un seul essai (J:1067), trou écrit, capture poursuivie ; test `telemetrie_continue_apres_une_ecriture_en_echec` (J:3110).
 Essai : écriture en échec injectée : trou écrit, lot suivant commité, session `close`.
 
 **JRN-08 : file bornée.**
@@ -94,17 +94,17 @@ Comportement attendu par niveau :
 
 **JRN-10 : tout trou est écrit.**
 Doit : toute perte connue donne une ligne dans la table `trous` du fichier du jour, commitée comme une trame.
-État : écart, aucune table de trous (E1, E2) ; seul un compteur global existe (J:17).
+État : acquis (D-07a1/D-07a2), `ecrire_marque` / `ecrire_ou_attendre` (J:1081-1121) écrivent un trou par perte connue ; tests `trou_s_ecrit_et_se_relit` (J:2597), `telemetrie_ecrit_un_trou_pour_un_abonne_lent` (J:2998). La cause `arret_delai` existe (J:152) mais aucune capture ne l'émet encore (arrêt sur signal).
 Essai : pour chaque cause du §14, un trou relisible avec cause, bornes et flux.
 
 **JRN-11 : trou non écrivable.**
 Doit : un trou impossible à écrire (disque plein) est gardé en mémoire, fusionné par cause (une entrée par cause, donc borné) et écrit à la première écriture réussie. S'il reste non écrit à l'arrêt, la session reste ouverte et le démarrage suivant la marque (JRN-16).
-État : sans objet aujourd'hui (pas de trous).
+État : acquis (D-07a1/D-07a2), `Suivi::mettre_en_attente` fusionne par cause (J:956), `vider_attente` (J:1123), `terminer` laisse la session `ouverte` s'il reste un trou (J:1207-1228) ; tests `trou_non_ecrivable_laisse_la_session_ouverte` (J:3163), `trou_en_attente_s_ecrit_quand_la_panne_cesse` (J:3202).
 Essai : disque plein injecté puis levé : le trou apparaît ; arrêt pendant disque plein : session `interrompue` au démarrage suivant.
 
 **JRN-12 : un log par panne, pas un par lot.**
 Doit : un log à l'entrée en panne et un à la sortie.
-État : écart, un `eprintln!` par lot en échec (J:343).
+État : acquis (D-07a1/D-07a2), `entrer_en_panne` / `sortir_de_panne` (J:939-955) : un log à l'entrée, un à la sortie ; test `un_log_par_panne` (J:3428).
 Essai : N lots en échec consécutifs produisent une ligne à l'entrée en panne, une à la sortie ; aucune par lot.
 
 Format du fichier du jour (accepté le 21/12/2026) :
@@ -143,61 +143,61 @@ Chaque fichier du jour est complet à lui seul : une ligne `sessions` par fichie
 
 **JRN-13 : compteurs par flux et par session.**
 Doit : compteurs observées, en file, commitées, perdues, par flux et par session. Invariant : observées = commitées + perdues + en file ; en file = 0 après arrêt propre. Ils remplacent `TRAMES_PERDUES` et sont écrits dans `sessions` à la clôture.
-État : écart, un seul compteur global au processus, sans flux, perdu au redémarrage (J:17, J:20-22, E2).
+État : acquis (D-07a1/D-07a2), `Compteurs` (J:194) par session, écrits dans `sessions` à la clôture (J:455-489) et cumulés au `BilanCapture` ; test `invariant_des_compteurs` (J:3405). Pas de compteur « en file » séparé : l'invariant est vérifié à l'arrêt, où il vaut 0. `TRAMES_PERDUES` n'existe plus.
 Essai : l'invariant est vérifié à la fin de chaque essai du §14.
 
 **JRN-14 : chaque perte porte une cause.**
 Doit : `SQLITE_BUSY` et disque plein sont distingués des autres erreurs.
-État : écart, toutes les erreurs d'écriture sont confondues (J:341-344, L3).
+État : acquis (D-07a1/D-07a2), `base` distingue `Occupee` et `Plein` (J:79-85), `cause_de` (J:824-830) ; tests `base_occupee_est_distinguee` (J:2787), `base_occupee_et_disque_plein_ont_leur_cause` (J:3153).
 Essai : base verrouillée par un autre processus : cause `base_occupee` ; disque plein injecté : cause `disque_plein`.
 
 ## 6. Démarrage et reprise
 
 **JRN-15 : une session par ouverture.**
 Doit : une ligne `sessions` est ouverte au démarrage et close à l'arrêt propre.
-État : écart, pas de table `sessions`.
+État : acquis (D-07a1/D-07a2), `changer_de_jour` ouvre la session (J:999-1013), `terminer` la clôt (J:1207) ; test `session_s_ouvre_et_se_clot` (J:2556).
 Essai : démarrage puis arrêt propre : une ligne `close`, `fin_us` renseigné.
 
 **JRN-16 : reprise après arrêt non propre.**
 Doit : au démarrage, on regarde la dernière session du flux dans le fichier du jour le plus récent. `ouverte` : elle passe à `interrompue` et un trou `arret_non_propre` de nombre inconnu est écrit, de la dernière trame commitée à l'heure de reprise (kill, coupure, panique). `echouee` : un trou `relance` de nombre inconnu est écrit, de son `fin_us` à l'heure de reprise (relance par le superviseur après une erreur). `close` : aucun trou.
-État : écart, rien n'est détecté ni marqué (E4, K1).
+État : acquis (D-07a1/D-07a2), `reprendre` (J:1290-1306) et `Journal::interrompre_session` (J:502-539), trou `relance` écrit dans `demarrer` (J:1262-1282) ; tests J:3275, J:3300, J:3315.
 Essai : kill pendant une écriture, redémarrage : session `interrompue`, trou `arret_non_propre` ; relance par le superviseur : trou `relance`.
 
 **JRN-17 : fusion de tous les `-wal` du jour.**
 Doit : au démarrage, tous les fichiers du jour de la base qui ont un `-wal` sont fusionnés (`wal_checkpoint(TRUNCATE)`) puis passés hors WAL. L'opération est bornée ; un échec est signalé et n'empêche pas l'enregistrement.
-État : écart (A4), seul le fichier d'aujourd'hui est traité (J:292-293). La liste des fichiers existe : `fichiers_du_flux` (J:359-393).
+État : acquis (D-07a1/D-07a2), `fusionner_wal` (J:1563) appelé par `demarrer` (J:1237) sur tous les fichiers du jour, échec compté dans `fusions_en_echec` ; tests `fusion_wal_traite_tous_les_jours` (J:2853), `fusion_wal_signale_un_echec_et_continue` (J:2875), `demarrage_fusionne_les_wal_des_jours_passes` (J:3336).
 Essai : fichier d'un jour passé laissé avec un `-wal` après un kill : lisible seul après le démarrage.
 
 **JRN-18 : règle de copie.**
 Doit : un fichier non autonome se copie avec `-wal` et `-shm` ; la documentation le dit, et le bilan de lecture signale un fichier encore en WAL.
-État : consigne seulement en prose (`readmeIA.md` §8).
+État : acquis (D-07c), `finir` (J:739) et `sortir_du_wal` (J:1030) laissent le fichier hors WAL en fin de capture ; le rejeu signale un fichier encore en WAL dans `BilanRejeu::fichiers_en_wal` (J:1617, rempli J:1713, rend `complet()` faux J:1630) ; tests `enregistrer_laisse_la_base_hors_wal` (J:2206), `fichier_avec_wal_est_signale` (J:3605). La règle de copie reste dite dans `readmeIA.md` §8.
 Essai : copie du seul `.db` d'un fichier laissé en WAL : le bilan de lecture signale le risque.
 
 **JRN-42 : ouverture bornée.**
 Doit : l'ouverture est bornée (`ATTENTE_BASE`, J:24) ; les trames arrivées pendant l'ouverture sont comptées et marquées comme toute perte ; le module ne se déclare prêt qu'après l'ouverture.
-État : écart (E5), l'ouverture peut attendre jusqu'à `ATTENTE_BASE` hors de l'async (J:287-299). Pendant ce temps les trames s'accumulent dans le `broadcast` ; au-delà de sa capacité elles sont comptées globalement (J:347). Si l'ouverture échoue, le module est relancé et l'intervalle n'est ni compté ni marqué.
+État : partiel (D-07a1/D-07a2). Acquis : l'ouverture (fusion, reprise, session) se fait hors de l'async, dans `spawn_blocking` (J:1390), bornée par `ATTENTE_BASE` (J:20), et un échec rend `ErreurCapture::Ouverture`. Non acquis : aucun essai ne couvre l'attente sous base verrouillée ; les trames arrivées pendant l'ouverture restent dans le `broadcast` et ne sont comptées (`abonne_lent`) que si sa capacité déborde ; « prêt seulement après ouverture » dépend du module `runtime` (`ctx.pret()` est appelé avant le module, `module.rs:85`), pas du journal.
 Essai : base verrouillée au démarrage : trames d'attente comptées en trou, module prêt seulement après ouverture.
 
 ## 7. Écriture
 
 **JRN-19 : lot atomique.**
 Doit : un lot est atomique ; un lot à cheval sur minuit compte exactement ses trames non écrites.
-État : acquis, transaction unique (J:149-165) et décompte (J:315) ; test J:729 (`ecriture_compte_seulement_les_trames_non_ecrites`).
+État : acquis (D-07a1/D-07a2), transaction unique (`ecrire_lot`, J:367-394) et groupes par jour (`ecrire`, J:1139) ; tests `ecriture_compte_seulement_les_trames_non_ecrites` (J:2134), `lot_a_cheval_sur_minuit_va_dans_deux_fichiers` (J:2169).
 Essai : transaction interrompue : aucune ligne partielle.
 
 **JRN-20 : réouverture après échec.**
 Doit : après un échec d'écriture, la connexion est rouverte avant le lot suivant ; la suite dépend du niveau (§3).
-État : écart, ni relance ni réouverture (L2, J:341-344).
+État : acquis (D-07a1/D-07a2), `connexion` rouvre une connexion abandonnée (J:985-997), `ecrire_groupe` l'abandonne à chaque échec (J:1075) ; test `strict_reessaie_puis_echoue` (J:3131).
 Essai : échec injecté puis levé : le lot suivant est commité sur une connexion neuve.
 
 **JRN-21 : panique d'écriture.**
 Doit : une panique de la tâche d'écriture compte le lot perdu, cause `panique_ecriture`, puis rend une erreur.
-État : écart, la panique remonte par `?` (J:339) sans compter le lot (L5).
+État : acquis (D-07a1/D-07a2), panique de la tâche d'écriture gérée par `apres_panique` (J:1308-1329) et `apres_panique_async` (J:1497) : lot compté, trou `panique_ecriture`, `Err(Perte)` (J:1481) ; test `panique_d_ecriture_est_comptee_et_marquee` (J:3233).
 Essai : panique injectée dans l'écriture : lot compté, trou `panique_ecriture`.
 
 **JRN-22 : bilan, jamais de succès nu.**
 Doit : le résultat d'`enregistrer` porte un bilan (compteurs, trous, état) ; jamais un succès nu après des pertes. Le type exact est fixé en B-08 (changement de contrat).
-État : écart, `Ok(())` même après des pertes (J:327, L2).
+État : acquis (D-07a1/D-07a2), `enregistrer` rend `Result<BilanCapture, ErreurCapture>` (J:1378) ; `BilanCapture::complet()` (J:775) ; une perte en strict est une erreur qui porte le bilan.
 Essai : après une perte, le résultat de `enregistrer` indique un bilan incomplet.
 
 ## 8. Arrêt propre
@@ -260,44 +260,45 @@ Essai : disque plein injecté (petit système de fichiers) : comportement du tab
 
 **JRN-33 : ordre du rejeu.**
 Doit : fichiers par date, lignes par `id`.
-État : acquis, J:391 et J:178.
+État : acquis (D-07c), fichiers triés (`fichiers_du_flux`, J:1556), lignes `ORDER BY id` (`lire_par`, J:411) ; test `rejeu_passe_au_fichier_suivant_apres_un_fichier_abime` (J:3492).
 Essai : trois fichiers de jours différents rejoués dans l'ordre.
 
 **JRN-34 : écart de temps.**
 Doit : écart = max(0, Δ) / facteur, plafonné par `ECART_MAX` ; documenté et configurable. Les pauses sont calculées sur des échéances absolues, sans dérive cumulée.
-État : partiel (P2), formule et plafond acquis (J:426-428, `ECART_MAX` J:26) ; `sleep` successifs, donc dérive cumulée (J:430) ; non configurable.
+État : acquis (D-07c), écart = max(0, Δ) / facteur plafonné (J:1790-1794), échéance absolue depuis la première trame, sans dérive cumulée (J:1796), configurable par `ReglagesRejeu { facteur, ecart_max }` (J:1593) ; `ECART_MAX` public (J:22) ; tests `rejeu_respecte_les_ecarts_et_le_facteur` (J:1989), `rejeu_plafonne_un_saut_d_horloge` (J:2304).
 Essai : rejeu long à horloge simulée : l'instant d'émission de la trame N ne dérive pas.
 
 **JRN-35 : trous au bilan du rejeu.**
 Doit : les trous lus dans `trous` figurent au bilan du rejeu. Un marqueur dans le flux rejoué est reporté (`CAN_FABRIC_SPEC.md` FAB-25) : `Livraison::Perte` ne couvre que l'abonné en direct, pas le flux rejoué.
-État : écart, aucune table `trous` ; `rejouer` ne rend aucun bilan (J:402-407).
+État : acquis (D-07c), `rejouer` rend `Result<BilanRejeu, ErreurRejeu>` (J:1763) ; `BilanRejeu` compte `trous`, `perdues_connues`, `trous_de_nombre_inconnu` (J:1602-1612) ; test `bilan_compte_les_trous` (J:3530).
 Essai : fichier avec un trou : le bilan du rejeu le liste.
 
 **JRN-36 : corruption n'arrête pas tout.**
 Doit : un fichier ou une ligne corrompus n'arrêtent plus le rejeu entier ; passage au fichier suivant, segment inscrit au bilan. Le bilan est « incomplet », pas une erreur : une erreur ferait recommencer le rejeu depuis le début par le superviseur.
-État : écart (P3), `?` à l'ouverture et à la lecture arrête tout (J:418-419) ; le test existant `rejeu_s_arrete_sur_une_ligne_invalide` (J:705) fixe l'ancien comportement.
+État : acquis (D-07c), `lire_les_fichiers` note le fichier dans `fichiers_abimes` et passe au suivant (J:1692-1750), bilan rendu en `Ok` ; tests `rejeu_continue_apres_une_ligne_invalide` (J:2101), `rejeu_passe_au_fichier_suivant_apres_un_fichier_abime` (J:3492).
 Essai : ligne abîmée au milieu d'un fichier : le reste est rejoué, segment au bilan.
 
 **JRN-37 : jour manquant.**
 Doit : un jour sans fichier entre deux fichiers est listé au bilan.
-État : écart (P4), ignoré sans signalement (J:359-393).
+État : acquis (D-07c), `jours_manquants` (J:1682) copié dans `BilanRejeu::jours_manquants` (J:1619, J:1813) ; test `jour_manquant_est_compte` (J:3575).
 Essai : fichiers des jours 1 et 3 : le bilan liste le jour 2.
 
 **JRN-38 : rejeu en lecture seule.**
 Doit : le rejeu est en lecture seule et ne crée rien.
-État : acquis, `ouvrir_lecture` (J:141-145) ; test `rejeu_d_un_chemin_inconnu_est_une_erreur` (J:618).
+État : acquis (D-07c), `ouvrir_lecture` en `SQLITE_OPEN_READ_ONLY` (J:353-359) ; tests `rejeu_ne_cree_ni_ne_modifie_rien` (J:3618), `fichier_avec_wal_est_signale` (J:3605), `rejeu_d_un_chemin_inconnu_est_une_erreur` (J:2010).
+Précision : le rejeu ne crée rien pour un fichier hors WAL ; un fichier resté en WAL après un arrêt brutal fait créer `-wal`/`-shm` par SQLite à l'ouverture en lecture seule : c'est inévitable et signalé par `fichiers_en_wal`.
 Essai : rejeu d'un dossier en lecture seule dont les fichiers sont hors WAL : aucun fichier créé, aucune erreur de droits. Fichier resté en WAL : signalé au bilan (JRN-18), pas d'arrêt du rejeu (JRN-36).
 
 ## 12. Schéma
 
 **JRN-39 : version de schéma.**
 Doit : la version est dans `PRAGMA user_version`. v0 = fichiers actuels (table `trames` seule, J:126-134). v1 = v0 + `sessions` + `trous`. Colonnes CAN FD et séquence : migration v2 ultérieure, par ADR (Q-17, ADR-0002 §5).
-État : écart (M1), pas de version.
+État : acquis (D-07a1/D-07a2), `VERSION_SCHEMA` = 1 (J:25), `PRAGMA user_version` écrit à l'ouverture (J:343), `Journal::version` (J:362) ; test `fichier_neuf_est_en_version_1` (J:2471).
 Essai : fichier neuf : `user_version` = 1 ; fichier actuel : 0.
 
 **JRN-40 : contrôle et migration.**
 Doit : à l'ouverture, une version plus récente est refusée et les colonnes de `trames` sont vérifiées. La migration v0 vers v1 est additive, faite à l'ouverture en écriture seulement, dans une transaction. Un fichier v0 ouvert en lecture seule est accepté, avec la mention « trous inconnus » au bilan.
-État : écart (M1), `CREATE TABLE IF NOT EXISTS` accepte une table différente sans contrôle (J:126-134).
+État : acquis (D-07a1/D-07a2), `controler` refuse une version plus récente et des colonnes inattendues (J:688-705), migration additive en transaction (J:316-345), lecture seule sans migration (J:353-359) ; tests J:2483, J:2498, J:2515.
 Essai : fichier d'un schéma futur refusé ; table `trames` altérée refusée ; fichier v0 migré en écriture, lu tel quel en lecture seule.
 
 **JRN-41 : pas de migration destructive sans copie.**

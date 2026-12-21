@@ -5,7 +5,7 @@
 - Niveau d'audit : 2 (API publique)
 - Spécification : [`docs/JOURNAL_STORAGE_SPEC.md`](../JOURNAL_STORAGE_SPEC.md) (JRN-02, JRN-05 à JRN-07, JRN-10 à JRN-22, JRN-39 à JRN-41)
 - Décisions du propriétaire ([`docs/SDK_REQUIREMENTS.md`](../SDK_REQUIREMENTS.md)) : Q-08, Q-09, Q-17, Q-21
-- Paquets : D-07a1, D-07a2 (déjà fusionnés)
+- Paquets : D-07a1, D-07a2, D-07c (déjà fusionnés)
 - Constats ([`docs/reports/audits/2026-12-21-phase-d.md`](../reports/audits/2026-12-21-phase-d.md)) : D01-05, D07A1-03, D07A2-01 à D07A2-05
 
 Cet ADR enregistre l'API publique du crate `journal` telle qu'elle est dans le code. Il ne décide rien de nouveau.
@@ -81,7 +81,23 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 ### D6. Ce qui ne change pas
 - Le format du fichier : tables `trames`, `sessions`, `trous`, version 1 (`VERSION_SCHEMA`, `lib.rs:25`), accepté le 21/12/2026.
 - Aucune colonne CAN FD (Q-17) : le format n'est pas rouvert.
-- `rejouer` (`lib.rs:1598`) et `handshake` (`lib.rs:1668`) : leur évolution relève du paquet D-07c ; cet ADR sera alors complété.
+- `handshake` (`lib.rs:1844`) : inchangé.
+
+### D6bis. API du rejeu (D-07c)
+- `pub async fn rejouer(chemin: PathBuf, flux: &'static str, reglages: ReglagesRejeu, tx: broadcast::Sender<CanFrame>) -> Result<BilanRejeu, ErreurRejeu>` (`lib.rs:1763`).
+  Tous les fichiers du jour de `chemin` sont lus dans l'ordre (par date, puis par `id`) ; les pauses suivent des échéances absolues.
+  Le rejeu est en lecture seule. Une corruption n'est pas une erreur : elle est dite dans le bilan, rendu en `Ok`.
+- `pub struct ReglagesRejeu { facteur: f64, ecart_max: Duration }` (`lib.rs:1593`), sans valeur par défaut ; `Debug, Clone, Copy, PartialEq`.
+  `facteur` doit être > 0 (1.0 = temps réel) ; `ecart_max` plafonne la pause entre deux trames, après division par `facteur`.
+- `pub struct BilanRejeu` (`lib.rs:1602`) : `rejouees: u64`, `fichiers_lus: u64`, `trous: u64`, `perdues_connues: u64`,
+  `trous_de_nombre_inconnu: u64`, `fichiers_v0: u64`, `fichiers_abimes: Vec<PathBuf>`, `fichiers_en_wal: Vec<PathBuf>`,
+  `jours_manquants: u64`, `interrompu: bool`.
+- `pub fn complet(&self) -> bool` (`lib.rs:1626`) : aucun trou, aucun fichier v0, abîmé ou en WAL, aucun jour manquant, rejeu non interrompu.
+  `interrompu` est vrai quand plus personne n'écoute `tx`.
+- `pub enum ErreurRejeu { Facteur, Fichiers(ErreurJournal), Interne(String) }` (`lib.rs:1638`) : seuls les défauts qui empêchent de rejouer
+  (facteur nul, négatif ou non numérique ; aucun fichier du jour ou dossier illisible ; défaut de la tâche de lecture).
+- `pub const ECART_MAX: Duration` (`lib.rs:22`), 10 s : valeur de référence publique pour `ReglagesRejeu::ecart_max`, qui reste libre.
+- Les numéros de ligne de cet ADR valent pour `a6dc691` ; ils ont dérivé avec D-07c.
 
 ## 3. Alternatives rejetées
 
@@ -108,5 +124,4 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 
 - Nombre d'essais et pause entre essais en strict : à mesurer (Q-06, Q-07, Q-09).
 - Arrêt sur signal et drain borné (JRN-23 à JRN-25), horodatage à la source (JRN-27), quota (JRN-31) : paquet D-07b.
-- API du rejeu : paquet D-07c.
 - Colonnes CAN FD : migration v2 ultérieure, par ADR (Q-17).

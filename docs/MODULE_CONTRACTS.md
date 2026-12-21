@@ -413,3 +413,12 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - Le battement est surveillé dès le lancement, donc aussi en `Demarrage` : un module qui déclare `battement_max` et reste bloqué avant `pret()` est mis en échec (lève en partie le point ouvert « échéance de `pret()` »).
 - `Reglages::du_manifeste` dérive les réglages du superviseur du manifeste ; l'historique des transitions est borné à 32 entrées.
 - `Suivi::attendre(etat)` observe l'état courant : un état traversé brièvement peut ne pas être vu ; l'historique fait foi.
+
+## Précisions de la phase D (D-03b, orchestration et arrêt ordonné)
+
+- `Plan.prerequis` (`registre.rs`) : par inscription, les instances de ses dépendances obligatoires et les fournisseurs de ses liens. Une dépendance optionnelle pèse sur l'ordre du plan sans être un prérequis.
+- Un module n'est lancé que si ses prérequis sont en marche (`EnMarche`) ou `Degrade`. Sinon il est écarté, avec la raison, et ne passe jamais par `Demarrage` (MOD-16). Un écartement se propage à ses dépendants.
+- Un prérequis qui est passé par `EnMarche` puis a fini avant d'être vu compte comme en marche : l'historique de sa santé fait foi (`prerequis_en_marche`, `orchestre.rs`).
+- Arrêt en ordre inverse des lancements, un module après l'autre : le suivant n'est arrêté qu'une fois le précédent fini, avec le délai de son manifeste appliqué par son superviseur.
+- Limite connue (D03B-01) : le lancement est séquentiel. Un module sans `battement_max` qui n'appelle jamais `pret()` retient ceux qui en dépendent et les modules placés après eux dans le plan ; il ne retient ni les modules déjà lancés, ni l'arrêt. Correction prévue en D-05.
+- Si l'`Orchestre` est lâché sans appeler `arreter`, les supervisions déjà lancées continuent (aucun `Drop` ne les arrête).
