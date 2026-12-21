@@ -415,3 +415,11 @@ Scénarios du plan §8.3 :
 - `Instantane.abonnements` est juste après la relance, et un `abonner` abandonné avant le dépôt de sa commande n'est plus compté (garde, correction du constat relevé en D-05b). D05C-03 : en multi-thread, il peut rester à +1 si un `abonner` dépose sa commande juste après le vidage de la file par la tâche qui meurt ; jamais négatif.
 - D05C-04 : selon les réglages, la quarantaine peut être inatteignable, car la fenêtre glisse pendant que l'attente double (exemple : `relances = 10`, fenêtre de 60 s, panique permanente : relance sans fin). Aucune inscription ne le contrôle : à l'appelant de choisir ses valeurs.
 - Constantes de MOD-36 recopiées dans `bus.rs` (`shortcut:`), à réunir avec `superviseur.rs` après D-05b.
+
+## Précisions de la phase D (D-05b1, accès des modules, 21/12/2026)
+
+- Le `DroitRefuse` de FAB-15 est rendu par la poignée d'un lancement terminé.
+- L'identité `qui` est donnée par l'orchestre (rang d'inscription + 1) et n'est jamais visible du module. `qui = 0` est réservé au code hors module : le code d'assemblage qui s'abonne directement à la `Fabric` (journal en D-07b3) doit l'utiliser, sinon il ne verrait pas les émissions d'un module.
+- FAB-23 (« aucun contrôle par trame ») : le témoin de vie d'une poignée est relu par trame ; c'est un contrôle de vie, pas de droit.
+- FAB-24 se lit par `ctx.compteurs()` et, côté assemblage, par `Orchestre::compteurs`.
+- Ouvert, confié à D-05d : un abonnement fermé n'est retiré qu'à la distribution d'une trame. Sur un bus muet, un module qui boucle « s'abonner, lâcher » fait grossir la tâche du bus sans que son budget `sessions` le montre (D05B1-04).
