@@ -400,3 +400,12 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - Forme de la poignée de stockage (dossier propre à l'instance) : phase D, avec le journal.
 - Nettoyage des ressources d'un module interrompu : le contrat repose sur `Drop` ; à vérifier avec le journal.
 - Fonctionnalité `signal` de tokio pour Ctrl+C (B-06) : à valider par le coordinateur.
+
+## Précisions de la phase D (D-02, relu par Fable, 21/12/2026)
+
+- `Budgets` : six champs (`file_entree`, `sessions`, `travaux`, `relances`, `fenetre_relances`, `disque_octets`), sans `Default` ; une valeur nulle vaut « non renseigné » et n'est exigée que pour les capacités qui consomment ce budget.
+- `IdDuplique` : deux manifestes **différents** de même `id`. Le même manifeste sous deux noms d'instance est permis (MOD-03).
+- Ressource d'un lien : `<instance>.<lien>` ; les noms de `fournit` suivent `nom_valide` (pas de point).
+- `config.lire` n'a pas de liaison : sa ressource est l'instance.
+- Une liaison vers une ressource inexistante, ou deux liaisons pour un même rôle, sont refusées (`RoleNonLie`, `LiaisonSansBesoin`).
+- Compatibilité d'API : le runtime doit être au moins à la version visée par le module (`API.satisfait(manifeste.api)`).

@@ -54,7 +54,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo +1.85 check --workspace --locked
 ```
 
-Attendu : 62 tests (6 app, 15 core, 41 journal).
+Attendu : 87 tests (6 app, 18 core, 22 runtime, 41 journal).
 Un contrôle non lancé se déclare « NON EXÉCUTÉ » avec la raison, jamais « OK ».
 Le job Windows de `ci.yml` (compilation seulement) n'est pas repris ici : aucun support Windows promis.
 

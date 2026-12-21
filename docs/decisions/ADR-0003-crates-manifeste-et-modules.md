@@ -116,3 +116,12 @@ sont inchangées ; `flux.abonner` et `flux.publier` s'appliquent aux liens de me
 - Scission de `fluxrust-runtime` (supervisor, comms, can) : seulement sur besoin mesuré (Q-20).
 - Forme exacte du type `Budgets` : fixée en phase D, après les mesures Q-06 et Q-07.
 - Emplacement du crate du harnais (dans `runtime` ou en `dev-dependency` séparée) : phase D.
+
+## Précisions de la phase D (D-02, relu par Fable, 21/12/2026)
+
+- `Budgets` : six champs (`file_entree`, `sessions`, `travaux`, `relances`, `fenetre_relances`, `disque_octets`), sans `Default` ; une valeur nulle vaut « non renseigné » et n'est exigée que pour les capacités qui consomment ce budget.
+- `IdDuplique` : deux manifestes **différents** de même `id`. Le même manifeste sous deux noms d'instance est permis (MOD-03).
+- Ressource d'un lien : `<instance>.<lien>` ; les noms de `fournit` suivent `nom_valide` (pas de point).
+- `config.lire` n'a pas de liaison : sa ressource est l'instance.
+- Une liaison vers une ressource inexistante, ou deux liaisons pour un même rôle, sont refusées (`RoleNonLie`, `LiaisonSansBesoin`).
+- Compatibilité d'API : le runtime doit être au moins à la version visée par le module (`API.satisfait(manifeste.api)`).
