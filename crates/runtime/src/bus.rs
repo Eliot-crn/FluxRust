@@ -2,13 +2,16 @@
 //! numérote chaque trame, puis la distribue à des abonnés qui ont chacun leur file bornée
 //! (télémétrie : perte signalée ; strict : échec ou frein borné). Côté émission : une file bornée
 //! par bus et une poignée `EmetteurCan` ; la trame émise est redistribuée (`Sens::Emise`) ; les
-//! `Timeout` répétés du backend mettent le bus en `Degrade`.
+//! `Timeout` répétés du backend mettent le bus en `Degrade`. Un bus inscrit avec une fabrique de
+//! backend (`ajouter_bus_relancable`) est relancé après une panique de sa tâche (FAB-04), dans une
+//! limite, puis mis en quarantaine.
 //!
-//! Hors de ce fichier (paquets suivants) : droits, budgets par module, relance après panique.
+//! Hors de ce fichier (paquets suivants) : droits et budgets par module.
 //! Ce que rien ne prouve ici : seul un backend virtuel a servi aux essais.
 
 use fluxrust_core::{nom_valide, CanDriver, CanFrame, DriverError, IdBus, Sens, TrameBus};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -239,6 +242,19 @@ pub struct Instantane {
     pub timeouts: u64,
     /// Changements d'état du bus.
     pub transitions: u64,
+    /// Tâches relancées après une panique ou une ouverture refusée (0 pour un bus sans fabrique).
+    pub relances: u64,
+    /// Limite de relances dépassée : le bus reste `Arrete`, plus aucune relance.
+    pub quarantaine: bool,
+}
+
+/// Limite de relances de la tâche d'un bus. Aucune valeur par défaut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReglagesRelance {
+    /// Échecs tolérés sur `fenetre_relances` ; un de plus met le bus en quarantaine.
+    pub relances: u32,
+    /// Fenêtre glissante du compte des échecs ; non nulle.
+    pub fenetre_relances: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +280,10 @@ struct CptBus {
     emissions_coupees: AtomicU64,
     timeouts: AtomicU64,
     transitions: AtomicU64,
+    /// Dernier numéro pris par une tâche : la séquence survit aux relances (FAB-16).
+    seq: AtomicU64,
+    relances: AtomicU64,
+    quarantaine: AtomicBool,
 }
 
 #[derive(Default)]
@@ -280,13 +300,87 @@ const RAISON_DEBORDEMENT: u8 = 1;
 struct Bus {
     nom: NomBus,
     delai_frein: Duration,
-    commandes: mpsc::Sender<AboTache>,
-    emissions: mpsc::Sender<Demande>,
+    acces: watch::Receiver<Acces>,
     fd_autorise: bool,
     arret: watch::Sender<bool>,
     etat: watch::Receiver<EtatBus>,
     compteurs: Arc<CptBus>,
     tache: JoinHandle<()>,
+}
+
+/// Les deux files d'une génération de la tâche (chaque génération a les siennes).
+/// Sort des poignées après une panique, pour un bus relançable :
+/// - un abonnement a son état dans la tâche morte (file, filtres) ; le rattacher cacherait une perte
+///   de nombre inconnu (trames du backend entre la panique et la relance), ce que `Strict` interdit
+///   (FAB-11) ; FAB-04 impose `Ferme` : il faut s'abonner de nouveau ;
+/// - un émetteur n'a aucun état dans la tâche ; ses droits sont portés par la poignée et fixés au
+///   démarrage (FAB-23) : il lit les files de la génération courante, rien de ce qui était en file ne
+///   survit. Entre la panique et la relance, la file lue est fermée : `BusArrete`.
+#[derive(Clone)]
+struct Acces {
+    commandes: mpsc::Sender<AboTache>,
+    emissions: mpsc::Sender<Demande>,
+}
+
+/// Ce qu'il faut pour bâtir une génération de la tâche d'un bus.
+#[derive(Clone)]
+struct Moule {
+    backend_id: String,
+    fd: bool,
+    attente: Duration,
+    seuil: u32,
+    capacite_emission: usize,
+    bus: IdBus,
+    horloge: Horloge,
+    cpt: Arc<CptBus>,
+    etat: Arc<watch::Sender<EtatBus>>,
+    acces: Arc<watch::Sender<Acces>>,
+    arret: watch::Receiver<bool>,
+}
+
+impl Moule {
+    /// Seul endroit où une `Tache` est bâtie : état garde neuve, passée à `Actif`.
+    fn tache<D>(
+        &self,
+        backend: D,
+        commandes: mpsc::Receiver<AboTache>,
+        emissions: mpsc::Receiver<Demande>,
+    ) -> Tache<D> {
+        let etat = GardeEtat {
+            tx: self.etat.clone(),
+            cpt: self.cpt.clone(),
+            bus: self.bus,
+        };
+        etat.passer(EtatBus::Actif);
+        Tache {
+            backend,
+            backend_id: self.backend_id.clone(),
+            fd: self.fd,
+            attente: self.attente,
+            bus: self.bus,
+            horloge: self.horloge,
+            cpt: self.cpt.clone(),
+            etat,
+            arret: self.arret.clone(),
+            commandes,
+            emissions,
+            seuil: self.seuil,
+            timeouts_suite: 0,
+            abos: Vec::new(),
+            seq: self.cpt.seq.load(Relaxed),
+        }
+    }
+
+    /// Génération suivante : files neuves, publiées, puis état `Actif`. Aucun `.await` ici.
+    fn renouveler<D>(&self, backend: D) -> Tache<D> {
+        let (cmd_tx, cmd_rx) = mpsc::channel(FILE_COMMANDES);
+        let (emi_tx, emi_rx) = mpsc::channel(self.capacite_emission);
+        self.acces.send_replace(Acces {
+            commandes: cmd_tx,
+            emissions: emi_tx,
+        });
+        self.tache(backend, cmd_rx, emi_rx)
+    }
 }
 
 pub struct Fabric {
@@ -306,15 +400,11 @@ impl Fabric {
         }
     }
 
-    /// Ouvre le backend et lance la tâche du bus. En cas d'erreur, rien n'est inscrit.
-    pub async fn ajouter_bus<D: CanDriver + 'static>(
-        &mut self,
-        config: ConfigBus,
-        mut backend: D,
-    ) -> Result<IdBus, ErreurBus> {
+    /// Contrôles communs aux deux entrées d'inscription : nom, configuration, numéro du bus.
+    fn controler(&self, config: &ConfigBus) -> Result<(NomBus, IdBus), ErreurBus> {
         let nom = NomBus::new(&config.nom)?;
         if self.bus.iter().any(|b| b.nom == nom) {
-            return Err(ErreurBus::NomDuplique(config.nom));
+            return Err(ErreurBus::NomDuplique(config.nom.clone()));
         }
         if config.capacite_emission == 0 {
             return Err(ErreurBus::Config("capacite_emission"));
@@ -326,54 +416,111 @@ impl Fabric {
             return Err(ErreurBus::Config("seuil_degrade"));
         }
         let numero = u16::try_from(self.bus.len()).map_err(|_| ErreurBus::Config("bus"))?;
-        backend
-            .open(&config.backend_id)
-            .await
-            .map_err(ErreurBus::Ouverture)?;
-        let id = IdBus::new(numero);
+        Ok((nom, IdBus::new(numero)))
+    }
+
+    /// Bâtit la première génération, la fait lancer par `lancer` (qui rend le `JoinHandle` gardé par
+    /// le registre) et inscrit le bus. `backend` est déjà ouvert.
+    fn inscrire<D>(
+        &mut self,
+        (nom, id): (NomBus, IdBus),
+        config: ConfigBus,
+        backend: D,
+        lancer: impl FnOnce(Moule, Tache<D>) -> JoinHandle<()>,
+    ) {
         let (cmd_tx, cmd_rx) = mpsc::channel(FILE_COMMANDES);
         let (emi_tx, emi_rx) = mpsc::channel(config.capacite_emission);
+        let (acces_tx, acces_rx) = watch::channel(Acces {
+            commandes: cmd_tx,
+            emissions: emi_tx,
+        });
         let (arret_tx, arret_rx) = watch::channel(false);
         let (etat_tx, etat_rx) = watch::channel(EtatBus::Actif);
         let compteurs = Arc::new(CptBus::default());
-        let tache = Tache {
-            backend,
+        let moule = Moule {
             backend_id: config.backend_id,
             fd: config.fd_autorise,
             attente: config.attente_reconnexion,
+            seuil: config.seuil_degrade,
+            capacite_emission: config.capacite_emission,
             bus: id,
             horloge: self.horloge,
             cpt: compteurs.clone(),
-            etat: GardeEtat {
-                tx: etat_tx,
-                cpt: compteurs.clone(),
-                bus: id,
-            },
+            etat: Arc::new(etat_tx),
+            acces: Arc::new(acces_tx),
             arret: arret_rx,
-            commandes: cmd_rx,
-            emissions: emi_rx,
-            seuil: config.seuil_degrade,
-            timeouts_suite: 0,
-            abos: Vec::new(),
-            seq: 0,
         };
-        // Une panique de la tâche est contenue par `tokio::spawn` : `GardeEtat` passe le bus à
-        // `Arrete` et les files des abonnés se ferment au déroulement de la pile ; les autres bus
-        // ne sont pas touchés. Pas de relance automatique dans ce paquet : elle demande une
-        // fabrique de backend (reportée).
-        let tache = tokio::spawn(tache.executer());
+        let tache = moule.tache(backend, cmd_rx, emi_rx);
+        let tache = lancer(moule, tache);
         self.bus.push(Bus {
             nom,
             delai_frein: config.delai_frein,
-            commandes: cmd_tx,
-            emissions: emi_tx,
+            acces: acces_rx,
             fd_autorise: config.fd_autorise,
             arret: arret_tx,
             etat: etat_rx,
             compteurs,
             tache,
         });
-        Ok(id)
+    }
+
+    /// Ouvre le backend et lance la tâche du bus. En cas d'erreur, rien n'est inscrit.
+    /// Un bus inscrit sans fabrique n'est pas relancé : sa panique le laisse `Arrete`.
+    pub async fn ajouter_bus<D: CanDriver + 'static>(
+        &mut self,
+        config: ConfigBus,
+        mut backend: D,
+    ) -> Result<IdBus, ErreurBus> {
+        let c = self.controler(&config)?;
+        backend
+            .open(&config.backend_id)
+            .await
+            .map_err(ErreurBus::Ouverture)?;
+        // Une panique de la tâche est contenue par `tokio::spawn` : `GardeEtat` passe le bus à
+        // `Arrete` et les files des abonnés se ferment au déroulement de la pile ; les autres bus
+        // ne sont pas touchés.
+        self.inscrire(c.clone(), config, backend, |_, tache| {
+            tokio::spawn(tache.executer())
+        });
+        Ok(c.1)
+    }
+
+    /// Comme `ajouter_bus`, mais le backend vient d'une fabrique : après une panique de la tâche du
+    /// bus, une tâche neuve est lancée avec un backend neuf (FAB-04), après l'attente de MOD-36 et
+    /// dans la limite de `relance`. Au-delà : quarantaine, le bus reste `Arrete`.
+    /// La fabrique est appelée une fois ici, puis une fois par relance, dans la tâche relancée : sa
+    /// panique compte comme un échec. Après une panique, l'instance précédente est lâchée sans
+    /// `close` : le pilote doit libérer ses ressources à son `Drop`.
+    /// Erreurs : celles de `ajouter_bus`, plus `Config("fenetre_relances")`. En cas d'erreur, rien
+    /// n'est inscrit et rien n'est relancé.
+    pub async fn ajouter_bus_relancable<D, F>(
+        &mut self,
+        config: ConfigBus,
+        relance: ReglagesRelance,
+        fabrique: F,
+    ) -> Result<IdBus, ErreurBus>
+    where
+        D: CanDriver + 'static,
+        F: Fn() -> D + Send + Sync + 'static,
+    {
+        let c = self.controler(&config)?;
+        if relance.fenetre_relances.is_zero() {
+            return Err(ErreurBus::Config("fenetre_relances"));
+        }
+        let mut backend = fabrique();
+        backend
+            .open(&config.backend_id)
+            .await
+            .map_err(ErreurBus::Ouverture)?;
+        let fabrique = Arc::new(fabrique);
+        self.inscrire(c.clone(), config, backend, move |moule, tache| {
+            let generation = tokio::spawn(async move {
+                tache.executer().await;
+                Ok::<(), DriverError>(())
+            });
+            tokio::spawn(gardien(moule, fabrique, relance, generation))
+        });
+        Ok(c.1)
     }
 
     pub fn id(&self, nom: &str) -> Option<IdBus> {
@@ -428,12 +575,16 @@ impl Fabric {
             raison: raison.clone(),
             cpt: cpt.clone(),
         };
+        // Copié avant l'attente : aucun `borrow()` de `watch` au-delà d'un `.await`.
+        let commandes = b.acces.borrow().commandes.clone();
         // Compté avant l'envoi : la tâche peut retirer l'abonnement avant que `send` ne rende la main.
+        // La garde décompte si le futur est abandonné ou refusé avant le dépôt de la commande.
         b.compteurs.abonnements.fetch_add(1, Relaxed);
-        if b.commandes.send(abo).await.is_err() {
-            b.compteurs.abonnements.fetch_sub(1, Relaxed);
+        let mut garde = GardeCompte(Some(b.compteurs.clone()));
+        if commandes.send(abo).await.is_err() {
             return Err(ErreurBus::Arrete);
         }
+        garde.0 = None;
         Ok(AbonnementCan {
             entree,
             raison,
@@ -446,11 +597,11 @@ impl Fabric {
     /// pas se relire. Erreurs : `BusInconnu`, `Arrete` (tâche du bus terminée).
     pub fn emetteur(&self, bus: IdBus, qui: u64) -> Result<EmetteurCan, ErreurBus> {
         let b = self.entree(bus).ok_or(ErreurBus::BusInconnu)?;
-        if *b.etat.borrow() == EtatBus::Arrete || b.emissions.is_closed() {
+        if *b.etat.borrow() == EtatBus::Arrete || b.acces.borrow().emissions.is_closed() {
             return Err(ErreurBus::Arrete);
         }
         Ok(EmetteurCan {
-            file: b.emissions.clone(),
+            acces: b.acces.clone(),
             qui,
             fd_autorise: b.fd_autorise,
             etat: b.etat.clone(),
@@ -466,6 +617,7 @@ impl Fabric {
         let b = self.entree(bus)?;
         let c = &b.compteurs;
         let etat = *b.etat.borrow();
+        let emissions = b.acces.borrow().emissions.clone();
         Some(Instantane {
             etat,
             recues: c.recues.load(Relaxed),
@@ -485,13 +637,15 @@ impl Fabric {
             en_file: if etat == EtatBus::Arrete {
                 0
             } else {
-                (b.emissions.max_capacity() - b.emissions.capacity()) as u64
+                (emissions.max_capacity() - emissions.capacity()) as u64
             },
             echeances: c.echeances.load(Relaxed),
             echeances_apres_remise: c.echeances_apres_remise.load(Relaxed),
             emissions_coupees: c.emissions_coupees.load(Relaxed),
             timeouts: c.timeouts.load(Relaxed),
             transitions: c.transitions.load(Relaxed),
+            relances: c.relances.load(Relaxed),
+            quarantaine: c.quarantaine.load(Relaxed),
         })
     }
 
@@ -601,7 +755,7 @@ impl AbonnementCan {
 
 /// Poignée d'émission sur un bus, pour une identité `qui`.
 pub struct EmetteurCan {
-    file: mpsc::Sender<Demande>,
+    acces: watch::Receiver<Acces>,
     qui: u64,
     fd_autorise: bool,
     etat: watch::Receiver<EtatBus>,
@@ -630,7 +784,9 @@ impl EmetteurCan {
             qui: self.qui,
             reponse,
         };
-        match self.file.try_send(demande) {
+        // Copié : le `borrow()` ne dure pas au-delà de cette ligne.
+        let envoi = self.acces.borrow().emissions.try_send(demande);
+        match envoi {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.cpt.rejetees.fetch_add(1, Relaxed);
@@ -738,15 +894,120 @@ impl AboTache {
     }
 }
 
+/// Retire un abonnement compté mais jamais déposé (futur d'`abonner` lâché, ou bus arrêté).
+struct GardeCompte(Option<Arc<CptBus>>);
+
+impl Drop for GardeCompte {
+    fn drop(&mut self) {
+        if let Some(c) = &self.0 {
+            c.abonnements.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
 /// Rend la main quand l'arrêt est demandé (ou quand le registre a disparu).
 async fn arret_demande(arret: &mut watch::Receiver<bool>) {
     let _ = arret.wait_for(|a| *a).await;
 }
 
+// shortcut: copie des constantes de MOD-36 de superviseur.rs (même valeurs), à réunir après D-05b.
+const ATTENTE_INITIALE: Duration = Duration::from_millis(100);
+const ATTENTE_MAX: Duration = Duration::from_secs(30);
+const MARCHE_LONGUE: Duration = Duration::from_secs(60);
+
+/// Génération relancée : tout le code étranger (fabrique, `open`, tâche) tourne ici, dans une tâche
+/// à part : sa panique est rattrapée à la frontière de tâche par le gardien (FAB-04, MOD-25).
+/// Ouverture refusée ou interrompue : le backend est lâché sans `close` (jamais ouvert).
+async fn generation_relancee<D, F>(moule: Moule, fabrique: Arc<F>) -> Result<(), DriverError>
+where
+    D: CanDriver + 'static,
+    F: Fn() -> D + Send + Sync + 'static,
+{
+    let mut arret = moule.arret.clone();
+    let mut backend = fabrique();
+    tokio::select! {
+        biased;
+        () = arret_demande(&mut arret) => return Ok(()),
+        r = backend.open(&moule.backend_id) => r?,
+    }
+    // Sans `.await` jusqu'à `Actif` : files publiées et état passés d'un seul tenant.
+    let tache = moule.renouveler(backend);
+    tache.executer().await;
+    Ok(())
+}
+
+/// Gardien d'un bus relançable : attend la fin de chaque génération et, après une panique ou une
+/// ouverture refusée à la relance, en lance une autre (attente de MOD-36, limite de `reglages`).
+/// Une ouverture refusée à la relance compte comme un échec (FAB-03, `Arrete` -> `Arrete`) : un
+/// pilote absent assez longtemps mène en quarantaine, alors qu'une coupure en marche est réessayée
+/// sans fin. C'est voulu : la limite borne les essais.
+/// `open` n'est pas borné (point ouvert, spec §14), mais l'arrêt l'interrompt ; un `open` qui ne
+/// rend jamais la main laisse le bus `Arrete`, sans échec compté, jusqu'à l'arrêt. Aucun `close`
+/// nouveau : après une panique, l'instance est lâchée sans `close` ; le seul `close` reste celui de
+/// la fin normale de `executer`, non borné.
+/// Les trames que le backend reçoit entre la panique et la relance sont perdues, ni comptées ni
+/// signalées (aucun abonné n'existe alors). La cause d'un échec est tracée, pas stockée.
+async fn gardien<D, F>(
+    moule: Moule,
+    fabrique: Arc<F>,
+    reglages: ReglagesRelance,
+    mut generation: JoinHandle<Result<(), DriverError>>,
+) where
+    D: CanDriver + 'static,
+    F: Fn() -> D + Send + Sync + 'static,
+{
+    let numero = moule.bus.numero();
+    let mut arret = moule.arret.clone();
+    let limite = usize::try_from(reglages.relances).unwrap_or(usize::MAX);
+    let mut attente = ATTENTE_INITIALE;
+    // Au plus `relances + 1` éléments : la quarantaine part dès qu'il y en a plus de `relances`.
+    let mut echecs: VecDeque<Instant> = VecDeque::new();
+    let mut debut = Instant::now();
+    loop {
+        let fin = (&mut generation).await;
+        // Fin normale, ou échec alors que l'arrêt est demandé : aucune relance.
+        let cause = match fin {
+            Ok(Ok(())) => return,
+            Err(e) if !e.is_panic() => return,
+            _ if *arret.borrow() => return,
+            // Jamais le texte de la panique : il vient du pilote et peut porter une trame.
+            Err(_) => "panique".to_string(),
+            Ok(Err(e)) => format!("ouverture refusée : {e}"),
+        };
+        let maintenant = Instant::now();
+        echecs.push_back(maintenant);
+        while echecs
+            .front()
+            .is_some_and(|t| maintenant.duration_since(*t) > reglages.fenetre_relances)
+        {
+            echecs.pop_front();
+        }
+        if echecs.len() > limite {
+            moule.cpt.quarantaine.store(true, Relaxed);
+            eprintln!("bus {numero} : échec ({cause}), limite de relances dépassée : quarantaine");
+            return;
+        }
+        if debut.elapsed() > MARCHE_LONGUE {
+            attente = ATTENTE_INITIALE;
+        }
+        let rang = moule.cpt.relances.load(Relaxed) + 1;
+        eprintln!("bus {numero} : échec ({cause}), relance {rang} dans {attente:?}");
+        tokio::select! {
+            biased;
+            () = arret_demande(&mut arret) => return,
+            () = tokio::time::sleep(attente) => {}
+        }
+        attente = (attente * 2).min(ATTENTE_MAX);
+        moule.cpt.relances.fetch_add(1, Relaxed);
+        debut = Instant::now();
+        generation = tokio::spawn(generation_relancee(moule.clone(), fabrique.clone()));
+    }
+}
+
 /// Seul point d'écriture de l'état du bus. Passe l'état à `Arrete` quand la tâche se termine,
 /// normalement ou par panique.
 struct GardeEtat {
-    tx: watch::Sender<EtatBus>,
+    tx: Arc<watch::Sender<EtatBus>>,
     cpt: Arc<CptBus>,
     bus: IdBus,
 }
@@ -800,7 +1061,36 @@ struct Tache<D> {
     seq: u64,
 }
 
+/// Fin d'une tâche, normale ou par panique : retire du compte d'abonnements ceux qu'elle emporte.
+/// Fenêtre résiduelle : en multi-thread, un `abonner` qui a obtenu sa place juste avant la
+/// fermeture et dépose juste après le vidage laisse le compteur à +1 (jamais de valeur négative).
+impl<D> Drop for Tache<D> {
+    fn drop(&mut self) {
+        self.commandes.close();
+        let mut n = self.abos.len() as u64;
+        while self.commandes.try_recv().is_ok() {
+            n += 1;
+        }
+        // `fetch_update` est déprécié sur la chaîne récente, `try_update` absent de la 1.85 : boucle à la main.
+        let mut v = self.cpt.abonnements.load(Relaxed);
+        while let Err(vu) =
+            self.cpt
+                .abonnements
+                .compare_exchange_weak(v, v.saturating_sub(n), Relaxed, Relaxed)
+        {
+            v = vu;
+        }
+    }
+}
+
 impl<D: CanDriver> Tache<D> {
+    /// Prend le numéro suivant et le publie : la séquence survit à la tâche (FAB-16). Un numéro pris
+    /// juste avant une panique peut n'avoir été livré à personne : un saut n'est pas une perte.
+    fn numeroter(&mut self) {
+        self.seq += 1;
+        self.cpt.seq.store(self.seq, Relaxed);
+    }
+
     async fn executer(mut self) {
         // `backend.recv()` doit être sûr à l'annulation : une commande, une émission ou l'arrêt
         // l'interrompt.
@@ -912,7 +1202,7 @@ impl<D: CanDriver> Tache<D> {
         match r {
             Ok(()) => {
                 self.succes();
-                self.seq += 1;
+                self.numeroter();
                 self.cpt.emises.fetch_add(1, Relaxed);
                 // Réponse avant la distribution ; appelant parti entre-temps : trame distribuée quand même.
                 if reponse.send(Ok(())).is_err() {
@@ -962,7 +1252,7 @@ impl<D: CanDriver> Tache<D> {
             self.cpt.invalides.fetch_add(1, Relaxed);
             return false;
         }
-        self.seq += 1;
+        self.numeroter();
         self.cpt.recues.fetch_add(1, Relaxed);
         self.diffuser(trame, Sens::Recue, None).await
     }
@@ -1034,7 +1324,7 @@ impl<D: CanDriver> Tache<D> {
 mod tests {
     use super::*;
     use crate::{NoeudVirtuel, ReglagesVirtuels, ReseauVirtuel};
-    use tokio::time::{advance, sleep, timeout};
+    use tokio::time::{advance, sleep, sleep_until, timeout};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -2502,6 +2792,8 @@ mod tests {
     fn injecter(f: &Fabric, n: u32) -> oneshot::Receiver<Result<(), ErreurEmission>> {
         let (tx, rx) = oneshot::channel();
         assert!(f.bus[0]
+            .acces
+            .borrow()
             .emissions
             .try_send(Demande {
                 trame: trame(n),
@@ -2584,6 +2876,675 @@ mod tests {
         let i = f.instantane(id).unwrap();
         assert_eq!((i.emissions_coupees, i.echeances, i.en_file), (1, 1, 0));
         assert!(p.vues().is_empty());
+        f.arreter().await;
+    }
+
+    // ---- Relance après panique (FAB-04) ----
+
+    const POISON: u32 = 0x7FF;
+    const HEURE: Duration = Duration::from_secs(3600);
+
+    /// Défauts réglables de `Fragile` ; 0 = jamais, pour les rangs.
+    #[derive(Clone, Copy, Default)]
+    struct Defauts {
+        /// `recv` panique quand il reçoit la trame d'identifiant `POISON`.
+        poison: bool,
+        /// `recv` panique aussitôt tant que le rang est inférieur ou égal à cette valeur.
+        panique_jusqu: u32,
+        /// `open` ne rend jamais la main à partir de ce rang.
+        bloque_des: u32,
+        close_panique: bool,
+        delai_send: Duration,
+        /// La fabrique panique à cet appel.
+        fabrique_panique_au: u32,
+    }
+
+    /// Backend d'essai : un nœud virtuel et des défauts.
+    struct Fragile {
+        noeud: NoeudVirtuel,
+        rang: u32,
+        d: Defauts,
+    }
+
+    impl CanDriver for Fragile {
+        async fn open(&mut self, id: &str) -> Result<(), DriverError> {
+            if self.d.bloque_des != 0 && self.rang >= self.d.bloque_des {
+                std::future::pending::<()>().await;
+            }
+            self.noeud.open(id).await
+        }
+        async fn send(&mut self, t: CanFrame) -> Result<(), DriverError> {
+            if !self.d.delai_send.is_zero() {
+                sleep(self.d.delai_send).await;
+            }
+            self.noeud.send(t).await
+        }
+        async fn recv(&mut self) -> Result<CanFrame, DriverError> {
+            assert!(self.rang > self.d.panique_jusqu, "défaut simulé (rang)");
+            let t = self.noeud.recv().await?;
+            assert!(
+                !(self.d.poison && t.id() == POISON),
+                "défaut simulé (poison)"
+            );
+            Ok(t)
+        }
+        async fn close(&mut self) {
+            assert!(!self.d.close_panique, "défaut simulé (close)");
+            self.noeud.close().await;
+        }
+    }
+
+    /// Fabrique d'essai ; `appels` compte ses appels.
+    fn fabrique(
+        r: &ReseauVirtuel,
+        appels: &Arc<std::sync::atomic::AtomicU32>,
+        d: Defauts,
+    ) -> impl Fn() -> Fragile + Send + Sync + 'static {
+        let (reseau, appels) = (r.clone(), appels.clone());
+        move || {
+            let rang = appels.fetch_add(1, Relaxed) + 1;
+            assert!(rang != d.fabrique_panique_au, "fabrique en panne");
+            Fragile {
+                noeud: reseau.noeud(),
+                rang,
+                d,
+            }
+        }
+    }
+
+    fn rel(relances: u32, fenetre: Duration) -> ReglagesRelance {
+        ReglagesRelance {
+            relances,
+            fenetre_relances: fenetre,
+        }
+    }
+
+    type Appels = Arc<std::sync::atomic::AtomicU32>;
+
+    fn appels() -> Appels {
+        Arc::new(std::sync::atomic::AtomicU32::new(0))
+    }
+
+    fn nb(a: &Appels) -> u32 {
+        a.load(Relaxed)
+    }
+
+    /// Un bus relançable sur un réseau neuf ; rend le pair du test.
+    async fn banc_rel(
+        f: &mut Fabric,
+        nom: &str,
+        d: Defauts,
+        r: ReglagesRelance,
+    ) -> (IdBus, ReseauVirtuel, NoeudVirtuel, Appels) {
+        let res = reseau(nom);
+        let a = appels();
+        let id = f
+            .ajouter_bus_relancable(cfg(nom), r, fabrique(&res, &a, d))
+            .await
+            .unwrap();
+        let pair = res.noeud();
+        (id, res, pair, a)
+    }
+
+    const POIS: Defauts = Defauts {
+        poison: true,
+        panique_jusqu: 0,
+        bloque_des: 0,
+        close_panique: false,
+        delai_send: Duration::ZERO,
+        fabrique_panique_au: 0,
+    };
+
+    /// Envoie la trame poison et laisse la tâche paniquer ; rend l'instant de l'envoi.
+    async fn empoisonner(pair: &mut NoeudVirtuel) -> Instant {
+        let t0 = Instant::now();
+        pair.send(trame(POISON)).await.unwrap();
+        sleep(MS).await;
+        t0
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ajouter_bus_relancable_refuse_les_reglages_invalides() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let r = reseau("a");
+        let a = appels();
+        assert_eq!(
+            f.ajouter_bus_relancable(cfg("a"), rel(1, Duration::ZERO), fabrique(&r, &a, POIS))
+                .await,
+            Err(ErreurBus::Config("fenetre_relances"))
+        );
+        assert_eq!(f.id("a"), None);
+        assert_eq!(
+            f.ajouter_bus_relancable(
+                ConfigBus {
+                    seuil_degrade: 0,
+                    ..cfg("a")
+                },
+                rel(1, HEURE),
+                fabrique(&r, &a, POIS)
+            )
+            .await,
+            Err(ErreurBus::Config("seuil_degrade"))
+        );
+        f.ajouter_bus(cfg("a"), r.noeud()).await.unwrap();
+        assert_eq!(
+            f.ajouter_bus_relancable(cfg("a"), rel(1, HEURE), fabrique(&r, &a, POIS))
+                .await,
+            Err(ErreurBus::NomDuplique("a".into()))
+        );
+        assert_eq!(f.id("a"), Some(IdBus::new(0)));
+        assert_eq!(f.id("b"), None);
+        assert_eq!(nb(&a), 0);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ouverture_refusee_a_l_inscription_ne_relance_rien() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let r = reseau("a");
+        r.deconnecter();
+        let a = appels();
+        assert_eq!(
+            f.ajouter_bus_relancable(cfg("a"), rel(5, HEURE), fabrique(&r, &a, POIS))
+                .await,
+            Err(ErreurBus::Ouverture(DriverError::Disconnected))
+        );
+        assert_eq!(f.id("a"), None);
+        sleep(HEURE).await;
+        assert_eq!(nb(&a), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panique_puis_relance_remet_le_bus_actif() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        let (b, _rb, mut txb) = banc(&mut f, cfg("b")).await;
+        let mut abo_b = tele(&f, b, 8).await;
+        txb.send(trame(1)).await.unwrap();
+        assert_eq!(seq(&mut abo_b).await, 1);
+        let t0 = empoisonner(&mut pair).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Arrete));
+        sleep_until(t0 + 99 * MS).await;
+        assert_eq!((f.etat(id), nb(&a)), (Some(EtatBus::Arrete), 1));
+        sleep_until(t0 + 101 * MS).await;
+        assert_eq!((f.etat(id), nb(&a)), (Some(EtatBus::Actif), 2));
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.relances, i.transitions, i.quarantaine), (1, 2, false));
+        let mut abo = tele(&f, id, 8).await;
+        pair.send(trame(5)).await.unwrap();
+        assert_eq!(ids(&mut abo, 1).await, [5]);
+        // Le second bus, sans fabrique, n'a rien vu : même abonné, séquence continue.
+        txb.send(trame(2)).await.unwrap();
+        assert_eq!(seq(&mut abo_b).await, 2);
+        let ib = f.instantane(b).unwrap();
+        assert_eq!((ib.relances, ib.transitions, ib.quarantaine), (0, 0, false));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abonnement_d_avant_la_panique_reste_ferme() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        let mut t = tele(&f, id, 8).await;
+        let mut s = strict(&f, id, 8).await;
+        assert_eq!(f.instantane(id).unwrap().abonnements, 2);
+        pair.send(trame(1)).await.unwrap();
+        let t0 = empoisonner(&mut pair).await;
+        for abo in [&mut t, &mut s] {
+            assert_eq!(ids(abo, 1).await, [1]);
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Ferme));
+        }
+        sleep_until(t0 + 101 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        pair.send(trame(2)).await.unwrap();
+        sleep(MS).await;
+        for abo in [&mut t, &mut s] {
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Ferme));
+        }
+        assert_eq!(f.instantane(id).unwrap().abonnements, 0);
+        let mut neuf = tele(&f, id, 8).await;
+        assert_eq!(f.instantane(id).unwrap().abonnements, 1);
+        pair.send(trame(3)).await.unwrap();
+        assert_eq!(ids(&mut neuf, 1).await, [3]);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emetteur_d_avant_la_panique_emet_apres_la_relance() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        let em = f.emetteur(id, 2).unwrap();
+        let t0 = empoisonner(&mut pair).await;
+        let avant = Instant::now();
+        assert_eq!(
+            em.emettre(trame(7), LONG).await,
+            Err(ErreurEmission::BusArrete)
+        );
+        assert_eq!(Instant::now(), avant);
+        assert_eq!(f.emetteur(id, 2).err(), Some(ErreurBus::Arrete));
+        assert_eq!(
+            f.abonner(id, 1, &[], &[], Politique::Telemetrie, 4, false)
+                .await
+                .err(),
+            Some(ErreurBus::Arrete)
+        );
+        sleep_until(t0 + 101 * MS).await;
+        assert_eq!(em.emettre(trame(8), LONG).await, Ok(()));
+        let Ok(Ok(vue)) = timeout(LONG, pair.recv()).await else {
+            panic!("trame attendue chez le pair");
+        };
+        assert_eq!(vue, trame(8));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emission_en_file_a_la_panique_ne_part_pas_apres() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            delai_send: 10 * MS,
+            ..POIS
+        };
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", d, rel(5, HEURE)).await;
+        let em = Arc::new(f.emetteur(id, 2).unwrap());
+        let hs: Vec<_> = (1..=3)
+            .map(|n| {
+                let em = em.clone();
+                tokio::spawn(async move { em.emettre(trame(100 + n), LONG).await })
+            })
+            .collect();
+        sleep(2 * MS).await;
+        // Le premier `send` dure 10 ms : le poison attend, deux demandes sont en file.
+        assert_eq!(f.instantane(id).unwrap().en_file, 2);
+        pair.send(trame(POISON)).await.unwrap();
+        let mut rendus = Vec::new();
+        for h in hs {
+            rendus.push(h.await.unwrap());
+        }
+        assert_eq!(
+            rendus,
+            [
+                Ok(()),
+                Err(ErreurEmission::BusArrete),
+                Err(ErreurEmission::BusArrete)
+            ]
+        );
+        sleep(200 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        let mut vus = Vec::new();
+        while let Ok(Ok(t)) = timeout(1000 * MS, pair.recv()).await {
+            vus.push(t.id());
+        }
+        assert_eq!(vus, [101]);
+        assert_eq!(em.emettre(trame(104), LONG).await, Ok(()));
+        let Ok(Ok(t)) = timeout(LONG, pair.recv()).await else {
+            panic!("trame attendue chez le pair");
+        };
+        assert_eq!(t.id(), 104);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sequence_continue_apres_la_relance() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        let mut abo = tele(&f, id, 8).await;
+        pair.send(trame(1)).await.unwrap();
+        pair.send(trame(2)).await.unwrap();
+        let t0 = empoisonner(&mut pair).await;
+        assert_eq!(seq(&mut abo).await, 1);
+        let Ok(Livraison::Trame(deux)) = abo.suivante().await else {
+            panic!("trame attendue");
+        };
+        assert_eq!(deux.seq, 2);
+        sleep_until(t0 + 101 * MS).await;
+        let mut neuf = tele(&f, id, 8).await;
+        pair.send(trame(3)).await.unwrap();
+        let Ok(Livraison::Trame(trois)) = neuf.suivante().await else {
+            panic!("trame attendue");
+        };
+        assert_eq!(trois.seq, 3);
+        assert!(trois.horodatage_us >= deux.horodatage_us);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ouverture_refusee_a_la_relance_compte_un_echec() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, r, mut pair, a) = banc_rel(&mut f, "a", POIS, rel(10, HEURE)).await;
+        let t0 = empoisonner(&mut pair).await;
+        r.deconnecter();
+        sleep_until(t0 + 150 * MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.etat, i.relances, i.transitions), (EtatBus::Arrete, 1, 1));
+        assert_eq!(nb(&a), 2);
+        r.reconnecter();
+        // Attente doublée : 100 ms puis 200 ms.
+        sleep_until(t0 + 299 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Arrete));
+        sleep_until(t0 + 301 * MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.quarantaine),
+            (EtatBus::Actif, 2, false)
+        );
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panique_de_la_fabrique_compte_un_echec() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            fabrique_panique_au: 2,
+            ..POIS
+        };
+        let (id, _r, mut pair, a) = banc_rel(&mut f, "a", d, rel(10, HEURE)).await;
+        let t0 = empoisonner(&mut pair).await;
+        sleep_until(t0 + 150 * MS).await;
+        assert_eq!((f.etat(id), nb(&a)), (Some(EtatBus::Arrete), 2));
+        sleep_until(t0 + 299 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Arrete));
+        sleep_until(t0 + 301 * MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.etat, i.relances, nb(&a)), (EtatBus::Actif, 2, 3));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attente_de_relance_double_a_chaque_echec() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            panique_jusqu: 3,
+            ..POIS
+        };
+        let (id, _r, _pair, a) = banc_rel(&mut f, "a", d, rel(10, HEURE)).await;
+        let t0 = Instant::now();
+        // Relances à 100, 300 puis 700 ms ; le rang 4 tient.
+        for (ms, appels_attendus) in [(99, 1), (101, 2), (299, 2), (301, 3), (699, 3), (701, 4)] {
+            sleep_until(t0 + ms * MS).await;
+            assert_eq!(nb(&a), appels_attendus, "à {ms} ms");
+        }
+        sleep(HEURE).await;
+        assert_eq!((nb(&a), f.etat(id)), (4, Some(EtatBus::Actif)));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn marche_longue_remet_l_attente_a_son_depart() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, a) = banc_rel(&mut f, "a", POIS, rel(10, HEURE)).await;
+        let t0 = empoisonner(&mut pair).await;
+        sleep_until(t0 + 101 * MS).await;
+        assert_eq!((f.etat(id), nb(&a)), (Some(EtatBus::Actif), 2));
+        // Plus de 60 s de marche, puis un nouvel échec : 100 ms, pas 200.
+        sleep(61 * Duration::from_secs(1)).await;
+        let t1 = empoisonner(&mut pair).await;
+        sleep_until(t1 + 99 * MS).await;
+        assert_eq!((f.etat(id), nb(&a)), (Some(EtatBus::Arrete), 2));
+        sleep_until(t1 + 101 * MS).await;
+        assert_eq!((f.etat(id), nb(&a)), (Some(EtatBus::Actif), 3));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limite_de_relances_met_le_bus_en_quarantaine() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            panique_jusqu: u32::MAX,
+            ..POIS
+        };
+        let (id, _r, _pair, a) = banc_rel(&mut f, "a", d, rel(2, HEURE)).await;
+        let (b, _rb, mut txb) = banc(&mut f, cfg("b")).await;
+        let mut abo_b = abo_qui(&f, b, 1, false).await;
+        sleep(Duration::from_secs(1)).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.quarantaine),
+            (EtatBus::Arrete, 2, true)
+        );
+        assert_eq!(nb(&a), 3);
+        sleep(HEURE).await;
+        let j = f.instantane(id).unwrap();
+        assert_eq!(j, i);
+        assert_eq!(nb(&a), 3);
+        assert_eq!(f.emetteur(id, 2).err(), Some(ErreurBus::Arrete));
+        assert_eq!(
+            f.abonner(id, 1, &[], &[], Politique::Strict, 4, false)
+                .await
+                .err(),
+            Some(ErreurBus::Arrete)
+        );
+        let eb = f.emetteur(b, 2).unwrap();
+        assert_eq!(eb.emettre(trame(2), LONG).await, Ok(()));
+        txb.send(trame(3)).await.unwrap();
+        assert_eq!(tb(&mut abo_b).await.sens, Sens::Emise);
+        assert_eq!(tb(&mut abo_b).await.sens, Sens::Recue);
+        timeout(LONG, f.arreter()).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn echecs_hors_fenetre_ne_comptent_pas() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, a) =
+            banc_rel(&mut f, "a", POIS, rel(1, Duration::from_secs(1))).await;
+        let cinq = Duration::from_secs(5);
+        // Deux poisons à 5 s d'écart : deux relances, pas de quarantaine.
+        empoisonner(&mut pair).await;
+        sleep(cinq).await;
+        empoisonner(&mut pair).await;
+        sleep(cinq).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.quarantaine),
+            (EtatBus::Actif, 2, false)
+        );
+        // Puis deux poisons dans la même seconde : quarantaine.
+        empoisonner(&mut pair).await;
+        sleep(500 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        empoisonner(&mut pair).await;
+        sleep(HEURE).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.quarantaine),
+            (EtatBus::Arrete, 3, true)
+        );
+        assert_eq!(nb(&a), 4);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arret_pendant_l_attente_de_relance_rend_la_main() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        empoisonner(&mut pair).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Arrete));
+        let avant = Instant::now();
+        f.arreter().await;
+        assert_eq!(Instant::now(), avant);
+        assert_eq!(nb(&a), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arret_pendant_l_ouverture_de_relance_rend_la_main() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            bloque_des: 2,
+            ..POIS
+        };
+        let (_id, _r, mut pair, a) = banc_rel(&mut f, "a", d, rel(5, HEURE)).await;
+        let t0 = empoisonner(&mut pair).await;
+        sleep_until(t0 + 101 * MS).await;
+        assert_eq!(nb(&a), 2);
+        let avant = Instant::now();
+        f.arreter().await;
+        assert_eq!(Instant::now(), avant);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panique_pendant_l_arret_ne_relance_pas() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            close_panique: true,
+            ..POIS
+        };
+        let (_id, _r, _pair, a) = banc_rel(&mut f, "a", d, rel(5, HEURE)).await;
+        sleep(MS).await;
+        f.arreter().await;
+        sleep(HEURE).await;
+        assert_eq!(nb(&a), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registre_lache_pendant_l_attente_ne_relance_pas() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (_id, _r, mut pair, a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        empoisonner(&mut pair).await;
+        drop(f);
+        sleep(HEURE).await;
+        assert_eq!(nb(&a), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_sans_fabrique_n_est_jamais_relance() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let p = f.ajouter_bus(cfg("p"), Paniquant).await.unwrap();
+        sleep(HEURE).await;
+        let i = f.instantane(p).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.quarantaine),
+            (EtatBus::Arrete, 0, false)
+        );
+        f.arreter().await;
+    }
+
+    /// Un scénario avec perte, gigue et un poison au milieu ; rend ce que deux abonnés ont vu.
+    async fn scenario_relance() -> (
+        Vec<Result<Livraison, FinAbonnement>>,
+        Vec<Result<Livraison, FinAbonnement>>,
+        u64,
+    ) {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let reglages = ReglagesVirtuels {
+            latence: 2 * MS,
+            gigue: 3 * MS,
+            perte_pm: 200,
+            ..ReglagesVirtuels::neutres(64, true)
+        };
+        let r = ReseauVirtuel::new("a", 7, reglages).unwrap();
+        let a = appels();
+        let id = f
+            .ajouter_bus_relancable(cfg("a"), rel(5, HEURE), fabrique(&r, &a, POIS))
+            .await
+            .unwrap();
+        let mut pair = r.noeud();
+        let mut avant = tele(&f, id, 128).await;
+        for n in 0..30 {
+            pair.send(trame(n)).await.unwrap();
+            sleep(MS).await;
+        }
+        pair.send(trame(POISON)).await.unwrap();
+        sleep(300 * MS).await;
+        let mut apres = tele(&f, id, 128).await;
+        for n in 30..60 {
+            pair.send(trame(n)).await.unwrap();
+            sleep(MS).await;
+        }
+        let mut vus = [Vec::new(), Vec::new()];
+        for (abo, vu) in [&mut avant, &mut apres].into_iter().zip(&mut vus) {
+            while let Ok(l) = timeout(100 * MS, abo.suivante()).await {
+                vu.push(l);
+                if l.is_err() {
+                    break;
+                }
+            }
+        }
+        let relances = f.instantane(id).unwrap().relances;
+        f.arreter().await;
+        let [v1, v2] = vus;
+        (v1, v2, relances)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn meme_scenario_avec_relance_meme_resultat() {
+        let (a, b) = (scenario_relance().await, scenario_relance().await);
+        assert_eq!(a.2, 1);
+        assert!(a.0.contains(&Err(FinAbonnement::Ferme)));
+        assert!(a.1.len() > 1);
+        assert_eq!(a, b);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attente_de_relance_plafonnee_a_30s() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            panique_jusqu: 10,
+            ..POIS
+        };
+        let (_id, _r, _pair, a) = banc_rel(&mut f, "a", d, rel(20, HEURE)).await;
+        let t0 = Instant::now();
+        // Attentes 100, 200, ... 25 600 ms (somme 51 100 ms) : le rang 10 démarre à 51,1 s.
+        // Son échec attend 30 s (51,2 s sans plafond) : le rang 11 démarre à 81,1 s.
+        for (ms, appels_attendus) in [(51_099, 9), (51_101, 10), (81_099, 10), (81_101, 11)] {
+            sleep_until(t0 + ms * MS).await;
+            assert_eq!(nb(&a), appels_attendus, "à {ms} ms");
+        }
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fenetre_glissante_avec_deux_relances() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, a) =
+            banc_rel(&mut f, "a", POIS, rel(2, Duration::from_secs(3))).await;
+        let t0 = Instant::now();
+        let s = Duration::from_secs(1);
+        // Échecs à 0 s, 2 s, 3,1 s : le premier sort de la fenêtre de 3 s, les deux autres y restent.
+        empoisonner(&mut pair).await;
+        sleep_until(t0 + 2 * s).await;
+        empoisonner(&mut pair).await;
+        sleep_until(t0 + 3100 * MS).await;
+        empoisonner(&mut pair).await;
+        sleep_until(t0 + 3550 * MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.quarantaine),
+            (EtatBus::Actif, 3, false)
+        );
+        // Un échec de plus dans la fenêtre : trois échecs dedans, quarantaine.
+        sleep_until(t0 + 3600 * MS).await;
+        empoisonner(&mut pair).await;
+        sleep(HEURE).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.quarantaine),
+            (EtatBus::Arrete, 3, true)
+        );
+        assert_eq!(nb(&a), 4);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abonner_abandonne_pendant_l_attente_ne_reste_pas_compte() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        // `send` du pilote très long : la tâche ne lit plus les commandes, leur file se remplit.
+        let d = Defauts {
+            delai_send: HEURE,
+            ..POIS
+        };
+        let (id, _r, _pair, _a) = banc_rel(&mut f, "a", d, rel(2, HEURE)).await;
+        let em = f.emetteur(id, 2).unwrap();
+        let h = tokio::spawn(async move { em.emettre(trame(1), 2 * HEURE).await });
+        sleep(MS).await;
+        let mut abos = Vec::new();
+        for _ in 0..FILE_COMMANDES {
+            abos.push(tele(&f, id, 4).await);
+        }
+        assert_eq!(f.instantane(id).unwrap().abonnements, FILE_COMMANDES as u64);
+        // File pleine : le neuvième `abonner` attend, puis est abandonné.
+        let essai = f.abonner(id, 1, &[], &[], Politique::Telemetrie, 4, false);
+        assert!(timeout(10 * MS, essai).await.is_err());
+        assert_eq!(f.instantane(id).unwrap().abonnements, FILE_COMMANDES as u64);
+        h.abort();
         f.arreter().await;
     }
 }
