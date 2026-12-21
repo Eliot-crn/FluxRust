@@ -6,9 +6,13 @@
 //! `pico` ; il prend son extrémité par `ctx.lien_fourni(LIEN)`. Ce que le consommateur y envoie part en
 //! trames ; ce qui est réassemblé lui est remis. L'assemblage doit donner au lien `<instance>.pico` les
 //! réglages `REGLAGES_LIEN` (448 octets, capacité 1) ; sinon le pack s'arrête en `Configuration`.
-//! Un seul consommateur par instance. Si le pack est relancé, il ferme l'extrémité du consommateur : celui-ci
-//! doit la lâcher et rappeler `ctx.lien` (se relancer lui-même, par une erreur relançable). `delai_arret` du manifeste doit rester plus long que
-//! `echeance_trame` et `echeance_remise` : une émission ou une remise en cours ne se coupe qu'à son échéance.
+//! Un seul consommateur par instance. Si le pack est relancé, il ferme l'extrémité du consommateur (`Ferme`) :
+//! celui-ci doit la lâcher puis rappeler `ctx.lien`, ou se relancer par une erreur relançable.
+//! Réglages refusés au lancement (`Configuration`) : une `ecoute` nulle (la boucle ne rendrait jamais la main),
+//! une `echeance_trame` ou une `echeance_remise` qui n'est pas plus courte que `delai_arret` du manifeste
+//! (une émission ou une remise en cours ne se coupe qu'à son échéance).
+//! Tant que le consommateur ne lit pas, chaque message reçu du bus retient la liaison pendant
+//! `echeance_remise` : ses propres envois attendent (jusqu'à 64 trames en file, soit 64 remises).
 //!
 //! Limites, prouvées par `src/tests.rs`, que rien ne ferme (ADR-0004 §7.4 : pas de délai de réassemblage,
 //! pas d'identifiant de message, pas d'intégrité) :
@@ -322,6 +326,15 @@ pub fn entree(reglages: ReglagesLiaison) -> PointEntree {
 }
 
 async fn executer(ctx: ModuleContext, r: ReglagesLiaison) -> Result<Bilan, ErreurModule> {
+    if r.ecoute.is_zero()
+        || r.echeance_trame >= MANIFESTE.delai_arret
+        || r.echeance_remise >= MANIFESTE.delai_arret
+    {
+        return Err(ErreurModule::Configuration(
+            "réglages de la liaison refusés : écoute nulle, ou échéance au-delà du délai d'arrêt"
+                .to_string(),
+        ));
+    }
     let filtre = Filtre {
         id: r.cote.identifiant_reception(),
         masque: 0x7FF,

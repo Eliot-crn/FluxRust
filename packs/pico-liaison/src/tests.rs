@@ -1089,3 +1089,133 @@ fn manifeste_accepte_par_le_registre() {
     };
     assert!(verifier(&a).is_ok());
 }
+
+// ---- Ajouts de la relecture (D08B-01, D08B-03).
+
+async fn refus_des_reglages(r: ReglagesLiaison) {
+    let seul = module_essai("liaison-a", &MANIFESTE, &[(ROLE_BUS, "a")], entree(r));
+    let banc = Banc::monter(PlanEssai {
+        bus: vec![BusEssai::neutre("a", 1)],
+        espaces: vec![],
+        liens: vec![],
+        modules: vec![seul],
+    })
+    .await
+    .unwrap();
+    assert!(
+        banc.attendre("liaison-a", EtatModule::Arrete, 10 * SEC)
+            .await
+    );
+    let s = banc.suivi("liaison-a").unwrap().sante();
+    assert_eq!(s.lancements, 1);
+    match s.derniere_erreur {
+        Some(ErreurModule::Configuration(texte)) => assert!(texte.contains("réglages")),
+        autre => panic!("erreur inattendue : {autre:?}"),
+    }
+    // Refusé avant toute demande au bus.
+    assert_eq!(banc.compteurs("liaison-a").unwrap().sessions.maximum, 0);
+    banc.demonter().await;
+}
+
+/// Une écoute nulle ferait tourner la boucle sans rendre la main ; une échéance aussi longue que
+/// `delai_arret` empêcherait de rendre le bilan.
+#[tokio::test(start_paused = true)]
+async fn reglages_hors_bornes_sont_refuses() {
+    refus_des_reglages(ReglagesLiaison {
+        ecoute: Duration::ZERO,
+        ..reglages(Cote::A)
+    })
+    .await;
+    refus_des_reglages(ReglagesLiaison {
+        echeance_trame: MANIFESTE.delai_arret,
+        ..reglages(Cote::A)
+    })
+    .await;
+    refus_des_reglages(ReglagesLiaison {
+        echeance_remise: MANIFESTE.delai_arret,
+        ..reglages(Cote::A)
+    })
+    .await;
+}
+
+/// Même numéro en identifiant étendu : le filtre l'écarte, rien n'est remis, aucun abandon.
+#[tokio::test(start_paused = true)]
+async fn trame_etendue_du_meme_numero_est_ignoree() {
+    let mut e = monter(Config {
+        un_bus: true,
+        ..Config::standard()
+    })
+    .await;
+    e.tous_en_marche().await;
+    let mut pair = e.banc.pair("a").unwrap();
+    let etendue = CanFrame::new(ID_B_VERS_A, true, &[0xC0, 9]).unwrap();
+    pair.send(etendue).await.unwrap();
+    assert_eq!(e.a.recevoir(SEC).await, Err(ErreurTransport::Echeance));
+    let r = e.banc.demonter().await;
+    assert!(bilan_de(&r, "liaison-a").complet);
+}
+
+/// Une suite sans début venue du pair : un abandon compté, le bilan n'est plus complet, le message
+/// suivant passe.
+#[tokio::test(start_paused = true)]
+async fn abandon_en_reception_est_compte_au_bilan() {
+    let mut e = monter(Config {
+        un_bus: true,
+        ..Config::standard()
+    })
+    .await;
+    e.tous_en_marche().await;
+    let mut pair = e.banc.pair("a").unwrap();
+    for octets in [&[0x05, 1, 2][..], &[0x06, 3], &[0xC0, 7]] {
+        pair.send(t(ID_B_VERS_A, octets)).await.unwrap();
+    }
+    assert_eq!(e.a.recevoir(SEC).await, Ok(vec![7]));
+    let r = e.banc.demonter().await;
+    let b = bilan_de(&r, "liaison-a");
+    assert!(!b.complet);
+    assert_eq!(
+        b.resume,
+        "0 émis, 1 remis, 1 abandons en réception, 0 jetés ou abandonnés"
+    );
+}
+
+/// Le pair émet plus vite que la liaison ne remet (le consommateur ne lit pas) : la file de 64 déborde en
+/// pertes (télémétrie), la liaison n'est pas relancée et le message suivant passe.
+#[tokio::test(start_paused = true)]
+async fn inondation_du_pair_ne_relance_pas_la_liaison() {
+    let mut e = monter(Config {
+        un_bus: true,
+        ..Config::standard()
+    })
+    .await;
+    e.tous_en_marche().await;
+    let mut pair = e.banc.pair("a").unwrap();
+    for i in 0..200u8 {
+        pair.send(t(ID_B_VERS_A, &[0xC0, i])).await.unwrap();
+        sleep(MS).await;
+    }
+    sleep(SEC).await;
+    assert_eq!(e.lancements("liaison-a"), 1);
+    assert_eq!(e.a.recevoir(SEC).await, Ok(vec![0]));
+    // Les 64 trames encore en file sont remises une à une : on les vide, puis un message frais passe.
+    while e.a.recevoir(SEC).await.is_ok() {}
+    pair.send(t(ID_B_VERS_A, &[0xC0, 0xEE])).await.unwrap();
+    assert_eq!(e.a.recevoir(SEC).await, Ok(vec![0xEE]));
+    assert_eq!(e.lancements("liaison-a"), 1);
+    e.banc.demonter().await;
+}
+
+/// Table du §4 : en `Rejet`, une trame invalide ou un début au numéro non nul n'est pas tracé une seconde fois.
+#[test]
+fn en_rejet_rien_n_est_retrace() {
+    let mut rea = Reassemblage::new();
+    let flux = [
+        t(ID_A_VERS_B, &[0x05]),
+        t(ID_A_VERS_B, &[]),
+        t(ID_A_VERS_B, &[BIT_DEBUT | 5]),
+        t(ID_A_VERS_B, &[0x06]),
+    ];
+    let (m, a) = jouer(&mut rea, &flux);
+    assert!(m.is_empty());
+    assert_eq!(a, vec![Abandon::SansDebut]);
+}
