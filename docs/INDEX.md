@@ -19,10 +19,13 @@ Spécifications et décisions (les fichier:ligne cités dans les documents des p
 - `DEMONSTRATOR_AND_BENCHMARKS.md` — démonstrateur SDK et méthode de mesure.
 - `decisions/ADR-0005-api-du-journal-v1.md` — API publique du journal v1 (erreurs sans SQLite, capture, sessions, trous).
 
+Guides :
+- `ARCHITECTURE.md` — carte des crates, couches, trajets d'une trame et d'un message, domaines de panne.
+- `GUIDE_DEVELOPPEUR.md` — ajouter un pack, du modèle à l'assemblage dans `app`.
+
 Rapports :
 - `reports/PHASE_A_BASELINE.md` — état de départ vérifié et défaillances du journal.
 - `reports/audits/` — registre des audits.
+- `reports/mesures/` — relevés de mesure (`2026-12-19-mesures-anterieures.md` : mesures du banc externe et de l'ancien code, non refaites).
 
 Doc humaine : `../README.md`. CI (non exécutée, dépôt local) : `../.github/workflows/ci.yml`.
-
-À créer plus tard : `ARCHITECTURE.md`.
