@@ -1,9 +1,9 @@
 # readmeIA — FluxRust (pour agent IA)
 
 ## 1. Projet
-- Workspace Rust, édition 2021, `rust-version` 1.75. Runtime : `tokio`.
+- Workspace Rust, édition 2021, `rust-version` 1.85. Runtime : `tokio`.
 - But : application découpée en **modules supervisés** qui échangent des **trames CAN** via des **flux**. Un module qui tombe est relancé ; les autres ne bougent pas.
-- État : squelette. Pas de pilote CAN réel (SocketCAN prévu), pas de module métier. Un exemple `bus` est donné dans le README seulement (pas dans le dépôt).
+- État : squelette. Pas de pilote CAN dans le dépôt (décision C-01) ; un bus virtuel en mémoire est prévu (B-10). SocketCAN reste dans le banc externe. Pas de module métier. Un exemple `bus` est donné dans le README seulement (pas dans le dépôt).
 - Langue : docs, commentaires et messages d'erreur en français. Garder ce style.
 
 ## 2. Carte du dépôt
@@ -18,7 +18,7 @@ Dépendances : `tokio` (workspace), `rusqlite` 0.32 `bundled` (journal seulement
 
 ## 3. Règles impératives
 1. Erreur de bus/pilote = `Result`, jamais `panic!`.
-2. Pas de `panic = "abort"` (l'isolation repose sur la panique attrapée).
+2. Pas de `panic = "abort"` (la reprise repose sur la panique attrapée).
 3. Pas de `Mutex` partagé entre modules : passer par `canal`.
 4. Toute attente (bus, réseau, délai) a une limite : `tokio::time::timeout`.
 5. Pas de blocage dans une tâche async : `std::thread::sleep`, lecture bloquante → API async ou `spawn_blocking` (SQLite est traité ainsi).
@@ -39,7 +39,7 @@ Avant de committer : fmt + clippy + tests doivent passer.
 ## 5. Crate `journal` — API
 - `Dossier::ouvrir(racine)` crée le dossier. `dossier.fichier("nom")` → `<racine>/nom.db`. Nom : `[A-Za-z0-9_-]+` seulement, sinon `ErreurJournal::Nom`.
 - `Journal::ouvrir(chemin)` (crée + WAL + table `trames`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire_par(&self, flux, voir)` → `Enregistrement{flux, horodatage_us, trame}` trame par trame (`voir` renvoie `false` pour arrêter). Pas de `ecrire` ni `lire` seuls : retirés de l'API, les tests ont leurs aides.
-- `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture (horodatage = réception) ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance ; `synchronous = FULL`.
+- `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture (horodatage = heure de dépilement du flux, pas de réception sur le bus, JRN-27) ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance ; `synchronous = FULL`.
 - `async fn rejouer(chemin: PathBuf, flux: &'static str, tx: Sender<CanFrame>, facteur: f64) -> Result<(), String>` : rejoue avec les écarts réels / `facteur` ; pause plafonnée à `ECART_MAX` (10 s) ; facteur ≤ 0 ou NaN → `Err` ; `chemin` = base sans date (`donnees/enregistreur.db`) : lit tous les fichiers `<nom>-AAAA-MM-JJ.db` dans l'ordre, trou entre jours compris ; aucun fichier → `Err` (ne crée rien) ; lit trame par trame (pas de chargement complet).
 - `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::Delai` (seule variante ; la fermeture du flux est impossible, `tx` étant emprunté). Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
 
@@ -63,7 +63,7 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journa
 
 **Handshake** : créer `rx = tx.subscribe()` **juste avant** l'appel, puis `handshake(&tx, &mut rx, demande, |t| …, Duration::from_millis(…))`. Les échanges passent par le flux : un enregistreur abonné les garde.
 
-**Nouveau pilote CAN** : crate `crates/<nom>`, `impl CanDriver`, valider les trames via `CanFrame::new`, erreurs en `DriverError`.
+**Pilote d'interface** : hors périmètre (C-01, OWN-05), voir `AGENTS.md` interdits.
 
 **Nouveau crate** : ajouter à `members` du `Cargo.toml` racine ; `fluxrust-core.workspace = true`, `tokio.workspace = true` ; dans `app/Cargo.toml` sous `[dependencies]` (pas `[dev-dependencies]`).
 
@@ -83,7 +83,7 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journa
 - Pilote SocketCAN (banc) sans `SO_RCVBUF` : 6 à 24 % de trames perdues sur `vcan0`, même à 10 Mbit/s. Un plafond de débit seul ne suffit pas. Avec `SO_RCVBUF` 4 Mio : 0 perte (détail §11).
 
 ## 9. Non fait / hors périmètre actuel
-Pilote CAN réel · configuration depuis fichier · arrêt propre sur Ctrl+C · mesure de débit sous charge · chiffrement des données enregistrées.
+Bus virtuel en mémoire (B-10, non fait) · pilote d'interface (hors périmètre, C-01) · configuration depuis fichier · arrêt propre sur Ctrl+C · mesure de débit sous charge · chiffrement des données enregistrées.
 
 ## 10. Historique utile
 Audit fait (10 points) et corrigés : `/donnees` ignoré ; enregistrement par lots en transaction ; `busy_timeout` 5 s ; rejeu en lecture seule ; `signaler_pertes` ; handshake écho ; tests ajoutés.

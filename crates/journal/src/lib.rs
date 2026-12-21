@@ -56,7 +56,7 @@ impl From<rusqlite::Error> for ErreurJournal {
     }
 }
 
-/// Une trame enregistrée, avec le flux d'origine et l'heure de réception.
+/// Une trame enregistrée, avec le flux d'origine et l'heure où l'enregistreur l'a sortie du flux (JRN-27).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enregistrement {
     pub flux: String,
@@ -275,7 +275,7 @@ fn ecrire_par_jour(
 /// Module supervisé : écrit chaque trame du flux dans la base, par lots.
 /// Un fichier par jour UTC : `<nom>-AAAA-MM-JJ.db`, à côté de `chemin`.
 /// S'arrête proprement (`Ok`) quand le flux est fermé.
-/// La lecture continue pendant qu'un lot s'écrit : l'heure d'une trame est celle de sa réception.
+/// La lecture continue pendant qu'un lot s'écrit : l'heure d'une trame est celle où l'enregistreur la sort du flux (pas la réception sur le bus), comprimée sous charge.
 /// Une erreur d'écriture est signalée et le lot perdu ; le module ne redémarre pas pour cela.
 /// Un message perdu (abonné trop lent) n'est pas enregistré : voir `suivant`.
 pub async fn enregistrer(

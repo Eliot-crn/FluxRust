@@ -1,15 +1,39 @@
 # FluxRust
 
-> Pour un agent IA : voir [`readmeIA.md`](readmeIA.md) (périmètre, règles, API, recettes, pièges).
+> Pour un agent IA : commencer par le « Guide pour les agents IA » ci-dessous.
 
-Application Rust découpée en modules. Une panne dans un module est isolée et le module est relancé automatiquement. L'application parle à des adaptateurs CAN via des pilotes.
+Application Rust découpée en modules. Une panique dans un module est rattrapée et le module est relancé ; voir [ADR-0001](docs/decisions/ADR-0001-domaines-de-panne-et-droits.md) pour les limites. Le dépôt ne contient pas de pilote matériel : les trames passent par des flux internes.
 
 Ce dépôt est le **squelette** : il compile et il est testé, mais il ne contient ni pilote CAN réel ni module métier.
 
+## Guide pour les agents IA
+
+FluxRust est un socle runtime/SDK générique : des modules supervisés échangent des trames CAN par des flux. Ce n'est pas une application de diagnostic. Le dépôt ne contient ni pilote matériel ni protocole réel ; le bus virtuel en mémoire prévu n'existe pas encore, et SocketCAN reste dans un banc externe.
+
+Avant toute modification, lire dans cet ordre :
+
+1. [`AGENTS.md`](AGENTS.md) : règles, interdits, commandes, format des tâches et du rapport de remise, branches, niveaux d'audit.
+2. [`docs/INDEX.md`](docs/INDEX.md) : ordre de lecture des documents de référence.
+3. [`readmeIA.md`](readmeIA.md) : règles de code, API actuelle, recettes, pièges.
+4. [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) : phase en cours et tâches.
+5. [`docs/SDK_REQUIREMENTS.md`](docs/SDK_REQUIREMENTS.md) : décisions du propriétaire. Elles font foi.
+
+Crates : `crates/core` (types et flux partagés), `crates/journal` (enregistrement et rejeu, optionnel), `crates/app` (binaire et superviseur).
+
+Contrôles à lancer avant de remettre un travail : `cargo fmt`, `check`, `test`, `clippy`, `doc` (lignes exactes dans `AGENTS.md`).
+
+À retenir :
+
+- Aucune mémoire de conversation n'est partagée : seuls les fichiers du dépôt comptent.
+- Le dépôt reste local : pas de push. Aucun port ouvert, aucun fichier supprimé sans accord du propriétaire.
+- Changer un type public, un trait ou un format de fichier demande un ADR dans `docs/decisions/`.
+- Audits, skill `ponytail` et repli manuel : [`docs/AI_AGENT_PROTOCOL.md`](docs/AI_AGENT_PROTOCOL.md).
+- En cas de doute ou de blocage : s'arrêter et poser la question. Ne rien inventer.
+
 ## Prérequis
 
-- Une chaîne Rust récente avec `cargo` (par `rustup` ou par le paquet de ta distribution). Le projet utilise l'édition Rust 2021.
-- Linux, si tu utilises SocketCAN plus tard. L'ouverture d'un bus SocketCAN demande la capacité `CAP_NET_RAW` ou l'appartenance au groupe adapté.
+- Rust 1.85 ou plus récent avec `cargo` (par `rustup` ou par le paquet de ta distribution). Le projet utilise l'édition Rust 2021.
+- Linux : seule plateforme validée (Windows : compilation seulement, OWN-06). Le banc externe SocketCAN, hors dépôt, demande en plus la capacité `CAP_NET_RAW` ou l'appartenance au groupe adapté.
 
 Vérification :
 
@@ -161,7 +185,7 @@ Limites connues :
 - Les trames sont écrites par lots (jusqu'à 256 par transaction), hors de la tâche async.
 - Un processus qui attend une base occupée par un autre processus patiente jusqu'à 5 s, puis renvoie une erreur.
 - Chaque lot est validé sur disque (`synchronous = FULL`) : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.
-- L'heure de chaque trame est celle à laquelle le module la reçoit, pas celle de l'écriture.
+- L'heure de chaque trame est celle à laquelle l'enregistreur sort la trame du flux (pas l'heure de réception sur le bus) ; elle est comprimée sous charge.
 - Une relance de `rejouer` recommence depuis le début du journal.
 - Après un arrêt par `Ctrl+C`, les dernières trames peuvent rester dans le fichier annexe `-wal`. Pour copier un enregistrement, copier ensemble `.db`, `-wal` et `-shm`. Le prochain démarrage du module les fusionne dans le `.db`. Un arrêt propre n'existe pas encore.
 - Rien ne supprime les anciens fichiers : un fichier par jour s'accumule. Les supprimer à la main ou par une tâche planifiée.
@@ -188,7 +212,7 @@ Mesures sur `vcan0`, bus CAN virtuel du noyau Linux, sur un seul poste (Arch Lin
 | Enregistrer puis rejouer sur le bus réel | `SO_RCVBUF` 4 Mio | 2 000 enregistrées sur 2 000, 2 000 rejouées sur 2 000, même ordre |
 | Panne du bus (interface coupée) | délai de vérification 200 ms | `Disconnected` détecté après 7,04 s (mesure du 19/12). Une mesure antérieure donnait 3,8 s : la différence n'est pas expliquée |
 
-Reproduire (`vcan0` demande les droits root pour sa création, pas pour le test) :
+Reproduire dans le banc externe, hors dépôt (`vcan0` demande les droits root pour sa création, pas pour le test) :
 
 ```
 sudo sh banc/scripts/vcan_up.sh
@@ -199,9 +223,9 @@ Le test de panne coupe l'interface avec `sudo` et n'est pas lancé par la comman
 
 ## Exemple : un petit moniteur de bus
 
-Cet exemple construit un logiciel complet avec le dépôt. Un module lit un pilote factice et publie chaque trame sur un flux. Un second module lit le flux et affiche le nombre de trames reçues. Les deux sont supervisés : si l'un tombe, il redémarre sans toucher à l'autre. Le pilote factice est remplaçable plus tard par un vrai pilote CAN.
+Cet exemple construit un logiciel complet avec le dépôt. Un module lit un pilote factice et publie chaque trame sur un flux. Un second module lit le flux et affiche le nombre de trames reçues. Les deux sont supervisés : si l'un tombe, il redémarre sans toucher à l'autre. Le pilote factice est un exemple : le dépôt ne fournit pas de pilote d'interface (voir « Pilotes d'interface CAN »).
 
-Il faut une chaîne Rust récente (`cargo`). Depuis la racine du dépôt :
+Il faut Rust 1.85 ou plus récent (`cargo`). Depuis la racine du dépôt :
 
 **1. Créer le crate du module** `crates/bus/Cargo.toml` :
 
@@ -314,7 +338,7 @@ cargo run -p fluxrust
 
 Le programme affiche `50 trames reçues`, `100 trames reçues`, et ainsi de suite, environ une ligne toutes les 0,5 s. Il tourne jusqu'à `Ctrl+C`. Pendant ce temps, les fichiers `donnees/enregistreur-AAAA-MM-JJ.db` (un par jour UTC) se remplissent : chaque trame du flux `bus` y est enregistrée.
 
-**Pour aller plus loin** : remplacer `Faux` par un pilote qui lit un vrai bus (voir « Ajouter un pilote CAN »), et ajouter un module qui réagit à certaines trames en s'abonnant au même flux avec `tx.subscribe()`.
+**Pour aller plus loin** : remplacer `Faux` par le bus virtuel en mémoire quand il existera (B-10), et ajouter un module qui réagit à certaines trames en s'abonnant au même flux avec `tx.subscribe()`.
 
 Pour rejouer le fichier enregistré, lancer un module `rejouer` dans un autre `superviser`. Il republie les trames sur le flux, avec les mêmes écarts de temps. Ajouter dans `main`, avant `tokio::join!`, les deux lignes `let pour_rejeu = tx.clone();` et `let fichier_rejeu = fichier.clone();`, puis dans la liste :
 
@@ -335,18 +359,18 @@ Cet exemple a été compilé et exécuté dans une copie du dépôt, avec cet or
 
 Projet open source sous licence [MIT](LICENSE).
 
-## Ajouter un pilote CAN
+## Pilotes d'interface CAN (hors du dépôt)
 
-1. Créer le crate `crates/can-socketcan/` (ou un autre nom de pilote).
-2. Implémenter le trait `CanDriver` de `fluxrust-core` : écrire `async fn` dans l'impl (le futur doit être `Send`).
-3. Valider les trames avec `CanFrame::new` avant de les envoyer. Cette fonction refuse les ID hors plage (11 bits en standard, 29 bits en étendu) et les données de plus de 8 octets.
-4. Renvoyer les erreurs en `Result<_, DriverError>`. Ne pas utiliser `panic!` pour une erreur de bus.
-5. Renvoyer `DriverError::Disconnected` quand le bus tombe. Le noyau ne signale pas une interface CAN passée à l'état down à une socket brute en lecture : `recv` reste bloqué. Vérifier l'état de l'interface (`IFF_UP`) pendant les attentes. Mesuré sur `vcan0` : coupure détectée en 3,8 s, reconnexion correcte.
-6. Une file de réception du noyau peut déborder, sans erreur signalée. Mesuré sur `vcan0` : sans réglage, de 0 à 24 % des trames perdues à vitesse maximale, et de 6 à 15 % à 10 Mbit/s (voir « Valeurs testées »). Limiter le débit ne suffit pas. Avec `SO_RCVBUF` à 4 Mio, aucune perte dans les deux cas. Le noyau plafonne `SO_RCVBUF` à `net.core.rmem_max` (4 Mio sur le poste de test). Le pilote du banc fixe la valeur à l'ouverture (`banc/src/socketcan.rs`).
+Les pilotes d'interface (SocketCAN compris) ne font pas partie du dépôt, par décision du propriétaire (C-01, OWN-05). Le pilote SocketCAN et ses mesures vivent dans le banc externe `FluxRust_tests_limites/banc`. Le dépôt prévoit un bus virtuel en mémoire (B-10), sans root ni noyau. Voir [`AGENTS.md`](AGENTS.md) (interdits) et [docs/SDK_REQUIREMENTS.md](docs/SDK_REQUIREMENTS.md). Le trait `CanDriver` reste dans `fluxrust-core` et sert à l'exemple `Faux` ; son avenir est décidé avec le bus virtuel (B-10).
+
+Notes mesurées dans le banc externe (faits utiles, pas une recette du dépôt) :
+
+- Le noyau ne signale pas une interface CAN passée à l'état down à une socket brute en lecture : `recv` reste bloqué. Le banc vérifie l'état de l'interface (`IFF_UP`) pendant les attentes. Mesuré sur `vcan0` : coupure détectée en 3,8 s, reconnexion correcte.
+- Une file de réception du noyau peut déborder, sans erreur signalée. Mesuré sur `vcan0` : sans réglage, de 0 à 24 % des trames perdues à vitesse maximale, et de 6 à 15 % à 10 Mbit/s (voir « Valeurs testées »). Limiter le débit ne suffit pas. Avec `SO_RCVBUF` à 4 Mio, aucune perte dans les deux cas. Le noyau plafonne `SO_RCVBUF` à `net.core.rmem_max` (4 Mio sur le poste de test). Le pilote du banc fixe la valeur à l'ouverture (`banc/src/socketcan.rs`).
 
 ## Règles à respecter
 
-- Pas de `panic = "abort"` dans `Cargo.toml` : l'isolation des modules repose sur la panique attrapée.
+- Pas de `panic = "abort"` dans `Cargo.toml` : la reprise des modules repose sur la panique attrapée (voir ADR-0001).
 - Chaque module garde son propre état. Les échanges entre modules passent par `canal`, pas par un `Mutex` partagé : un `Mutex` empoisonné après une panique bloque tout le monde.
 - Pas de port réseau ouvert sans décision explicite.
 - Toute attente (lecture du bus, réseau) doit avoir une limite de temps (`tokio::time::timeout`), renvoyée en `Err`. Sinon un bus silencieux bloque le module sans erreur, et le superviseur ne le relance jamais.
@@ -354,6 +378,6 @@ Projet open source sous licence [MIT](LICENSE).
 
 ## Prochaines étapes
 
-- Crate du pilote SocketCAN.
-- Premier module métier, lancé sous `superviser`.
-- Configuration du bus (nom d'interface, débit) depuis un fichier au lieu du code.
+- Bus virtuel en mémoire (B-10).
+- Contrat de module et manifeste (B-08).
+- Pack de protocole d'exemple (B-12).
