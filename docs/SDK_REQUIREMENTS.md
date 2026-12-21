@@ -30,6 +30,16 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | Q-12 | Distribution des modules | Intégrés au workspace, déclarés par manifeste. Pas de signature ni de chargement externe. | DECIDED |
 | Q-13 | Livrables SDK | Tous : traits + manifeste vérifié, crate modèle de pack, harnais de test virtuel + conformité, guide court. | DECIDED |
 | Q-14 | Protocoles | Preuve seule : un protocole d'exemple minimal + carte des 7 familles en ADR. Aucun protocole réel codé. | DECIDED |
+| Q-15 | Format du manifeste | Valeur Rust dans le crate du module, vérifiée au démarrage. Assemblage en Rust dans `app`, pas de fichier de configuration. | DECIDED (phase C) |
+| Q-16 | Protocole d'exemple | Deux couches, deux crates : liaison (découpage en trames CAN) + application requête/réponse. Protocole fictif. | DECIDED (phase C) |
+| Q-17 | Colonnes CAN FD dans `trames` | Plus tard : le format v1 du journal reste celui accepté le 21/12 ; les colonnes FD/séquence feront l'objet d'une migration ultérieure. | DECIDED (phase C) |
+| Q-18 | Type `CanFrame` | Un seul type à 64 octets de données, `Copy` ; API existante inchangée. Coût de copie à mesurer. | DECIDED (phase C) |
+| Q-19 | Strict, file pleine | Échec immédiat par défaut ; frein optionnel par bus, durée bornée, n'affecte que ce bus. | DECIDED (phase C) |
+| Q-20 | Découpage en crates | Un seul nouveau crate `fluxrust-runtime` + `packs/<nom>` ; scission seulement sur besoin mesuré, par ADR. | DECIDED (phase C) |
+| Q-21 | Trame FD/RTR devant le journal v1 | Option A : non écrite, comptée comme trou, cause `non_representable` ; strict échoue à la première, télémétrie continue. Format inchangé. | DECIDED (phase C) |
+| Q-22 | Contrat des modules (niveau 3) | Accepté : besoins par rôle liés par l'assemblage, refus au démarrage de tout ce qui n'est pas déclaré et lié ; 8 états ; arrêt coopératif sous délai ; stockage à écrivain unique, bus partageable. | DECIDED (phase C) |
+| Q-23 | Précision d'ADR-0001 D8 | Acceptée : enregistreur `can.lire:<bus>`, rejeu `can.emettre:<bus>` sur un autre bus, `flux.*` réservé aux liens (ADR-0003 D7). | DECIDED (phase C) |
+| Q-24 | ADR-0002, ADR-0004, CAN_FABRIC_SPEC, démonstrateur | Acceptés après corrections de la relecture Fable. | DECIDED (phase C) |
 
 ## Contradictions relevées en phase A
 

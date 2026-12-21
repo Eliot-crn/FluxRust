@@ -1,0 +1,402 @@
+# Contrat des modules (B-08)
+
+Mis à jour : 21/12/2026. Statut : `Accepté` (accord du propriétaire le 21/12/2026, Q-22). Niveau d'audit : 3.
+Références : ADR-0001 (D1 à D8), [`ADR-0003`](decisions/ADR-0003-crates-manifeste-et-modules.md),
+plan §2.2, §2.2.1, §2.3, §8.3 ; décisions Q-10 à Q-13, Q-15, Q-20 de
+[`SDK_REQUIREMENTS.md`](SDK_REQUIREMENTS.md).
+Codes cités : C = `crates/core/src/lib.rs`, A = `crates/app/src/main.rs`, J = `crates/journal/src/lib.rs`.
+
+## 1. Portée et statut
+
+Ce document fixe le contrat d'un module : identité, manifeste, cycle de vie, contexte, arrêt,
+erreurs, liens de messages, budgets, superviseur, essais de conformité.
+
+**Rien de ce document n'est codé** au 21/12/2026. Aujourd'hui un module est une fonction
+`async fn() -> Result<(), String>` (A:7) lancée par `superviser` (A:15-37). Chaque exigence
+`MOD-xx` a trois champs : « Doit » (la règle), « État actuel » (une ligne de code ou
+« n'existe pas »), « Essai » (ce qui la prouve).
+
+Hors périmètre : Fabric CAN (`docs/CAN_FABRIC_SPEC.md`), protocoles, fichier de configuration,
+processus séparés (ADR-0001 D3, conçus non codés), guide du développeur.
+Aucune valeur chiffrée n'est fixée ici : elles sont « à mesurer (Q-06/Q-07) ».
+
+## 2. Identité
+
+**MOD-01 : identifiant de module.**
+Doit : `id` suit la règle de `NomBus` : chaîne `[A-Za-z0-9_-]+`, non vide, même règle que `Dossier::fichier` (J:84-93). Il est unique dans le registre.
+État actuel : n'existe pas ; seul le nom passé à `superviser` (A:15, `nom: &'static str`) sert d'étiquette de log (A:27).
+Essai : id vide, avec `/` ou avec un accent : refusé. Deux modules de même id : refusé.
+
+**MOD-02 : version du module et de l'API.**
+Doit : `version` est la version du module, `api` la version du contrat de module qu'il vise. Trois entiers `majeur.mineur.correctif`.
+État actuel : n'existe pas.
+Essai : manifeste avec `api` d'un autre majeur : refusé (MOD-06).
+
+**MOD-03 : instance.**
+Doit : l'assemblage donne à chaque inscription un nom d'instance (règle de MOD-01), unique dans le registre. Deux instances peuvent partager un bus ou un lien. Seul `stockage.ecrire:<espace>` est exclusif : un espace n'a qu'un écrivain (`ErreurRegistre::InstanceDupliquee`, `RessourceExclusive`).
+État actuel : n'existe pas ; `superviser` accepte plusieurs appels (A:41 en a un seul).
+Essai : deux instances avec `stockage.ecrire` sur le même espace : refusé ; deux instances émettant sur le même bus : acceptées.
+
+## 3. Manifeste
+
+Le manifeste est une valeur Rust statique fournie par le crate du module (Q-15) :
+
+```rust
+pub struct Version { pub majeur: u16, pub mineur: u16, pub correctif: u16 }
+pub struct Manifeste {                         // valeur Rust statique fournie par le crate du module (Q-15)
+    pub id: &'static str, pub version: Version, pub api: Version,
+    pub besoins: &'static [Besoin],            // Besoin { capacite: "can.lire", role: "liaison" }
+    pub dependances: &'static [Dependance],    // Dependance { id, version_min, optionnelle }
+    pub fournit: &'static [&'static str],      // liens de messages offerts
+    pub budgets: Budgets, pub delai_arret: Duration, pub battement_max: Option<Duration>,
+}
+pub enum EtatModule { Arrete, Demarrage, EnMarche, Degrade, EnEchec, Relance, EnArret, Quarantaine }
+pub enum ErreurModule { Transitoire(String), Permanente(String), Configuration(String), Dependance(String), Ressource(String) }
+pub struct Bilan { pub complet: bool, pub resume: String }
+// Point d'entrée d'un module : async fn(ctx: ModuleContext) -> Result<Bilan, ErreurModule>
+// ModuleContext : pret(), arret() (futur), degrade(raison), retabli(), battement(), config(cle),
+//   can_lire(role, &[Filtre], Politique, capacite), can_emettre(role), lien(role), stockage(role), compteurs(), log(...)
+```
+
+| Champ | Sens |
+|---|---|
+| `id` | identité (MOD-01) |
+| `version`, `api` | versions du module et du contrat (MOD-02, MOD-06) |
+| `besoins` | un `Besoin` par rôle : nom de capacité parmi les 8 d'ADR-0001 D5 et nom du rôle (`liaison`, `bus`, …), local à son manifeste |
+| `dependances` | `Dependance { id, version_min, optionnelle }` : module requis, version minimale, présence facultative |
+| `fournit` | noms des liens de messages que le module offre (MOD-31) |
+| `budgets` | limites déclarées (MOD-11, MOD-34) |
+| `delai_arret` | durée accordée entre la demande d'arrêt et l'interruption (MOD-21) |
+| `battement_max` | si présent, silence maximal toléré entre deux `battement()` (MOD-27) |
+
+Le type `Budgets` regroupe les budgets d'ADR-0001 D7 (files d'entrée, sessions ouvertes,
+travail en cours, relances sur une fenêtre, espace disque). Sa forme exacte est fixée en phase D
+(§13). Les types `Besoin` et `Dependance` ont les champs écrits dans les commentaires ci-dessus.
+
+L'assemblage (dans `app`, ADR-0003 D3) lie chaque rôle à une ressource réelle, par exemple le
+rôle `bus` de la capacité `can.lire`, lié au bus `moteur`, donne `can.lire:moteur` ; un nom de rôle est local à son manifeste. Le runtime refuse tout ce qui
+n'est pas à la fois déclaré (manifeste) et lié (assemblage). Aucun fichier de configuration (Q-15).
+
+**MOD-04 : le manifeste est complet.**
+Doit : tous les champs du tableau sont renseignés ; un champ absent est une erreur de compilation (pas de `Default`).
+État actuel : n'existe pas.
+Essai : un manifeste qui omet `budgets` ne compile pas.
+
+**MOD-05 : validation de l'identité.**
+Doit : au démarrage, le registre refuse un `id` invalide ou déjà pris (`ErreurRegistre::IdInvalide`, `IdDuplique`).
+État actuel : n'existe pas.
+Essai : voir MOD-01.
+
+**MOD-06 : compatibilité de version.**
+Doit : deux versions sont compatibles si elles ont le même majeur ; tant que le majeur est 0, le même mineur aussi. Le registre refuse un module dont `api` n'est pas compatible avec l'API du runtime (`ErreurRegistre::ApiIncompatible`). La comparaison est écrite à la main (ADR-0003 D4).
+État actuel : n'existe pas.
+Essai : API 1.x contre runtime 2.x : refus ; 0.2 contre 0.3 : refus ; 0.2.1 contre 0.2.4 : accepté.
+
+**MOD-07 : capacités connues.**
+Doit : chaque `Besoin.capacite` est l'une des 8 de D5 (`can.lire`, `can.emettre`, `flux.abonner`, `flux.publier`, `stockage.lire`, `stockage.ecrire`, `config.lire`, `privilegie.<operation>`). Pas de joker. Toute `privilegie.*` est refusée tant que le propriétaire n'en a pas accordé (ADR-0001 D5). Aucun nom de capacité nouveau n'est introduit ici.
+État actuel : n'existe pas.
+Essai : capacité `can.*`, `can.ecrire` ou `privilegie.x` : `ErreurRegistre::CapaciteInconnue` ou `Privilegie`.
+
+**MOD-08 : tous les rôles sont liés.**
+Doit : chaque rôle du manifeste est lié par l'assemblage à une ressource existante ; une liaison sans besoin correspondant est refusée aussi (`ErreurRegistre::RoleNonLie`, `LiaisonSansBesoin`).
+État actuel : n'existe pas.
+Essai : rôle déclaré non lié ; liaison vers un bus inexistant ; liaison sans besoin : trois refus.
+
+**MOD-09 : dépendances présentes et compatibles.**
+Doit : chaque dépendance non optionnelle est inscrite et compatible avec `version_min` (MOD-06) ; une dépendance optionnelle absente n'est pas une erreur (`ErreurRegistre::DependanceAbsente`, `DependanceIncompatible`). Une dépendance n'hérite d'aucun droit de l'appelant (ADR-0001 D5).
+État actuel : n'existe pas.
+Essai : dépendance absente, trop ancienne, optionnelle absente (acceptée) ; plan §8.3 n° 10.
+
+**MOD-10 : absence de cycle.**
+Doit : le graphe comprend les dépendances déclarées (obligatoires et optionnelles présentes) et les arêtes de lien (MOD-31) ; il est parcouru en profondeur ; un cycle est refusé avec le chemin trouvé (`ErreurRegistre::Cycle`).
+État actuel : n'existe pas.
+Essai : A→B→A et auto-dépendance ; plan §8.3 n° 10.
+
+**MOD-11 : budgets renseignés.**
+Doit : chaque budget de D7 applicable aux capacités du module est renseigné. Aucune valeur par défaut tant que rien n'est mesuré (Q-06/Q-07). Aucun plafond imposé sur le nombre de modules, d'instances, de bus ou d'abonnés (OWN-07, plan §2.3.1) (`ErreurRegistre::BudgetManquant`).
+État actuel : n'existe pas.
+Essai : module avec `can.lire` sans budget de file : refusé.
+
+**MOD-12 : refus typés.**
+Doit : chaque refus de MOD-03 et de MOD-05 à MOD-11 est une variante de `ErreurRegistre` (13 variantes), jamais une chaîne ni une panique. Le démarrage échoue en entier avant de lancer un module (rien n'est lancé à moitié).
+État actuel : n'existe pas.
+Essai : manifeste invalide ; plan §8.3 n° 14 ; aucun module démarré.
+
+## 4. Cycle de vie
+
+États (plan §2.3, plus `Quarantaine` d'ADR-0001 D7) :
+
+**MOD-13 : huit états.**
+Doit : `Arrete`, `Demarrage`, `EnMarche`, `Degrade`, `EnEchec`, `Relance`, `EnArret`, `Quarantaine`. Un module est toujours dans un seul. La cause d'un `Arrete` (arrêt normal, dépendance non prête, opérateur) est conservée avec l'état.
+État actuel : n'existe pas ; `superviser` ne tient aucun état (A:15-37, ADR-0001 §1.1).
+Essai : à chaque transition, l'état observé change ; état inconnu impossible (énumération fermée).
+
+| De | Vers | Déclencheur | Qui |
+|---|---|---|---|
+| `Arrete` | `Demarrage` | démarrage demandé, dépendances prêtes | opérateur (assemblage) puis superviseur |
+| `Demarrage` | `EnMarche` | `ctx.pret()` | module |
+| `Demarrage` | `EnEchec` | `Err`, panique | superviseur |
+| `Demarrage` | `EnArret` | retour `Ok` avant `pret()` | module |
+| `Demarrage` | `EnArret` | arrêt demandé avant `pret()` | superviseur |
+| `EnMarche` | `Degrade` | `ctx.degrade(raison)` | module |
+| `Degrade` | `EnMarche` | `ctx.retabli()` | module |
+| `EnMarche`, `Degrade` | `EnEchec` | `Err`, panique, battement manqué (MOD-27) | superviseur |
+| `EnMarche`, `Degrade` | `EnArret` | arrêt demandé ; retour `Ok` (MOD-26) | opérateur ou superviseur ; module |
+| `EnArret` | `Arrete` | tâche terminée, ou interrompue après `delai_arret` | superviseur |
+| `EnEchec` | `Relance` | erreur relançable (MOD-24), limite non atteinte | superviseur |
+| `EnEchec` | `Quarantaine` | limite de relances atteinte (B-13) | superviseur |
+| `EnEchec` | `Arrete` | erreur `Permanente` ou `Configuration` : arrêt, cause conservée ; reste ainsi jusqu'à décision de l'opérateur | superviseur |
+| `Relance` | `Demarrage` | attente de relance écoulée (MOD-36) | superviseur |
+| `Relance` | `EnArret` | arrêt demandé pendant l'attente | superviseur |
+| `Quarantaine` | `Arrete` | remise à zéro explicite | opérateur |
+
+Toute transition absente du tableau est illégale et refusée par le superviseur.
+Tout état figure comme source et comme destination : aucun état orphelin (`Quarantaine` n'est
+atteint depuis `EnEchec` et quitté vers `Arrete` ; `EnEchec` est atteint depuis trois états).
+
+**MOD-14 : transitions légales seulement.**
+Doit : seul le déclencheur du tableau peut provoquer une transition ; un module ne peut ni se mettre en `EnEchec` lui-même ni quitter `Quarantaine`.
+État actuel : n'existe pas.
+Essai : essai de toutes les paires (état, état) : seules celles du tableau passent.
+
+**MOD-15 : ordre de démarrage et d'arrêt.**
+Doit : le démarrage suit l'ordre topologique du graphe des dépendances déclarées et des arêtes de lien (MOD-10, MOD-31) ; l'arrêt suit l'ordre inverse. Un module n'est lancé qu'après que ses dépendances obligatoires et les fournisseurs de ses liens ont atteint `EnMarche`.
+État actuel : n'existe pas ; `tokio::join!` lance tout en même temps (A:41).
+Essai : chaîne A→B→C : démarrage C, B, A ; arrêt A, B, C (journal des états).
+
+**MOD-16 : dépendance qui n'est pas prête.**
+Doit : si une dépendance obligatoire n'atteint pas `EnMarche`, ses dépendants restent `Arrete` avec la cause (nom de la dépendance, son état). Ils ne passent jamais par `Demarrage`.
+État actuel : n'existe pas.
+Essai : dépendance en `EnEchec` : dépendants `Arrete`, cause lisible ; plan §8.3 n° 10.
+
+## 5. Point d'entrée et `ModuleContext`
+
+Le point d'entrée est `async fn(ctx: ModuleContext) -> Result<Bilan, ErreurModule>` (bloc du §3).
+Le contexte ne contient que les services ci-dessous. Chaque ligne donne la capacité exigée
+(ADR-0001 D5), l'erreur de refus et le budget consommé (ADR-0001 D7).
+
+| Service | Capacité exigée | Refus | Budget consommé |
+|---|---|---|---|
+| `pret()`, `arret()`, `degrade(raison)`, `retabli()`, `battement()` | aucune : ils n'agissent que sur l'état du module lui-même | sans objet | aucun |
+| `config(cle)` | `config.lire` (sa propre configuration seulement) | `ErreurService::DroitRefuse` | aucun |
+| `can_lire(role, &[Filtre], Politique, capacite)` | `can.lire:<bus>` | `DroitRefuse`, `NonLie` ; capacité de file hors du budget : `BudgetEpuise` | file d'entrée |
+| `can_emettre(role)` | `can.emettre:<bus>` | `DroitRefuse`, `NonLie` | travail en cours (émissions en file) |
+| `lien(role)` | `flux.publier:<lien>` pour `envoyer`, `flux.abonner:<lien>` pour `recevoir` | `DroitRefuse`, `NonLie` | sessions ouvertes, file d'entrée |
+| `stockage(role)` | `stockage.lire:<espace>` ou `stockage.ecrire:<espace>` | `DroitRefuse`, `NonLie` | espace disque, sessions ouvertes |
+| `compteurs()` | aucune : lecture de ses propres compteurs (MOD-34) | sans objet | aucun |
+| `log(...)` | aucune : journal de diagnostic du module, sans contenu de trame | sans objet | aucun |
+
+`ErreurService` (`DroitRefuse`, `NonLie`, `BudgetEpuise`, `Fermee`) est l'erreur typée de refus d'un
+service (ADR-0001 D5). Elle se convertit en `ErreurModule` : `DroitRefuse` et `NonLie` en
+`Configuration`, `BudgetEpuise` en `Ressource`.
+
+**MOD-17 : signature du point d'entrée.**
+Doit : exactement la signature du §3 ; un module qui rend `Ok(Bilan)` s'arrête (MOD-26).
+État actuel : écart, les modules rendent `Result<(), String>` (A:7, A:18, J:285).
+Essai : module d'essai compilé contre la signature ; adaptateur de MOD-38.
+
+**MOD-18 : contrôle à l'obtention de la poignée.**
+Doit : le droit est vérifié quand le module appelle le service, pas à chaque trame (ADR-0001 D5). La poignée porte sa portée (bus, espace, lien). Lire n'implique jamais émettre. Les droits sont figés au démarrage, sans révocation en marche (révoquer = arrêter le module ; report motivé du plan §2.2.1, ADR-0001 D5).
+État actuel : n'existe pas.
+Essai : droits non modifiables après démarrage ; `can_lire` sur un bus sans `can.lire:<bus>` : `DroitRefuse` ; poignée de lecture : aucune méthode d'émission ; plan §8.3 n° 25.
+
+**MOD-19 : aucun service global, aucune découverte.**
+Doit : un module n'obtient rien d'autre que ses poignées : pas d'accès statique à la Fabric, au registre ni à un autre module. Les statiques de `signaler_pertes` (C:107-109) et `TRAMES_PERDUES` (J:17) disparaissent au profit de compteurs par module (ADR-0003 D6).
+État actuel : écart, ces statiques sont partagés par tous les modules (C:107-109, J:17).
+Essai : aucune API publique du runtime ne rend une poignée sans contexte ; revue des statiques du workspace.
+
+**MOD-20 : un refus est compté et tracé.**
+Doit : chaque refus incrémente un compteur du module et laisse un événement sans contenu de trame ni valeur de configuration (ADR-0001 D5).
+État actuel : n'existe pas.
+Essai : refus provoqué : compteur à 1, événement présent, aucun octet de trame dedans.
+
+## 6. Arrêt coopératif
+
+**MOD-21 : `ctx.arret()` et `delai_arret`.**
+Doit : `ctx.arret()` rend un futur qui se termine quand l'arrêt est demandé. Le module a `delai_arret` (manifeste) pour finir et rendre son `Bilan`. Au-delà, la tâche est interrompue et le bilan est marqué forcé (`Bilan { complet: false, resume }` avec la mention « arrêt forcé »).
+État actuel : n'existe pas ; la seule fin est le `Ok(())` du module (A:26).
+Essai : module qui ignore `arret()` : interrompu après `delai_arret`, `Arrete`, bilan forcé ; plan §8.3 n° 9.
+
+**MOD-22 : limite de l'interruption.**
+Doit : l'interruption n'agit qu'à un point d'attente (`.await`). Un module qui boucle sans `.await` ou qui bloque un thread ne s'arrête pas (ADR-0001 D2, cas 4) ; le contrat ne promet pas le contraire.
+État actuel : même limite aujourd'hui (aucune interruption n'existe).
+Essai : documenté ; un module bloquant d'essai démontre la limite sans la cacher.
+
+**MOD-23 : signal d'arrêt.**
+Doit : le signal passe par `tokio::sync` (déjà activé, `Cargo.toml:11`), sans dépendance nouvelle. La capture de Ctrl+C reste dans `app` et appartient à B-06 ; ce contrat ne la définit pas. Elle demandera peut-être la fonctionnalité `signal` de tokio : point ouvert du coordinateur.
+État actuel : n'existe pas ; `main` n'attend aucun signal (A:39-43).
+Essai : B-06 ; ici, `arret()` est déclenché par le harnais (MOD-39).
+
+## 7. Erreurs, bilan et santé
+
+**MOD-24 : classification et relance.**
+Doit : `Transitoire`, `Dependance` et `Ressource` sont relancées (dans la limite de B-13). `Permanente` et `Configuration` passent par `EnEchec` puis `Arrete`, cause conservée, sans relance. Le superviseur lit la variante ; le texte n'est que du diagnostic.
+État actuel : écart, toute erreur est une `String` relancée sans limite (A:27, A:34-35).
+Essai : une erreur de chaque variante : relance pour trois d'entre elles, aucune pour les deux autres.
+
+**MOD-25 : une panique est une relance.**
+Doit : une panique de la fabrique ou du corps est attrapée à la frontière de tâche et comptée comme une relance `Transitoire` (domaine 1, ADR-0001 D1). `panic = "abort"` reste interdit (`readmeIA.md:21`).
+État actuel : acquis, panique devenue erreur de `JoinHandle` (A:25, A:28), tests A:72 et A:78.
+Essai : ces deux tests, conservés après le déplacement du superviseur ; plan §8.3 n° 8, n° 21.
+
+**MOD-26 : `Ok` est un arrêt définitif.**
+Doit : un `Ok(Bilan)` arrête le module sans relance, état `EnArret` puis `Arrete`. Le `Bilan` est conservé dans l'historique.
+État actuel : acquis, `Ok(Ok(())) => break` (A:26).
+Essai : module qui rend `Ok` : un seul appel, pas de relance.
+
+**MOD-27 : battement facultatif.**
+Doit : si `battement_max` est présent, `ctx.battement()` doit être appelé au moins une fois par `battement_max` ; sinon le superviseur compte une défaillance (`Transitoire`) et le module passe en `EnEchec`. Sans `battement_max`, aucun contrôle. Cette détection n'agit qu'à un point d'attente (MOD-22).
+État actuel : n'existe pas.
+Essai : horloge en pause : battement manquant détecté à l'instant exact ; module bien portant : aucun faux positif.
+
+**MOD-28 : le bilan.**
+Doit : `Bilan { complet, resume }` résume la fin d'un module. `complet = false` si des pertes ou une interruption forcée ont eu lieu ; jamais de succès nu après des pertes. Le détail (compteurs, trous, état) reste dans le journal ; son résumé va dans `Bilan` (JRN-22, `docs/JOURNAL_STORAGE_SPEC.md`).
+État actuel : écart, `enregistrer` rend `Ok(())` même après des pertes (J:285, JRN-22).
+Essai : après une perte injectée, le bilan de l'enregistreur est `complet: false`.
+
+## 8. Liens de messages
+
+Un module qui `fournit` un lien ou en consomme un utilise l'API de transport :
+
+```rust
+pub trait PointAcces: Send {
+    fn taille_max(&self) -> usize;
+    fn envoyer(&mut self, message: &[u8], echeance: Duration) -> impl Future<Output = Result<(), ErreurTransport>> + Send;
+    fn recevoir(&mut self, echeance: Duration) -> impl Future<Output = Result<Vec<u8>, ErreurTransport>> + Send;
+}
+pub enum ErreurTransport { Echeance, Ferme, TropGrand, Refus }
+```
+
+**MOD-29 : messages bornés.**
+Doit : seuls des messages bornés passent (pas de flux d'octets) ; l'adresse est fixée quand le module obtient `lien(role)`. `envoyer` refuse un message plus grand que `taille_max()` (`TropGrand`). Chaque attente a une échéance (`Echeance`) : aucune attente sans limite.
+État actuel : n'existe pas.
+Essai : message de `taille_max() + 1` : `TropGrand` ; échéance écoulée avec horloge en pause : `Echeance`.
+
+**MOD-30 : droits des liens.**
+Doit : `flux.publier:<lien>` autorise `envoyer` ; `flux.abonner:<lien>` autorise `recevoir`. Sans aucun des deux droits, `lien(role)` rend `ErreurService::DroitRefuse` ; avec un seul, l'opération non permise rend `ErreurTransport::Refus`. Sans lien lié : `NonLie`.
+État actuel : n'existe pas.
+Essai : poignée sans `flux.publier` : `envoyer` rend `ErreurTransport::Refus` ; sans aucun des deux droits, `lien(role)` rend `ErreurService::DroitRefuse`.
+
+**MOD-31 : fournir un lien.**
+Doit : un pack qui `fournit` un lien le déclare au manifeste ; l'assemblage câble ce lien vers les modules qui le consomment, par un rôle lié. Un lien câblé crée une arête d'ordre du fournisseur vers le consommateur. Les files du lien sont bornées (budget « file d'entrée »). File pleine : refus explicite, jamais d'attente sans borne. Aucun pack n'en tire un autre par code : seule la dépendance déclarée les relie.
+État actuel : n'existe pas.
+Essai : plan §8.3 n° 27 : un pack ajouté sans modifier le runtime ; file pleine : refus compté.
+
+**MOD-32 : lien virtuel de remplacement.**
+Doit : en essai, un lien virtuel remplace le lien réel sans changer le code du module ni l'orchestration. Un passage en virtuel ne prouve rien sur du matériel.
+État actuel : n'existe pas.
+Essai : même scénario sur deux implémentations de `PointAcces` ; plan §8.3 n° 29.
+
+**MOD-33 : aucun type réseau.**
+Doit : le contrat ne contient aucun type de socket, de descripteur ni d'adresse IP, et n'ouvre aucun port (`AGENTS.md` §4, C-03).
+État actuel : acquis, rien de tel dans C, A ni J (aucun usage de `std::net`).
+Essai : recherche de `std::net`, `TcpListener`, `UdpSocket` dans le workspace : aucune occurrence.
+
+## 9. Budgets
+
+**MOD-34 : trois compteurs par budget.**
+Doit : chaque budget (ADR-0001 D7) a une limite déclarée au manifeste et trois compteurs : valeur courante, maximum atteint, refus. `ctx.compteurs()` donne un instantané de ses propres compteurs seulement ; l'instantané complet est réservé à l'assemblage.
+État actuel : n'existe pas ; seuls des statiques globaux de pertes existent (C:107-109, J:17).
+Essai : monter un budget jusqu'à la limite : courant, maximum et refus évoluent ; un module ne voit pas les compteurs d'un autre.
+
+**MOD-35 : comportement à l'épuisement.**
+Doit : comme ADR-0001 D7 : file télémétrie, le plus ancien est perdu, compté et marqué comme trou ; file strict, échec explicite (frein optionnel, voir `docs/CAN_FABRIC_SPEC.md`) ; sessions, travail en cours : nouvelle demande refusée (`BudgetEpuise`), l'existant continue ; relances : quarantaine ; espace disque : écriture refusée. Il n'y a pas de limite dure de mémoire ou de CPU (ADR-0001 D7).
+État actuel : n'existe pas ; la file `canal` perd les plus anciens messages (C:71-74).
+Essai : un essai par ligne du tableau d'ADR-0001 D7 ; plan §8.3 n° 6.
+
+## 10. Superviseur
+
+**MOD-36 : ce qui reste de `superviser`.**
+Doit : l'attente de relance garde le comportement actuel : 100 ms au départ (A:20), doublée à chaque échec (A:35), plafond de 30 s (A:35), remise à 100 ms si le module a tourné plus de 60 s (A:31-33). Ces trois constantes sont celles du code ; toute autre valeur est « à mesurer (Q-06/Q-07) ».
+État actuel : acquis dans `superviser` (A:15-37), tests A:94 (`relance_apres_erreur`), A:145, A:169.
+Essai : les tests existants `attente_repart_a_100ms_apres_une_longue_marche` et `attente_plafonnee_a_30s`, conservés.
+
+**MOD-37 : ce que B-13 ajoute.**
+Doit : états (MOD-13), limite de relances sur une fenêtre, quarantaine (ADR-0001 D7), historique de relances et de santé par module, distinction entre santé du processus et santé du module (plan §2.3). Les valeurs de limite et de fenêtre sont « à mesurer (Q-06/Q-07) ».
+État actuel : écart, relance sans limite (A:15-37, ADR-0001 §1.1).
+Essai : au-delà de la limite : `Quarantaine`, plus de relance automatique ; historique consultable.
+
+**MOD-38 : adaptation des modules actuels.**
+Doit : un module actuel `Result<(), String>` se branche par un adaptateur : `Ok(())` devient `Ok(Bilan)` ; `Err(texte)` devient `ErreurModule::Transitoire(texte)` (comportement actuel : relance, A:27). L'adaptateur appelle `pret()` avant de lancer le module.
+État actuel : écart, A:7, A:18, J:285.
+Essai : `module_exemple` (A:7) inscrit par l'adaptateur se comporte comme avant.
+
+## 11. Harnais et conformité (Q-13)
+
+**MOD-39 : runtime d'essai.**
+Doit : un runtime d'essai (phase D) démarre des modules avec des bus et des liens virtuels, horloge en pause, sans port ni système d'exploitation particulier.
+État actuel : n'existe pas ; les tests utilisent `tokio::test(start_paused = true)` (A:93-94) sans runtime d'essai.
+Essai : le harnais lui-même démarre et arrête un module vide.
+
+**MOD-40 : essais de droits.**
+Doit : pour chaque capacité de D5 : accès déclaré et lié accepté ; accès non déclaré refusé ; accès déclaré mais non lié refusé ; refus compté et tracé (MOD-20).
+État actuel : n'existe pas.
+Essai : plan §8.3 n° 4, n° 25.
+
+**MOD-41 : essais de manifeste invalide.**
+Doit : un essai par variante de `ErreurRegistre` (MOD-03, MOD-05 à MOD-11) ; aucun module ne démarre.
+État actuel : n'existe pas.
+Essai : plan §8.3 n° 10, n° 14.
+
+**MOD-42 : essai d'arrêt sous délai.**
+Doit : l'arrêt est traité dans chaque état où une tâche existe (`Demarrage`, `EnMarche`, `Degrade`, `Relance`). Un module qui répond à `arret()`, un qui l'ignore, un qui panique pendant l'arrêt : état final `Arrete`, dans le délai, bilan correct.
+État actuel : n'existe pas.
+Essai : plan §8.3 n° 9, n° 12.
+
+**MOD-43 : panique contenue.**
+Doit : une panique dans un module ne relance aucun autre module (domaine 1). La limite de D2 est écrite dans l'essai : un abort ou un blocage de thread ne sont pas couverts.
+État actuel : acquis pour la relance (A:72, A:78) ; l'indépendance des autres modules n'a pas d'essai (un seul module, A:41).
+Essai : deux modules ; l'un panique ; l'autre n'est pas relancé ; plan §8.3 n° 8, n° 21.
+
+**MOD-44 : scénarios du plan §8.3.**
+Doit : le harnais couvre les scénarios n° 4 (accès non autorisé), 8 (panique, relance, backoff), 9 (arrêt non répondu), 10 (dépendance absente, cyclique, incompatible, en échec), 12 (annulation à chaque phase), 14 (manifeste invalide), 21 (panique isolée), 25 (accès à un autre module) et 27 (pack ajouté sans modifier le runtime).
+État actuel : n'existe pas.
+Essai : une table scénario → essai du harnais, sans ligne vide.
+
+## 12. Table de couverture
+
+| Exigence du plan | MOD |
+|---|---|
+| §2.2 : identité et version stables | MOD-01, MOD-02 |
+| §2.2 : manifeste et capacités déclarées | MOD-04, MOD-07 |
+| §2.2 : dépendances et compatibilité | MOD-06, MOD-09, MOD-10 |
+| §2.2 : configuration validée | MOD-08 (rôles liés), `config.lire` au §5 ; format de fichier : hors programme (Q-15) |
+| §2.2 : `ModuleContext` avec services autorisés | MOD-17, MOD-18, MOD-19 |
+| §2.2 : phases de cycle de vie explicites | MOD-13, MOD-14, MOD-15 |
+| §2.2 : annulation et arrêt borné | MOD-42, MOD-21, MOD-22, MOD-23 |
+| §2.2 : erreurs structurées et santé | MOD-24, MOD-27, MOD-28 |
+| §2.2 : propriété des ressources et nettoyage | MOD-21 (bilan forcé), MOD-34 ; nettoyage des ressources d'une tâche interrompue : point ouvert §13 |
+| §2.2.1 : identité, version, instance ; portée tenant/espace de travail | MOD-01, MOD-02, MOD-03 ; portée tenant : hors programme (un seul espace) |
+| §2.2.1 : manifeste de capacités, refus par défaut, contrôle aux frontières | MOD-07, MOD-08, MOD-18 |
+| §2.2.1 : services nommés, aucun accès global | MOD-19 |
+| §2.2.1 : lecture n'implique pas écriture | MOD-18 |
+| §2.2.1 : espaces de configuration et de stockage propres | MOD-08, MOD-18 (`stockage(role)`, ADR-0001 D5) |
+| §2.2.1 : portée des abonnements et des sujets | MOD-18, MOD-30 |
+| §2.2.1 : délégation explicite des dépendances | MOD-09 |
+| §2.2.1 : refus auditables sans fuite | MOD-20 |
+| §2.2.1 : révocation en marche | report motivé : MOD-18 (ADR-0001 D5 : révoquer = arrêter) |
+| §2.3 : états et transitions légales | MOD-13, MOD-14 |
+| §2.3 : politique de relance et backoff borné | MOD-36 |
+| §2.3 : observation des paniques | MOD-25 |
+| §2.3 : battements et délais | MOD-27 |
+| §2.3 : classification des défaillances | MOD-24 |
+| §2.3 : limite de relances et quarantaine | MOD-37 |
+| §2.3 : démarrage et arrêt selon les dépendances | MOD-15, MOD-16 |
+| §2.3 : arrêt sûr et escalade de délai | MOD-21 |
+| §2.3 : historique par module | MOD-37 |
+| §2.3 : santé du processus distincte de celle du module | MOD-37 |
+
+## 13. Points ouverts
+
+- Cascade quand une dépendance obligatoire tombe en marche : ses dépendants s'arrêtent-ils
+  (`EnArret` avec cause) ou passent-ils en `Degrade` ? Aujourd'hui MOD-16 ne traite que le démarrage.
+- Réserve d'exécution du superviseur et de l'arrêt (plan §2.2.3) : aucune garantie dans un seul
+  runtime ; à étudier (ADR-0001 §5).
+- Contrôle de D6 (un module n'appelle pas `std::fs`, `std::net`, `rusqlite`) : lints clippy
+  `disallowed_types` et `disallowed_methods`, contrôle des dépendances des crates de modules.
+- Forme exacte de `Budgets`, de `Besoin` et de `Dependance` : fixée en phase D, après mesures.
+- Échéance de `pret()` : le manifeste n'a pas de champ de délai de démarrage ; un module qui ne
+  rend jamais `pret()` reste `Demarrage`. À décider avec B-13.
+- Forme de la poignée de stockage (dossier propre à l'instance) : phase D, avec le journal.
+- Nettoyage des ressources d'un module interrompu : le contrat repose sur `Drop` ; à vérifier avec le journal.
+- Fonctionnalité `signal` de tokio pour Ctrl+C (B-06) : à valider par le coordinateur.

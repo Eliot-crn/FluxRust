@@ -1,6 +1,7 @@
 # ADR-0001 : domaines de panne, niveaux d'exécution, droits et budgets
 
 - Statut : `Accepté` (accord du propriétaire le 21/12/2026, après relecture Fable `MANUAL_FALLBACK`)
+- Précisé par : ADR-0003 D7 pour D8 (accord du propriétaire le 21/12/2026, Q-23).
 - Date : 21/12/2026
 - Niveau d'audit : 3
 - Références plan (`FLUXRUST_MASTER_DEVELOPMENT_v2.2.md`) : §2.2.1, §2.2.2, §2.2.3, §2.3, §2.3.1, §2.5, §2.7

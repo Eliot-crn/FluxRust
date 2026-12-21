@@ -2,8 +2,9 @@
 
 | Champ | Valeur |
 |---|---|
-| Version | 0.1 |
-| Statut | Accepté le 21/12/2026 par le propriétaire, format des tables `sessions` et `trous` compris (relecture Fable `MANUAL_FALLBACK`) |
+| Version | 0.2 |
+| Date | 21/12/2026 |
+| Statut | Accepté le 21/12/2026 par le propriétaire, format des tables `sessions` et `trous` compris (relecture Fable `MANUAL_FALLBACK`) ; v0.2 : renvois de la phase C, cause `non_representable` (Q-21) |
 | Tâche | B-04, niveau d'audit 2 |
 | Périmètre | `crates/journal` : `enregistrer`, `rejouer`, `Journal`, schéma des fichiers du jour |
 | Sources | `docs/SDK_REQUIREMENTS.md` (Q-08, Q-09, Q-11 : font foi), `docs/reports/PHASE_A_BASELINE.md` §3, `readmeIA.md` §5 et §8, plan §2.8 |
@@ -74,7 +75,7 @@ Doit : la file interne est bornée ; aucun tampon sans borne ; capacité configu
 Essai : consommateur lent injecté : la mémoire de la file ne dépasse pas la capacité configurée.
 
 **JRN-09 : strict ne freine pas sur le `broadcast`.**
-Doit : tant que le flux est un `broadcast`, l'émetteur ne peut pas être freiné (C:71-78 : `send` ne bloque jamais, l'abonné lent perd ses plus anciens messages). Sur ce flux, « strict » signifie donc : échec explicite au premier `Lagged`, pas ralentissement de la source. Le frein réel est reporté au contrat de communication (plan §2.6, B-08/B-10).
+Doit : tant que le flux est un `broadcast`, l'émetteur ne peut pas être freiné (C:71-78 : `send` ne bloque jamais, l'abonné lent perd ses plus anciens messages). Sur ce flux, « strict » signifie donc : échec explicite au premier `Lagged`, pas ralentissement de la source. Le report est levé : le frein strict et l'échec explicite sont définis par `docs/CAN_FABRIC_SPEC.md` FAB-09 et FAB-11.
 État : `Lagged` est compté puis sauté (C:94, J:346-348), quel que soit le niveau futur.
 Essai : consommateur lent injecté : en strict, première perte = trou écrit + session `echouee` ; en télémétrie, trou compté et capture poursuivie.
 
@@ -86,6 +87,7 @@ Comportement attendu par niveau :
 | Échec d'écriture | tentatives bornées, puis trou `ecriture_echec`, `echouee`, erreur | pas de nouvelle tentative, trou `ecriture_echec`, suite |
 | Base occupée (`SQLITE_BUSY`) | comme échec d'écriture, cause `base_occupee` | trou `base_occupee`, suite |
 | Disque plein | échec, cause `disque_plein` | trou gardé en mémoire (JRN-11), nouvelle tentative avec attente bornée |
+| Trame CAN FD ou RTR non représentable au format v1 (Q-21) | trou `non_representable`, capture `echouee` à la première, erreur | trou `non_representable` compté, capture poursuivie |
 | Arrêt au délai | reste compté, trou `arret_delai`, bilan incomplet | idem |
 
 ## 4. Trous
@@ -129,7 +131,9 @@ CREATE TABLE trous (
 );
 ```
 
-Causes : `abonne_lent`, `ecriture_echec`, `base_occupee`, `disque_plein`, `panique_ecriture`, `relance`, `arret_delai`, `arret_non_propre`, `corruption`.
+Causes : `abonne_lent`, `ecriture_echec`, `base_occupee`, `disque_plein`, `panique_ecriture`, `relance`, `arret_delai`, `arret_non_propre`, `corruption`, `non_representable`.
+
+`non_representable` : trame CAN FD ou RTR que le format v1 ne peut pas garder fidèlement (Q-21, ADR-0002 §7) ; elle n'est pas écrite dans `trames`, elle est comptée comme perte. La colonne `cause` est du texte : le schéma ne change pas.
 
 `corruption` ne figure qu'au bilan du rejeu (JRN-36) ; elle n'est jamais écrite dans `trous` par le rejeu.
 
@@ -221,8 +225,8 @@ Doit : l'ordre fait foi par `id` dans un fichier, puis par date de fichier ; l'h
 Essai : horodatages décroissants insérés : le rejeu suit l'ordre d'écriture.
 
 **JRN-27 : horodatage = heure de dépilement.**
-Doit : la documentation dit que l'horodatage actuel est l'heure de dépilement, pas de réception, comprimé sous charge. L'horodatage à la source est reporté à l'enveloppe de trame (B-09/B-10).
-État : écart de fond (R3), `maintenant_us()` est appelé à la sortie de `suivant_avec` (J:350). La documentation est corrigée (B-14 : J:59, J:278, `readmeIA.md` §5, `README.md`). L'horodatage à la source reste reporté.
+Doit : la documentation dit que l'horodatage actuel est l'heure de dépilement, pas de réception, comprimé sous charge. L'horodatage à la source est défini par `docs/decisions/ADR-0002-trame-can-fd-et-enveloppe.md` §3 et `docs/CAN_FABRIC_SPEC.md` FAB-16 ; reste à coder.
+État : écart de fond (R3), `maintenant_us()` est appelé à la sortie de `suivant_avec` (J:350). La documentation est corrigée (B-14 : J:59, J:278, `readmeIA.md` §5, `README.md`). L'horodatage à la source reste à coder.
 Essai : contrôle documentaire : J:278 et `readmeIA.md` §5 disent « heure de dépilement » (B-14).
 
 **JRN-28 : le jour ne recule jamais.**
@@ -265,7 +269,7 @@ Doit : écart = max(0, Δ) / facteur, plafonné par `ECART_MAX` ; documenté et 
 Essai : rejeu long à horloge simulée : l'instant d'émission de la trame N ne dérive pas.
 
 **JRN-35 : trous au bilan du rejeu.**
-Doit : les trous lus dans `trous` figurent au bilan du rejeu. Un marqueur dans le flux rejoué est reporté (enveloppe de trame).
+Doit : les trous lus dans `trous` figurent au bilan du rejeu. Un marqueur dans le flux rejoué est reporté (`CAN_FABRIC_SPEC.md` FAB-25) : `Livraison::Perte` ne couvre que l'abonné en direct, pas le flux rejoué.
 État : écart, aucune table `trous` ; `rejouer` ne rend aucun bilan (J:402-407).
 Essai : fichier avec un trou : le bilan du rejeu le liste.
 
@@ -287,7 +291,7 @@ Essai : rejeu d'un dossier en lecture seule dont les fichiers sont hors WAL : au
 ## 12. Schéma
 
 **JRN-39 : version de schéma.**
-Doit : la version est dans `PRAGMA user_version`. v0 = fichiers actuels (table `trames` seule, J:126-134). v1 = v0 + `sessions` + `trous`.
+Doit : la version est dans `PRAGMA user_version`. v0 = fichiers actuels (table `trames` seule, J:126-134). v1 = v0 + `sessions` + `trous`. Colonnes CAN FD et séquence : migration v2 ultérieure, par ADR (Q-17, ADR-0002 §5).
 État : écart (M1), pas de version.
 Essai : fichier neuf : `user_version` = 1 ; fichier actuel : 0.
 
@@ -328,9 +332,9 @@ Chaque défaillance de `PHASE_A_BASELINE.md` §3 est couverte ou reportée avec 
 | P3 | JRN-36 |
 | P4 | JRN-37 |
 | P2 | JRN-34 |
-| P6 | Reporté à ADR-0001 (`docs/decisions/ADR-0001-domaines-de-panne-et-droits.md`, D5) : le journal ne connaît pas l'identité des modules |
+| P6 | Reporté à ADR-0001 (`docs/decisions/ADR-0001-domaines-de-panne-et-droits.md`, D5) : le journal ne connaît pas l'identité des modules ; précisé par ADR-0003 D7 (`can.lire`/`can.emettre`) |
 | M1 | JRN-39, JRN-40, JRN-41 |
-| I1 | Reporté à ADR-0001 (espaces `stockage.*`) et B-08 : droits et espaces de stockage par module |
+| I1 | Reporté à ADR-0001 (espaces `stockage.*`) et B-08 : droits et espaces de stockage par module ; précisé par ADR-0003 D7 |
 | H1 | Reporté : `handshake` n'est pas du stockage ; contrat de communication (plan §2.6, phase C) |
 | H2 | Reporté, même raison que H1 |
 
@@ -358,8 +362,8 @@ Les tests tournent en root sur ce poste (`readmeIA.md` §8) : « permission refu
 - Valeurs : capacité de file (JRN-08), délai de drain (JRN-24), nombre de tentatives (JRN-06), quotas et seuils (JRN-31), rétention (JRN-30) : à mesurer (Q-06/Q-07/Q-09), puis à proposer.
 - Type exact du bilan (JRN-22) : B-08.
 - Signal d'arrêt (JRN-23) : aucune dépendance nouvelle nécessaire, `tokio::sync` suffit pour le transport ; seule la capture de Ctrl+C dans `app` demande la feature `signal` (B-06).
-- Marqueur de trou dans le flux rejoué (JRN-35) : enveloppe de trame, B-09/B-10.
-- Frein réel de la source en strict (JRN-09) : contrat de communication, plan §2.6.
+- Marqueur de trou dans le flux rejoué (JRN-35) : reporté, le rejeu ne peut pas injecter `Livraison::Perte` (`CAN_FABRIC_SPEC.md` FAB-25).
+- Frein strict : levé, voir `CAN_FABRIC_SPEC.md` FAB-09 et FAB-11 ; valeurs de `delai_frein` à mesurer.
 
 ## Hors périmètre
 

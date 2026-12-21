@@ -11,6 +11,12 @@ Ordre de lecture pour un agent :
 Spécifications et décisions :
 - `decisions/ADR-0001-domaines-de-panne-et-droits.md` — domaines de panne, niveaux d'exécution, droits, budgets (tient lieu de `FAULT_ISOLATION_MODEL.md`).
 - `JOURNAL_STORAGE_SPEC.md` — exigences du journal (JRN-01 à JRN-42).
+- `decisions/ADR-0002-trame-can-fd-et-enveloppe.md` — trame CAN classique et FD, enveloppe horodatée à la source.
+- `decisions/ADR-0003-crates-manifeste-et-modules.md` — un seul crate runtime, manifeste en valeur Rust, inscription statique.
+- `MODULE_CONTRACTS.md` — contrat des modules (MOD-01 à MOD-44) : manifeste, cycle de vie, `ModuleContext`, liens, budgets.
+- `CAN_FABRIC_SPEC.md` — bus CAN logiciel et bus virtuel déterministe (FAB-01 à FAB-26).
+- `decisions/ADR-0004-carte-des-protocoles-et-pack-exemple.md` — carte des 7 familles de protocoles, protocole d'exemple Pico (tient lieu de `PROTOCOL_MODULES.md`).
+- `DEMONSTRATOR_AND_BENCHMARKS.md` — démonstrateur SDK et méthode de mesure.
 
 Rapports :
 - `reports/PHASE_A_BASELINE.md` — état de départ vérifié et défaillances du journal.
@@ -18,4 +24,4 @@ Rapports :
 
 Doc humaine : `../README.md`. CI (non exécutée, dépôt local) : `../.github/workflows/ci.yml`.
 
-À créer plus tard : `ARCHITECTURE.md`, `MODULE_CONTRACTS.md` (B-08), `CAN_FABRIC_SPEC.md` (B-10), `PROTOCOL_MODULES.md` (B-11).
+À créer plus tard : `ARCHITECTURE.md`.

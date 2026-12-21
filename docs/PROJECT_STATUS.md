@@ -28,12 +28,13 @@ Mis à jour : 21/12/2026. Branche : `docs/phase-a` (base `c19e65f`).
 | B-06 | Arrêt propre : Ctrl+C, drain borné, checkpoint | D | 2 | B-04 |
 | B-07 | Modèle de domaines de panne et de droits (ADR-0001) — rédigé, relu (`MANUAL_FALLBACK`), corrigé ; accepté par le propriétaire le 21/12/2026 — fait | B | 3 | Q-10, Q-11 |
 | B-14 | — fait, relu (`MANUAL_FALLBACK`). Retirer du README et de `readmeIA.md` les promesses SocketCAN contraires à C-01 ; corriger « heure de réception » (J:278, readmeIA §5). Passages : `README.md`:3, :5 (« parle à des adaptateurs CAN via des pilotes », « isolée » sans domaine), :36, :219, :341, :362-369, :381 ; `readmeIA.md`:6, :66, :86 (numéros du README au 21/12/2026). | B | 0 | — |
-| B-08 | Contrat de module : manifeste, cycle de vie, `ModuleContext` | C | 2 | B-07 |
-| B-09 | `CanFrame` compatible CAN FD (changement de contrat, ADR) | C | 2 | — |
-| B-10 | CAN Fabric + backend virtuel déterministe | C/D | 2 | B-08, B-09, C-01 |
-| B-11 | Carte des couches des 7 protocoles (ADR) | C | 2 | Q-14 |
+| B-08 | Contrat de module (`MODULE_CONTRACTS.md`, ADR-0003) — rédigé, relu (`MANUAL_FALLBACK`), corrigé ; accepté le 21/12/2026 (Q-22) | C | 3 | B-07 |
+| B-09 | `CanFrame` CAN FD et enveloppe (ADR-0002) — rédigé, relu, corrigé ; accepté le 21/12/2026 (Q-24) | C | 2 | — |
+| B-10 | Bus CAN logiciel + bus virtuel déterministe (`CAN_FABRIC_SPEC.md`) — spécifié, relu, corrigé ; accepté le 21/12/2026 (Q-24) ; code en phase D | C/D | 2 | B-08, B-09, C-01 |
+| B-11 | Carte des 7 protocoles et pack d'exemple Pico (ADR-0004) — rédigé, relu, corrigé ; accepté le 21/12/2026 (Q-24) | C | 2 | Q-14 |
 | B-12 | Premier pack de protocole de référence (preuve d'extension) | D | 2 | B-08, B-10, B-11 |
 | B-13 | Superviseur : limite de relances, quarantaine, santé | D | 2 | B-08 |
+| B-15 | Démonstrateur SDK et méthode de mesure (`DEMONSTRATOR_AND_BENCHMARKS.md`) — rédigé, relu, corrigé ; accepté le 21/12/2026 (Q-24) ; campagnes en phase D | C | 0 | — |
 
 ## Phase B — gouvernance et contrats (commencée le 21/12/2026)
 
@@ -44,14 +45,27 @@ Décisions du propriétaire reçues : Q-05 à Q-14 et C-01 à C-05 (`SDK_REQUIRE
 - B-04 : journal optionnel, niveaux strict et télémétrie (Q-08, Q-09).
 - B-02 : `rust-version` passé à 1.85, vérifié avec cargo 1.85 (C-04) — fait.
 
+## Phase C — architecture et contrats (terminée le 21/12/2026)
+
+Décisions Q-15 à Q-24 (`SDK_REQUIREMENTS.md`). Documents : ADR-0002, ADR-0003, ADR-0004, `MODULE_CONTRACTS.md`, `CAN_FABRIC_SPEC.md`, `DEMONSTRATOR_AND_BENCHMARKS.md` ; `JOURNAL_STORAGE_SPEC.md` v0.2. Relecture Fable : `reports/audits/2026-12-21-phase-c.md`.
+
+## Backlog de la phase D (ordre fixé par la direction technique)
+
+1. `CanFrame` FD et enveloppe `TrameBus` (ADR-0002).
+2. Crate `fluxrust-runtime` : registre et manifeste (ADR-0003, `MODULE_CONTRACTS.md`).
+3. Bus CAN logiciel et bus virtuel (`CAN_FABRIC_SPEC.md`).
+4. Superviseur : états, limite de relances, quarantaine (B-13).
+5. Journal porté sur le bus logiciel, format v1, cause `non_representable` (B-05, B-06).
+6. Liens de messages et harnais de conformité.
+7. `packs/modele`, `pico-liaison`, `pico-requete` (B-12).
+8. Campagnes de mesure (B-15).
+9. Guide court du développeur.
+10. Migration v2 du journal pour le CAN FD : par ADR, pas avant l'étape 1.
+
 ## Bloquants
 
-Aucun pour la phase B. Valeurs chiffrées (Q-06, Q-07, Q-09) : à proposer après mesures.
-
-Accords reçus le 21/12/2026 : ADR-0001 accepté ; format du journal (tables `sessions` et `trous`) accepté ; B-14 autorisé (réécriture des passages SocketCAN et de l'horodatage) ; commit local autorisé une fois l'identité git réglée par le propriétaire.
-
-En attente du propriétaire : identité git (`user.name`, `user.email`) dans le dépôt.
+Aucun. Valeurs chiffrées (Q-06, Q-07, Q-09) : à proposer après les campagnes de mesure (B-15).
 
 ## Estimation
 
-Phase B (documents et ADR, sans code de production) : quelques sessions. Phases C/D : pas d'estimation fiable avant les ADR de B-07 et B-08.
+Phase D : pas d'estimation fiable avant la fin de l'étape 3 du backlog (bus CAN logiciel et bus virtuel).
