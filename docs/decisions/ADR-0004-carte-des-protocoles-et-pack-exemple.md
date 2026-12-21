@@ -222,9 +222,15 @@ fournit un lien de messages (`PointAcces`, bloc de `docs/MODULE_CONTRACTS.md`).
   file d'émission bornée de la Fabric, qui refuse en cas de file pleine (`docs/CAN_FABRIC_SPEC.md`).
 - **Taille maximale** : 64 fragments (numéros 0 à 63) × 7 octets de données par trame = **448 octets** par message.
   `taille_max()` renvoie 448. Un message de plus de 448 octets est refusé (`ErreurTransport::TropGrand`). Cette valeur découle du format ci-dessus ; ce n'est pas une mesure de performance.
-- **Identifiants CAN** : valeurs fixes de l'exemple, à fixer à l'implémentation (un par sens).
+- **Identifiants CAN** : `0x600` du côté A vers le côté B, `0x601` du côté B vers le côté A ; identifiants standard 11 bits pris
+  dans la plage `0x600` à `0x60F` réservée à la démonstration (Q-42) ; valeurs d'exemple, sans lien avec un protocole réel.
+  Le côté d'une instance (`Cote::A` ou `Cote::B`) est un réglage du point d'entrée ; le manifeste est le même des deux côtés.
+  `0x602` à `0x60F` restent libres.
 - **Un message à la fois par sens** : pas de multiplexage ; deux messages simultanés dans le même sens ne sont pas pris en charge.
 - Les erreurs du lien sont celles de `ErreurTransport` (`Echeance`, `Ferme`, `TropGrand`, `Refus`).
+- **Entrées non prévues, fixées à l'implémentation (D-08b)** : une trame vide, FD ou distante, ou un début dont le numéro
+  n'est pas 0, abandonne le message en cours. Une trame non finale de moins de 7 octets de données est acceptée. Une perte
+  signalée par le bus (`Livraison::Perte`) abandonne le message ouvert. Un seul abandon est tracé par message cassé.
 
 ### 7.3 Couche application (`pico-requete`)
 
@@ -308,6 +314,11 @@ Cette preuve ne montre aucune interopérabilité avec un ECU ou un appareil rée
 - **Champs descriptifs du manifeste** (famille, couche, édition) : utiles ou non à la validation ; si oui, ADR.
 - **Liaisons d'OBD-II et de KWP2000** : transports admis et éditions retenues, à fixer à l'implémentation.
 - **Opérations qui changent l'état** : D5 ne les distingue pas de l'émission ; à reprendre si un pack réel l'exige.
-- **Identifiants CAN de Pico** : à fixer à l'implémentation, sans collision avec les bus de l'assemblage.
-- **Réassemblage sous perte et duplication** : le bus virtuel peut dupliquer ou réordonner (`docs/CAN_FABRIC_SPEC.md`) ;
-  le comportement de §7.2 les traite comme un abandon, à confirmer par les essais de phase D.
+- **Identifiants CAN de Pico** : point levé en D-08b (`0x600` et `0x601`, §7.2, Q-42).
+- **Réassemblage sous perte et duplication (limites constatées en D-08b, non fermées)** : le bus virtuel peut dupliquer ou
+  réordonner (`docs/CAN_FABRIC_SPEC.md`). Une trame de suite dupliquée ou réordonnée abandonne le message ; un message d'une
+  seule trame dupliqué est remis deux fois ; des pertes à cheval sur deux messages peuvent remettre un message mêlé (début de
+  l'un, fin de l'autre), toujours de 448 octets au plus ; aucun accusé ni retransmission ; un autre émetteur sur le même
+  identifiant peut insérer un message bien formé. Garanti : aucune panique sur une trame quelconque, tampon borné à
+  448 octets, reprise au début suivant. Fermer ces limites (délai de réassemblage, identifiant de message, intégrité)
+  demande un nouvel ADR (§7.4).

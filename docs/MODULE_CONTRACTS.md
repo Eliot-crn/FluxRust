@@ -574,6 +574,21 @@ Les 29 scénarios du plan §8.3 (MOD-44 n'exige que les neuf ci-dessus ; noms ho
 - Preuve d'OWN-04 : le paquet n'a modifié aucun fichier sous `crates/`.
 - Non essayé : B7, et le retrait de `biased` (équivalent à un seul thread).
 
+## Précisions de la phase D (D-08b, `packs/pico-liaison`, niveau 2 et liste d'audit, 21/12/2026)
+
+- Forme d'un pack de transport : un **relais**. Il n'écrit pas de `PointAcces` ; il prend l'extrémité créée par le runtime (`ctx.lien_fourni(nom)` puis `suivant`) et la relie au bus. `TropGrand` et `taille_max()` viennent du lien réglé par l'assemblage.
+- Le pack publie le réglage de son lien (`REGLAGES_LIEN` : 448 octets, capacité 1). L'assemblage le met dans le `LienAssemble` de `<instance>.pico`. À la prise de l'extrémité, une autre `taille_max()` arrête le pack en `Configuration`, sans relance.
+- Exactement un consommateur par instance : zéro ou plusieurs, `Configuration`.
+- Budgets d'un relais à un lien : `sessions` 3 (l'abonnement, le `LiensFournis`, l'extrémité), `file_entree` = capacité de l'abonnement + capacité du lien (64 + 1), `travaux` 1. `can.emettre` ne prend pas de session.
+- Réglages de l'instance (`ReglagesLiaison` : côté, `echeance_trame`, `echeance_remise`, `ecoute`) donnés par l'assemblage, sans valeur par défaut (Q-43). Refusés en `Configuration`, avant toute demande au bus : `ecoute` nulle (la boucle ne rendrait jamais la main), ou une échéance qui n'est pas plus courte que `delai_arret` du manifeste (5 s).
+- Relances : le relais relancé ferme l'extrémité du consommateur (`Ferme`), qui la lâche puis rappelle `ctx.lien(role)`. Un consommateur relancé dépose une nouvelle extrémité, reprise au tour suivant. Un bus en panne termine l'abonnement : le relais rend `Dependance` et sa relance refait l'abonnement.
+- Pendant une émission ou une remise, le bus n'est pas lu : les trames attendent dans la file de 64, puis sont perdues (télémétrie, le bus partagé n'est pas freiné). Si le consommateur ne lit pas, chaque message reçu retient le relais pendant `echeance_remise`, envois compris (D08B-04).
+- Compteurs du pack : dans le `Bilan` seulement (émis, remis, abandons en réception, jetés ou abandonnés), des nombres. `complet` est faux dès un abandon ou un message jeté ; chaque abandon passe par `ctx.log` avec un texte fixe.
+- Limites sous perte et duplication : ADR-0004 §9.2.
+- Liste d'audit : quinze points tenus (registre d'audit, D-08b). Les tests du pack sont dans `src/tests.rs` (codec privé, `#[cfg(test)]`) ; la recherche de motifs porte sur `src/lib.rs`.
+- Preuve d'OWN-04 : le paquet n'a modifié aucun fichier sous `crates/`.
+- Non essayé : reprise de l'extrémité par `ctx.lien` sans relance du consommateur (D08B-08, à couvrir en D-08c) ; lien `GenreLien::Virtuel` ; compteur des messages jetés sans extrémité ou sur `Ferme`.
+
 ## Liste d'audit des packs (Q-35, Q-49)
 
 La frontière des droits est une frontière d'API : un module Rust du même processus peut la contourner. Elle ne vaut que si chaque pack est relu avec cette liste, obligatoire dès `packs/modele` (D-08a). Tout point non tenu est un refus de l'audit, sauf accord écrit du propriétaire.
