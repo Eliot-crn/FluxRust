@@ -8,7 +8,7 @@ Ordre de lecture pour un agent :
 5. `AI_AGENT_PROTOCOL.md` — orchestration, ponytail, audit de repli.
 6. `../FLUXRUST_MASTER_DEVELOPMENT_v2.2.md` — plan directeur (anglais), sections citées par les autres documents.
 
-Spécifications et décisions :
+Spécifications et décisions (les fichier:ligne cités dans les documents des phases A à C valent pour le commit `dc9b177` ; ils dérivent dès que le code change) :
 - `decisions/ADR-0001-domaines-de-panne-et-droits.md` — domaines de panne, niveaux d'exécution, droits, budgets (tient lieu de `FAULT_ISOLATION_MODEL.md`).
 - `JOURNAL_STORAGE_SPEC.md` — exigences du journal (JRN-01 à JRN-42).
 - `decisions/ADR-0002-trame-can-fd-et-enveloppe.md` — trame CAN classique et FD, enveloppe horodatée à la source.
