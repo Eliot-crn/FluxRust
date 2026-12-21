@@ -6,8 +6,4 @@ rust-version.workspace = true
 
 [dependencies]
 tokio.workspace = true
-fluxrust-core.workspace = true
-
-[dev-dependencies]
-# test-util : horloge simulée pour tester les délais du superviseur sans attendre.
-tokio = { workspace = true, features = ["test-util"] }
+fluxrust-runtime.workspace = true

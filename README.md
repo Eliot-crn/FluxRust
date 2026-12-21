@@ -79,7 +79,7 @@ FluxRust/
 
 ## Réglages du superviseur
 
-Dans `crates/app/src/main.rs`, fonction `superviser` :
+Dans `crates/runtime/src/superviseur.rs`, fonction `superviser` :
 
 - délai initial avant relance : `100 ms` ;
 - délai maximal : `30 s` (le délai double à chaque échec) ;
@@ -88,6 +88,8 @@ Dans `crates/app/src/main.rs`, fonction `superviser` :
 Ces valeurs sont en dur dans le code. Les changer demande de modifier le fichier.
 
 ## Ajouter un module
+
+Cette section montre l'ancienne forme `superviser(nom, fabrique)`. Elle se branche maintenant par `adapter` (voir `readmeIA.md` §6) ; la réécriture complète viendra avec le guide du développeur.
 
 1. Créer le crate : `crates/<nom>/` avec son `Cargo.toml` et `src/lib.rs`.
 2. Déclarer le crate dans `members` du `Cargo.toml` racine.
@@ -226,6 +228,8 @@ cargo test --release --test pilote_vcan -- --ignored --test-threads=1
 Le test de panne coupe l'interface avec `sudo` et n'est pas lancé par la commande ci-dessus.
 
 ## Exemple : un petit moniteur de bus
+
+Cette section montre l'ancienne forme `superviser(nom, fabrique)`. Elle se branche maintenant par `adapter` (voir `readmeIA.md` §6) ; la réécriture complète viendra avec le guide du développeur.
 
 Cet exemple construit un logiciel complet avec le dépôt. Un module lit un pilote factice et publie chaque trame sur un flux. Un second module lit le flux et affiche le nombre de trames reçues. Les deux sont supervisés : si l'un tombe, il redémarre sans toucher à l'autre. Le pilote factice est un exemple : le dépôt ne fournit pas de pilote d'interface (voir « Pilotes d'interface CAN »).
 

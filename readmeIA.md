@@ -10,8 +10,8 @@
 | Chemin | Rôle | API clé |
 |---|---|---|
 | `crates/core` (`fluxrust-core`) | Types et contrats partagés, pas de métier | `CanFrame` (Copy, 76 octets sur ce poste, ID 11/29 bits, champs privés ; trois constructeurs validés : `new` classique ≤ 8 octets, `new_fd` longueurs 0 à 8, 12, 16, 20, 24, 32, 48, 64 avec `brs` et `esi`, `new_remote` trame distante `dlc` 0 à 8 ; accesseurs `is_fd`, `brs`, `esi`, `is_remote`, `dlc`), `IdBus` (numéro de bus), `Sens` (Recue/Emise), `TrameBus` (enveloppe bus, séquence, horodatage, sens, trame : remplie par le futur bus logiciel), `Manifeste`, `Version`, `Besoin`, `Dependance`, `Budgets`, `nom_valide`, `DriverError` (Disconnected/Invalid/Timeout), trait `CanDriver` (async open/send/recv/close, futurs `Send`), `canal::<T>(cap)` (broadcast, cap ≥ 1), `suivant(&mut rx)` (saute les pertes, `None` si fermé), `signaler_pertes(n)` (log ≤ 1/s) |
-| `crates/app` (binaire `fluxrust`) | Assemble les modules | `superviser(nom, fabrique)` dans `main.rs` ; `module_exemple` = démo à retirer |
-| `crates/runtime` (`fluxrust-runtime`) | Registre : `verifier(&Assemblage) -> Result<Plan, ErreurRegistre>` ; rien n'est lancé | `Assemblage`, `Inscription`, `Liaison`, `Plan`, `Droit`, `ErreurRegistre`, `API` |
+| `crates/app` (binaire `fluxrust`) | Assemble et appelle le runtime | `main.rs` ; `module_exemple` = démo à retirer |
+| `crates/runtime` (`fluxrust-runtime`) | Registre : `verifier(&Assemblage) -> Result<Plan, ErreurRegistre>` ; rien n'est lancé | `Assemblage`, `Inscription`, `Liaison`, `Plan`, `Droit`, `ErreurRegistre`, `API` ; superviseur d'un module : `superviser(Reglages, PointEntree) -> (Suivi, JoinHandle<Sante>)`, `Reglages`, `Suivi`, `Sante`, `EtatModule` (8 états), `ErreurModule`, `Bilan`, `ModuleContext`, `adapter`, `point_entree` |
 | `crates/journal` | Aide : enregistrer, rejouer, handshake, en SQLite local | voir §5 |
 | `README.md` | Doc humaine (tutoriel) | — |
 
@@ -49,14 +49,13 @@ Avant de committer : fmt + clippy + tests doivent passer.
 - `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::Delai` (seule variante ; la fermeture du flux est impossible, `tx` étant emprunté). Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
 
 ## 6. Recettes
-**Ajouter un module supervisé** (dans `app`) : fonction `async fn(...) -> Result<(), String>`. Dans `main`, la fabrique doit être `Fn() -> Fut + Clone` : capturer des clones (`tx.clone()`, `tx.subscribe()` dans la fabrique), jamais de `Receiver` déjà créé à l'extérieur.
+**Ajouter un module supervisé** (dans `app`) : un `superviser(reglages, entree)` par module, qui rend `(Suivi, JoinHandle<Sante>)`. `entree` est un `PointEntree` : `point_entree(|ctx| async move { ctx.pret(); … Ok(Bilan{..}) })`, ou `adapter(f)` pour l'ancienne signature `async fn() -> Result<(), String>` (`f` doit être `Fn`, capturer des clones : `tx.clone()`, `tx.subscribe()` dans la fonction, jamais de `Receiver` créé à l'extérieur). `Reglages::du_manifeste` tire délai d'arrêt, battement et relances du manifeste.
 ```rust
-tokio::join!(
-    superviser("bus", move || bus::lire_bus(tx.clone())),
-    superviser("ui", move || { let rx = pour_ui.subscribe(); bus::afficher(rx) }),
-);
+let (_suivi, fin_bus) = superviser(reglages_bus, adapter(move || bus::lire_bus(tx.clone())));
+let (_suivi, fin_ui) = superviser(reglages_ui, adapter(move || { let rx = pour_ui.subscribe(); bus::afficher(rx) }));
+let _ = tokio::join!(fin_bus, fin_ui);   // attendre tous les JoinHandle, jamais un seul .await
 ```
-Ajouter chaque module dans **une** `tokio::join!` (jamais `.await` seul : bloque les suivants). `Ok(())` = arrêt définitif (pas de relance) ; `Err` ou panique = relance avec attente 100 ms → ×2 → plafond 30 s ; reset à 100 ms après 60 s de marche.
+`Ok` = arrêt définitif (pas de relance) ; `Err` relançable (`Transitoire`, `Dependance`, `Ressource`) ou panique = relance avec attente 100 ms → ×2 → plafond 30 s ; reset à 100 ms après 60 s de marche. `Permanente` et `Configuration` arrêtent le module. Plus de `relances` échecs dans `fenetre_relances` : `Quarantaine` (plus de relance ; `Suivi::lever_quarantaine`). `Suivi::demander_arret` : arrêt coopératif (`ctx.arret()`), interrompu après `delai_arret` avec un bilan `complet: false`. `abort()` n'agit qu'à un point d'attente : un module qui bloque un thread n'est ni interrompu ni détecté par le battement.
 
 **Enregistrer un flux** :
 ```rust
