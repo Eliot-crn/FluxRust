@@ -101,14 +101,14 @@ fn verifier(r: &ReglagesVirtuels) -> Result<(), ErreurVirtuel> {
 }
 
 /// Hachage FNV-1a 64 bits.
-fn fnv1a(octets: &[u8]) -> u64 {
+pub(crate) fn fnv1a(octets: &[u8]) -> u64 {
     octets.iter().fold(0xcbf2_9ce4_8422_2325, |h, &o| {
         (h ^ u64::from(o)).wrapping_mul(0x0000_0100_0000_01b3)
     })
 }
 
 /// Générateur SplitMix64.
-struct Generateur(u64);
+pub(crate) struct Generateur(pub(crate) u64);
 
 impl Generateur {
     fn prochain(&mut self) -> u64 {
@@ -120,7 +120,7 @@ impl Generateur {
     }
 
     /// Tirage au pour-mille.
-    fn tire(&mut self, taux: u16) -> bool {
+    pub(crate) fn tire(&mut self, taux: u16) -> bool {
         (self.prochain() % 1000) < u64::from(taux)
     }
 }
