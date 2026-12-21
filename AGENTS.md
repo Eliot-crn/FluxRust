@@ -54,7 +54,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo +1.85 check --workspace --locked
 ```
 
-Attendu : 490 tests (0 app, 19 core, 364 runtime, 107 journal).
+Attendu : 516 tests (0 app, 19 core, 365 runtime, 132 journal).
+`cargo run -p fluxrust` ne s'arrête que par Ctrl+C (D-07b3). Contrôle : `timeout --preserve-status -s INT 3 cargo run -p fluxrust --locked` se termine par « arrêt normal », code 0 (sans `--preserve-status`, `timeout` rend 124). La ligne `[rejeu]` varie selon les lancements : ne rien en exiger. Il écrit dans `std::env::temp_dir()/fluxrust-journal` (suit `TMPDIR`).
 Un contrôle non lancé se déclare « NON EXÉCUTÉ » avec la raison, jamais « OK ».
 Le job Windows de `ci.yml` (compilation seulement) n'est pas repris ici : aucun support Windows promis.
 

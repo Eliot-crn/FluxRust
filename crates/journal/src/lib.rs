@@ -2360,7 +2360,7 @@ fn politique_de(niveau: Niveau) -> Politique {
 /// les modules. Une `capacite` au-dessus du budget `file_entree` rend `BudgetEpuise`, relancé jusqu'à
 /// la quarantaine (erreur d'assemblage). Au signal d'arrêt, une panne ou un débordement déjà survenus
 /// sont constatés sans lire la file (ADR-0007 D6), comme dans `enregistrer_bus`. Aucune trame ni aucun
-/// chemin dans un `Bilan`, une erreur ou une trace.
+/// chemin de dossier dans un `Bilan`, une erreur ou une trace (les traces gardent le nom du fichier).
 pub fn module_enregistreur(reglages: ReglagesEnregistreur) -> PointEntree {
     point_entree(move |ctx| async move {
         if !nom_valide(reglages.fichier) {
