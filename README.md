@@ -69,6 +69,7 @@ FluxRust/
 ├── crates/
 │   ├── core/             # types et contrats partagés (CanFrame, DriverError, trait CanDriver)
 │   ├── journal/          # aide : enregistrer, rejouer, handshake (SQLite local)
+│   ├── runtime/          # registre : vérifie un assemblage de modules (rien n'est lancé)
 │   └── app/              # binaire : superviseur qui relance les modules
 └── README.md
 ```

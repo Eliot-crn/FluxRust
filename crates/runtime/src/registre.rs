@@ -1,0 +1,962 @@
+//! Vérification pure d'un assemblage : droits, liaisons, dépendances, ordre de démarrage.
+
+use crate::API;
+use fluxrust_core::{nom_valide, Manifeste, Version};
+use std::collections::HashSet;
+use std::fmt;
+
+/// Liaison d'un rôle du manifeste à une ressource (bus, espace, ou `<instance>.<lien>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Liaison {
+    pub role: &'static str,
+    pub ressource: String,
+}
+
+/// Une instance de module dans l'assemblage. Pas de point d'entrée ici (D-03).
+#[derive(Debug, Clone)]
+pub struct Inscription {
+    pub instance: String,
+    pub manifeste: &'static Manifeste,
+    pub liaisons: Vec<Liaison>,
+}
+
+/// Ce qui existe (bus, espaces de stockage) et ce qu'on veut démarrer.
+#[derive(Debug, Clone, Default)]
+pub struct Assemblage {
+    pub bus: Vec<String>,
+    pub espaces: Vec<String>,
+    pub inscriptions: Vec<Inscription>,
+}
+
+/// Droit accordé : une capacité sur une ressource. Affiché `can.lire:moteur`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Droit {
+    pub capacite: &'static str,
+    pub ressource: String,
+}
+
+impl fmt::Display for Droit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.capacite, self.ressource)
+    }
+}
+
+/// Résultat accepté : `ordre` = indices d'inscriptions (dépendances d'abord), `droits[i]` = droits de l'inscription `i`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub ordre: Vec<usize>,
+    pub droits: Vec<Vec<Droit>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErreurRegistre {
+    IdInvalide {
+        nom: String,
+    },
+    IdDuplique {
+        id: String,
+    },
+    InstanceDupliquee {
+        instance: String,
+    },
+    ApiIncompatible {
+        id: String,
+        api: Version,
+    },
+    CapaciteInconnue {
+        id: String,
+        capacite: String,
+    },
+    Privilegie {
+        id: String,
+        capacite: String,
+    },
+    RoleNonLie {
+        instance: String,
+        role: String,
+    },
+    LiaisonSansBesoin {
+        instance: String,
+        role: String,
+    },
+    DependanceAbsente {
+        id: String,
+        dependance: String,
+    },
+    DependanceIncompatible {
+        id: String,
+        dependance: String,
+    },
+    /// Chemin d'instances, la première répétée à la fin.
+    Cycle(Vec<String>),
+    BudgetManquant {
+        id: String,
+        budget: &'static str,
+    },
+    RessourceExclusive {
+        ressource: String,
+    },
+}
+
+impl fmt::Display for ErreurRegistre {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IdInvalide { nom } => write!(f, "nom invalide : « {nom} »"),
+            Self::IdDuplique { id } => {
+                write!(f, "deux manifestes différents portent l'id « {id} »")
+            }
+            Self::InstanceDupliquee { instance } => {
+                write!(f, "instance « {instance} » déclarée deux fois")
+            }
+            Self::ApiIncompatible { id, api } => write!(
+                f,
+                "le module « {id} » vise l'API {}.{}.{}, incompatible avec le runtime",
+                api.majeur, api.mineur, api.correctif
+            ),
+            Self::CapaciteInconnue { id, capacite } => {
+                write!(
+                    f,
+                    "le module « {id} » demande la capacité inconnue « {capacite} »"
+                )
+            }
+            Self::Privilegie { id, capacite } => {
+                write!(
+                    f,
+                    "le module « {id} » demande le droit privilégié « {capacite} », refusé"
+                )
+            }
+            Self::RoleNonLie { instance, role } => {
+                write!(f, "le rôle « {role} » de l'instance « {instance} » n'est pas lié à une ressource existante")
+            }
+            Self::LiaisonSansBesoin { instance, role } => {
+                write!(
+                    f,
+                    "l'instance « {instance} » lie le rôle « {role} » qu'elle ne déclare pas"
+                )
+            }
+            Self::DependanceAbsente { id, dependance } => {
+                write!(
+                    f,
+                    "le module « {id} » dépend de « {dependance} », absent de l'assemblage"
+                )
+            }
+            Self::DependanceIncompatible { id, dependance } => {
+                write!(
+                    f,
+                    "aucune version de « {dependance} » ne satisfait le module « {id} »"
+                )
+            }
+            Self::Cycle(chemin) => write!(f, "cycle de démarrage : {}", chemin.join(" -> ")),
+            Self::BudgetManquant { id, budget } => {
+                write!(
+                    f,
+                    "le module « {id} » n'a pas renseigné le budget « {budget} »"
+                )
+            }
+            Self::RessourceExclusive { ressource } => {
+                write!(f, "la ressource « {ressource} » a deux écrivains")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ErreurRegistre {}
+
+const CAPACITES: [&str; 7] = [
+    "can.lire",
+    "can.emettre",
+    "flux.abonner",
+    "flux.publier",
+    "stockage.lire",
+    "stockage.ecrire",
+    "config.lire",
+];
+
+fn invalide(nom: &str) -> ErreurRegistre {
+    ErreurRegistre::IdInvalide {
+        nom: nom.to_string(),
+    }
+}
+
+fn budgets_requis(m: &Manifeste) -> Result<(), ErreurRegistre> {
+    let b = &m.budgets;
+    let a = |c: &str| m.besoins.iter().any(|x| x.capacite == c);
+    let lit = a("can.lire") || a("flux.abonner");
+    let ecrit = a("can.emettre") || a("flux.publier");
+    let champs = [
+        ("relances", b.relances == 0),
+        ("fenetre_relances", b.fenetre_relances.is_zero()),
+        ("file_entree", lit && b.file_entree == 0),
+        ("sessions", lit && b.sessions == 0),
+        ("travaux", ecrit && b.travaux == 0),
+        (
+            "disque_octets",
+            a("stockage.ecrire") && b.disque_octets == 0,
+        ),
+    ];
+    match champs.into_iter().find(|(_, manque)| *manque) {
+        Some((budget, _)) => Err(ErreurRegistre::BudgetManquant {
+            id: m.id.to_string(),
+            budget,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Indice de l'instance fournissant le lien `<instance>.<lien>`, si elle existe.
+fn fournisseur(a: &Assemblage, ressource: &str) -> Option<usize> {
+    let (inst, lien) = ressource.split_once('.')?;
+    a.inscriptions
+        .iter()
+        .position(|i| i.instance == inst && i.manifeste.fournit.contains(&lien))
+}
+
+fn ressource_existe(a: &Assemblage, capacite: &str, ressource: &str) -> bool {
+    if capacite.starts_with("can.") {
+        a.bus.iter().any(|b| b == ressource)
+    } else if capacite.starts_with("stockage.") {
+        a.espaces.iter().any(|e| e == ressource)
+    } else {
+        fournisseur(a, ressource).is_some()
+    }
+}
+
+fn roles(a: &Assemblage, ins: &Inscription) -> Result<(), ErreurRegistre> {
+    for (i, l) in ins.liaisons.iter().enumerate() {
+        if ins.liaisons[..i].iter().any(|p| p.role == l.role) {
+            return Err(ErreurRegistre::LiaisonSansBesoin {
+                instance: ins.instance.clone(),
+                role: l.role.to_string(),
+            });
+        }
+    }
+    if let Some(nom) = a.bus.iter().chain(&a.espaces).find(|n| !nom_valide(n)) {
+        return Err(invalide(nom));
+    }
+    let non_lie = |role: &str| ErreurRegistre::RoleNonLie {
+        instance: ins.instance.clone(),
+        role: role.to_string(),
+    };
+    for b in ins
+        .manifeste
+        .besoins
+        .iter()
+        .filter(|b| b.capacite != "config.lire")
+    {
+        let ok = ins
+            .liaisons
+            .iter()
+            .find(|l| l.role == b.role)
+            .is_some_and(|l| ressource_existe(a, b.capacite, &l.ressource));
+        if !ok {
+            return Err(non_lie(b.role));
+        }
+    }
+    for l in &ins.liaisons {
+        let besoin = ins
+            .manifeste
+            .besoins
+            .iter()
+            .any(|b| b.role == l.role && b.capacite != "config.lire");
+        if !besoin {
+            return Err(ErreurRegistre::LiaisonSansBesoin {
+                instance: ins.instance.clone(),
+                role: l.role.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Ressource liée à un besoin déjà validé (nom d'instance pour `config.lire`).
+fn ressource_du_besoin(ins: &Inscription, role: &str, capacite: &str) -> String {
+    if capacite == "config.lire" {
+        return ins.instance.clone();
+    }
+    ins.liaisons
+        .iter()
+        .find(|l| l.role == role)
+        .map(|l| l.ressource.clone())
+        .unwrap_or_default()
+}
+
+fn visiter(
+    i: usize,
+    aretes: &[Vec<usize>],
+    etat: &mut [u8],
+    chemin: &mut Vec<usize>,
+    ordre: &mut Vec<usize>,
+    noms: &[&str],
+) -> Result<(), ErreurRegistre> {
+    etat[i] = 1;
+    chemin.push(i);
+    for &j in &aretes[i] {
+        match etat[j] {
+            1 => {
+                let debut = chemin.iter().position(|&x| x == j).unwrap_or(0);
+                let mut c: Vec<String> = chemin[debut..]
+                    .iter()
+                    .map(|&x| noms[x].to_string())
+                    .collect();
+                c.push(noms[j].to_string());
+                return Err(ErreurRegistre::Cycle(c));
+            }
+            0 => visiter(j, aretes, etat, chemin, ordre, noms)?,
+            _ => {}
+        }
+    }
+    chemin.pop();
+    etat[i] = 2;
+    ordre.push(i);
+    Ok(())
+}
+
+/// Accepte ou refuse un assemblage. Pure : rend la première erreur, toujours la même.
+pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
+    let a = assemblage;
+    let mut instances: HashSet<&str> = HashSet::new();
+    let mut vus: Vec<&Manifeste> = Vec::new();
+    for ins in &a.inscriptions {
+        let m = ins.manifeste;
+        if !nom_valide(&ins.instance) {
+            return Err(invalide(&ins.instance));
+        }
+        if !instances.insert(&ins.instance) {
+            return Err(ErreurRegistre::InstanceDupliquee {
+                instance: ins.instance.clone(),
+            });
+        }
+        if !nom_valide(m.id) {
+            return Err(invalide(m.id));
+        }
+        if let Some(nom) = m.fournit.iter().find(|n| !nom_valide(n)) {
+            return Err(invalide(nom));
+        }
+        if vus.iter().any(|v| v.id == m.id && **v != *m) {
+            return Err(ErreurRegistre::IdDuplique {
+                id: m.id.to_string(),
+            });
+        }
+        vus.push(m);
+        if !API.satisfait(m.api) {
+            return Err(ErreurRegistre::ApiIncompatible {
+                id: m.id.to_string(),
+                api: m.api,
+            });
+        }
+        for b in m.besoins {
+            let (id, capacite) = (m.id.to_string(), b.capacite.to_string());
+            if b.capacite.starts_with("privilegie.") {
+                return Err(ErreurRegistre::Privilegie { id, capacite });
+            }
+            if !CAPACITES.contains(&b.capacite) {
+                return Err(ErreurRegistre::CapaciteInconnue { id, capacite });
+            }
+        }
+        budgets_requis(m)?;
+        roles(a, ins)?;
+    }
+
+    // Un seul écrivain par espace de stockage ; bus et liens se partagent.
+    let mut ecrivains: HashSet<&str> = HashSet::new();
+    for ins in &a.inscriptions {
+        for b in ins
+            .manifeste
+            .besoins
+            .iter()
+            .filter(|b| b.capacite == "stockage.ecrire")
+        {
+            if let Some(l) = ins.liaisons.iter().find(|l| l.role == b.role) {
+                if !ecrivains.insert(&l.ressource) {
+                    return Err(ErreurRegistre::RessourceExclusive {
+                        ressource: l.ressource.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    for ins in &a.inscriptions {
+        let m = ins.manifeste;
+        for d in m.dependances {
+            let mut candidats = a
+                .inscriptions
+                .iter()
+                .filter(|i| i.manifeste.id == d.id)
+                .peekable();
+            let (id, dependance) = (m.id.to_string(), d.id.to_string());
+            if candidats.peek().is_none() {
+                if !d.optionnelle {
+                    return Err(ErreurRegistre::DependanceAbsente { id, dependance });
+                }
+            } else if !candidats.any(|i| i.manifeste.version.satisfait(d.version_min)) {
+                return Err(ErreurRegistre::DependanceIncompatible { id, dependance });
+            }
+        }
+    }
+
+    let aretes: Vec<Vec<usize>> = a
+        .inscriptions
+        .iter()
+        .map(|ins| {
+            let mut v: Vec<usize> = Vec::new();
+            for d in ins.manifeste.dependances {
+                v.extend(
+                    a.inscriptions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, i)| i.manifeste.id == d.id)
+                        .map(|(j, _)| j),
+                );
+            }
+            for b in ins
+                .manifeste
+                .besoins
+                .iter()
+                .filter(|b| b.capacite.starts_with("flux."))
+            {
+                if let Some(l) = ins.liaisons.iter().find(|l| l.role == b.role) {
+                    v.extend(fournisseur(a, &l.ressource));
+                }
+            }
+            v
+        })
+        .collect();
+    let noms: Vec<&str> = a.inscriptions.iter().map(|i| i.instance.as_str()).collect();
+    let mut etat = vec![0u8; noms.len()];
+    let mut ordre = Vec::with_capacity(noms.len());
+    for i in 0..noms.len() {
+        if etat[i] == 0 {
+            visiter(i, &aretes, &mut etat, &mut Vec::new(), &mut ordre, &noms)?;
+        }
+    }
+
+    let droits = a
+        .inscriptions
+        .iter()
+        .map(|ins| {
+            ins.manifeste
+                .besoins
+                .iter()
+                .map(|b| Droit {
+                    capacite: b.capacite,
+                    ressource: ressource_du_besoin(ins, b.role, b.capacite),
+                })
+                .collect()
+        })
+        .collect();
+    Ok(Plan { ordre, droits })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxrust_core::{Besoin, Budgets, Dependance};
+    use std::time::Duration;
+
+    const B: Budgets = Budgets {
+        file_entree: 8,
+        sessions: 2,
+        travaux: 4,
+        relances: 3,
+        fenetre_relances: Duration::from_secs(60),
+        disque_octets: 1 << 20,
+    };
+
+    const fn man(
+        id: &'static str,
+        besoins: &'static [Besoin],
+        dependances: &'static [Dependance],
+        fournit: &'static [&'static str],
+    ) -> Manifeste {
+        Manifeste {
+            id,
+            version: Version::new(1, 2, 0),
+            api: API,
+            besoins,
+            dependances,
+            fournit,
+            budgets: B,
+            delai_arret: Duration::from_secs(1),
+            battement_max: None,
+        }
+    }
+
+    const fn bs(capacite: &'static str, role: &'static str) -> Besoin {
+        Besoin { capacite, role }
+    }
+
+    const fn dep(id: &'static str, min: Version, optionnelle: bool) -> Dependance {
+        Dependance {
+            id,
+            version_min: min,
+            optionnelle,
+        }
+    }
+
+    static CAPTEUR: Manifeste = man("capteur", &[bs("can.emettre", "sortie")], &[], &["trames"]);
+    static ENREG: Manifeste = man(
+        "enreg",
+        &[
+            bs("flux.abonner", "entree"),
+            bs("stockage.ecrire", "disque"),
+            bs("config.lire", "cfg"),
+        ],
+        &[],
+        &[],
+    );
+    static LECTEUR: Manifeste = man("lecteur", &[bs("can.lire", "entree")], &[], &[]);
+    static NU: Manifeste = man("nu", &[], &[], &[]);
+
+    fn sl<T>(v: Vec<T>) -> &'static [T] {
+        Box::leak(v.into_boxed_slice())
+    }
+
+    fn lie(m: Manifeste) -> &'static Manifeste {
+        Box::leak(Box::new(m))
+    }
+
+    fn ins(
+        instance: &str,
+        m: &'static Manifeste,
+        liaisons: &[(&'static str, &str)],
+    ) -> Inscription {
+        Inscription {
+            instance: instance.into(),
+            manifeste: m,
+            liaisons: liaisons
+                .iter()
+                .map(|(r, s)| Liaison {
+                    role: r,
+                    ressource: (*s).into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn asm(inscriptions: Vec<Inscription>) -> Assemblage {
+        Assemblage {
+            bus: vec!["moteur".into(), "bus_2".into()],
+            espaces: vec!["disque1".into(), "disque2".into()],
+            inscriptions,
+        }
+    }
+
+    fn seul(
+        m: &'static Manifeste,
+        liaisons: &[(&'static str, &str)],
+    ) -> Result<Plan, ErreurRegistre> {
+        verifier(&asm(vec![ins("i", m, liaisons)]))
+    }
+
+    #[test]
+    fn assemblage_valide_rend_un_plan() {
+        let a = asm(vec![
+            ins(
+                "enreg",
+                &ENREG,
+                &[("entree", "cap.trames"), ("disque", "disque1")],
+            ),
+            ins("cap", &CAPTEUR, &[("sortie", "moteur")]),
+        ]);
+        let plan = verifier(&a).unwrap();
+        assert_eq!(plan.ordre, vec![1, 0]);
+        let d: Vec<String> = plan.droits[0].iter().map(|d| d.to_string()).collect();
+        assert_eq!(
+            d,
+            [
+                "flux.abonner:cap.trames",
+                "stockage.ecrire:disque1",
+                "config.lire:enreg"
+            ]
+        );
+        assert_eq!(plan.droits[1][0].to_string(), "can.emettre:moteur");
+    }
+
+    #[test]
+    fn refuse_un_id_invalide() {
+        for id in ["", "a/b", "é"] {
+            let m = lie(Manifeste { id, ..NU });
+            assert_eq!(seul(m, &[]), Err(invalide(id)));
+        }
+        assert_eq!(
+            verifier(&asm(vec![ins("a b", &NU, &[])])),
+            Err(invalide("a b"))
+        );
+        let mut a = asm(vec![ins("i", &NU, &[])]);
+        a.bus.push("x.y".into());
+        assert_eq!(verifier(&a), Err(invalide("x.y")));
+    }
+
+    #[test]
+    fn refuse_un_id_duplique() {
+        let autre = lie(Manifeste {
+            version: Version::new(1, 3, 0),
+            ..NU
+        });
+        let a = asm(vec![ins("a", &NU, &[]), ins("b", autre, &[])]);
+        assert_eq!(
+            verifier(&a),
+            Err(ErreurRegistre::IdDuplique { id: "nu".into() })
+        );
+    }
+
+    #[test]
+    fn accepte_deux_instances_du_meme_manifeste() {
+        let a = asm(vec![ins("a", &NU, &[]), ins("b", &NU, &[])]);
+        assert!(verifier(&a).is_ok());
+    }
+
+    #[test]
+    fn refuse_une_instance_dupliquee() {
+        let a = asm(vec![ins("a", &NU, &[]), ins("a", &NU, &[])]);
+        assert_eq!(
+            verifier(&a),
+            Err(ErreurRegistre::InstanceDupliquee {
+                instance: "a".into()
+            })
+        );
+    }
+
+    #[test]
+    fn refuse_une_api_incompatible() {
+        let haut = lie(Manifeste {
+            api: Version::new(0, 1, 1),
+            ..NU
+        });
+        assert!(matches!(
+            seul(haut, &[]),
+            Err(ErreurRegistre::ApiIncompatible { .. })
+        ));
+        let m = lie(Manifeste {
+            api: Version::new(0, 2, 0),
+            ..NU
+        });
+        assert_eq!(
+            seul(m, &[]),
+            Err(ErreurRegistre::ApiIncompatible {
+                id: "nu".into(),
+                api: Version::new(0, 2, 0)
+            })
+        );
+    }
+
+    #[test]
+    fn refuse_une_capacite_inconnue() {
+        for c in ["can.ecrire", "can.*"] {
+            let m = lie(Manifeste {
+                besoins: sl(vec![bs(c, "r")]),
+                ..NU
+            });
+            assert_eq!(
+                seul(m, &[]),
+                Err(ErreurRegistre::CapaciteInconnue {
+                    id: "nu".into(),
+                    capacite: c.into()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_une_capacite_privilegiee() {
+        let m = lie(Manifeste {
+            besoins: sl(vec![bs("privilegie.reseau", "r")]),
+            ..NU
+        });
+        assert_eq!(
+            seul(m, &[]),
+            Err(ErreurRegistre::Privilegie {
+                id: "nu".into(),
+                capacite: "privilegie.reseau".into()
+            })
+        );
+    }
+
+    #[test]
+    fn refuse_un_budget_manquant() {
+        let cas: [(&'static [Besoin], Budgets, &str); 6] = [
+            (&[], Budgets { relances: 0, ..B }, "relances"),
+            (
+                &[],
+                Budgets {
+                    fenetre_relances: Duration::ZERO,
+                    ..B
+                },
+                "fenetre_relances",
+            ),
+            (
+                sl(vec![bs("can.lire", "e")]),
+                Budgets {
+                    file_entree: 0,
+                    ..B
+                },
+                "file_entree",
+            ),
+            (
+                sl(vec![bs("flux.abonner", "e")]),
+                Budgets { sessions: 0, ..B },
+                "sessions",
+            ),
+            (
+                sl(vec![bs("can.emettre", "e")]),
+                Budgets { travaux: 0, ..B },
+                "travaux",
+            ),
+            (
+                sl(vec![bs("stockage.ecrire", "e")]),
+                Budgets {
+                    disque_octets: 0,
+                    ..B
+                },
+                "disque_octets",
+            ),
+        ];
+        for (besoins, budgets, champ) in cas {
+            let m = lie(Manifeste {
+                besoins,
+                budgets,
+                ..NU
+            });
+            assert_eq!(
+                seul(m, &[]),
+                Err(ErreurRegistre::BudgetManquant {
+                    id: "nu".into(),
+                    budget: champ
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_un_role_non_lie() {
+        let non_lie = Err(ErreurRegistre::RoleNonLie {
+            instance: "i".into(),
+            role: "entree".into(),
+        });
+        assert_eq!(seul(&LECTEUR, &[]), non_lie);
+        assert_eq!(seul(&LECTEUR, &[("entree", "absent")]), non_lie);
+        let a = asm(vec![
+            ins("cap", &CAPTEUR, &[("sortie", "moteur")]),
+            ins(
+                "i",
+                &ENREG,
+                &[("entree", "cap.autre"), ("disque", "disque1")],
+            ),
+        ]);
+        assert_eq!(
+            verifier(&a),
+            Err(ErreurRegistre::RoleNonLie {
+                instance: "i".into(),
+                role: "entree".into()
+            })
+        );
+    }
+
+    #[test]
+    fn refuse_deux_liaisons_pour_un_role() {
+        let m = lie(Manifeste {
+            besoins: sl(vec![bs("can.lire", "bus")]),
+            ..LECTEUR
+        });
+        let a = asm(vec![ins("i", m, &[("bus", "moteur"), ("bus", "bus_2")])]);
+        assert_eq!(
+            verifier(&a),
+            Err(ErreurRegistre::LiaisonSansBesoin {
+                instance: "i".into(),
+                role: "bus".into()
+            })
+        );
+    }
+
+    #[test]
+    fn refuse_un_lien_fourni_au_nom_invalide() {
+        let m = lie(Manifeste {
+            fournit: &["a.b"],
+            ..NU
+        });
+        assert_eq!(seul(m, &[]), Err(invalide("a.b")));
+    }
+
+    #[test]
+    fn refuse_une_liaison_sans_besoin() {
+        assert_eq!(
+            seul(&NU, &[("zzz", "moteur")]),
+            Err(ErreurRegistre::LiaisonSansBesoin {
+                instance: "i".into(),
+                role: "zzz".into()
+            })
+        );
+    }
+
+    #[test]
+    fn refuse_deux_ecrivains_sur_un_espace() {
+        let lien = [("entree", "cap.trames"), ("disque", "disque1")];
+        let cap = ins("cap", &CAPTEUR, &[("sortie", "moteur")]);
+        let deux = |d2: &'static str| {
+            let mut l2 = lien;
+            l2[1].1 = d2;
+            asm(vec![
+                cap.clone(),
+                ins("e1", &ENREG, &lien),
+                ins("e2", &ENREG, &l2),
+            ])
+        };
+        assert_eq!(
+            verifier(&deux("disque1")),
+            Err(ErreurRegistre::RessourceExclusive {
+                ressource: "disque1".into()
+            })
+        );
+        assert!(verifier(&deux("disque2")).is_ok());
+        let a = asm(vec![
+            ins("c1", &CAPTEUR, &[("sortie", "moteur")]),
+            ins("c2", &CAPTEUR, &[("sortie", "moteur")]),
+        ]);
+        assert!(verifier(&a).is_ok());
+    }
+
+    #[test]
+    fn refuse_une_dependance_absente() {
+        let v = Version::new(1, 0, 0);
+        let obl = lie(Manifeste {
+            dependances: sl(vec![dep("x", v, false)]),
+            ..NU
+        });
+        assert_eq!(
+            seul(obl, &[]),
+            Err(ErreurRegistre::DependanceAbsente {
+                id: "nu".into(),
+                dependance: "x".into()
+            })
+        );
+        let opt = lie(Manifeste {
+            dependances: sl(vec![dep("x", v, true)]),
+            ..NU
+        });
+        assert!(seul(opt, &[]).is_ok());
+    }
+
+    #[test]
+    fn refuse_une_dependance_incompatible() {
+        let m = lie(Manifeste {
+            id: "a",
+            dependances: sl(vec![dep("nu", Version::new(1, 5, 0), false)]),
+            ..NU
+        });
+        let a = asm(vec![ins("a", m, &[]), ins("nu", &NU, &[])]);
+        assert_eq!(
+            verifier(&a),
+            Err(ErreurRegistre::DependanceIncompatible {
+                id: "a".into(),
+                dependance: "nu".into()
+            })
+        );
+    }
+
+    fn cycle(noms: &[&str]) -> ErreurRegistre {
+        ErreurRegistre::Cycle(noms.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn refuse_un_cycle_de_dependances() {
+        let v = Version::new(1, 0, 0);
+        let a = lie(Manifeste {
+            id: "a",
+            dependances: sl(vec![dep("b", v, false)]),
+            ..NU
+        });
+        let b = lie(Manifeste {
+            id: "b",
+            dependances: sl(vec![dep("a", v, false)]),
+            ..NU
+        });
+        assert_eq!(
+            verifier(&asm(vec![ins("a", a, &[]), ins("b", b, &[])])),
+            Err(cycle(&["a", "b", "a"]))
+        );
+        let s = lie(Manifeste {
+            id: "s",
+            dependances: sl(vec![dep("s", v, false)]),
+            ..NU
+        });
+        assert_eq!(
+            verifier(&asm(vec![ins("s", s, &[])])),
+            Err(cycle(&["s", "s"]))
+        );
+    }
+
+    #[test]
+    fn refuse_un_cycle_de_liens() {
+        let m = lie(Manifeste {
+            besoins: sl(vec![bs("flux.abonner", "e")]),
+            fournit: &["out"],
+            ..NU
+        });
+        let a = asm(vec![
+            ins("x", m, &[("e", "y.out")]),
+            ins("y", m, &[("e", "x.out")]),
+        ]);
+        assert_eq!(verifier(&a), Err(cycle(&["x", "y", "x"])));
+    }
+
+    #[test]
+    fn ordre_met_les_dependances_d_abord() {
+        let v = Version::new(1, 0, 0);
+        let a = lie(Manifeste {
+            id: "a",
+            dependances: sl(vec![dep("b", v, false)]),
+            ..NU
+        });
+        let b = lie(Manifeste {
+            id: "b",
+            dependances: sl(vec![dep("c", v, false)]),
+            ..NU
+        });
+        let c = lie(Manifeste { id: "c", ..NU });
+        let plan = verifier(&asm(vec![
+            ins("a", a, &[]),
+            ins("b", b, &[]),
+            ins("c", c, &[]),
+        ]))
+        .unwrap();
+        assert_eq!(plan.ordre, vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn ordre_met_le_fournisseur_de_lien_d_abord() {
+        let a = asm(vec![
+            ins(
+                "l",
+                &ENREG,
+                &[("entree", "cap.trames"), ("disque", "disque1")],
+            ),
+            ins("cap", &CAPTEUR, &[("sortie", "bus_2")]),
+        ]);
+        assert_eq!(verifier(&a).unwrap().ordre, vec![1, 0]);
+    }
+
+    #[test]
+    fn config_lire_n_a_pas_de_liaison() {
+        let m = lie(Manifeste {
+            besoins: sl(vec![bs("config.lire", "cfg")]),
+            ..NU
+        });
+        let plan = seul(m, &[]).unwrap();
+        assert_eq!(plan.droits[0][0].to_string(), "config.lire:i");
+        // Une liaison sur ce rôle n'a pas de sens.
+        assert!(matches!(
+            seul(m, &[("cfg", "moteur")]),
+            Err(ErreurRegistre::LiaisonSansBesoin { .. })
+        ));
+    }
+
+    #[test]
+    fn verifier_est_deterministe() {
+        // Deux erreurs possibles : id invalide (instance 1) et rôle non lié (instance 2).
+        let a = asm(vec![ins("a/b", &NU, &[]), ins("l", &LECTEUR, &[])]);
+        let (x, y) = (verifier(&a), verifier(&a));
+        assert_eq!(x, y);
+        assert_eq!(x, Err(invalide("a/b")));
+    }
+}

@@ -1,5 +1,7 @@
 //! Types et contrats partagés. Aucun module métier ni pilote n'est ici.
 
+mod manifeste;
+pub use manifeste::*;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::sync::broadcast;

@@ -9,8 +9,9 @@
 ## 2. Carte du dépôt
 | Chemin | Rôle | API clé |
 |---|---|---|
-| `crates/core` (`fluxrust-core`) | Types et contrats partagés, pas de métier | `CanFrame` (Copy, 76 octets sur ce poste, ID 11/29 bits, champs privés ; trois constructeurs validés : `new` classique ≤ 8 octets, `new_fd` longueurs 0 à 8, 12, 16, 20, 24, 32, 48, 64 avec `brs` et `esi`, `new_remote` trame distante `dlc` 0 à 8 ; accesseurs `is_fd`, `brs`, `esi`, `is_remote`, `dlc`), `IdBus` (numéro de bus), `Sens` (Recue/Emise), `TrameBus` (enveloppe bus, séquence, horodatage, sens, trame : remplie par le futur bus logiciel), `DriverError` (Disconnected/Invalid/Timeout), trait `CanDriver` (async open/send/recv/close, futurs `Send`), `canal::<T>(cap)` (broadcast, cap ≥ 1), `suivant(&mut rx)` (saute les pertes, `None` si fermé), `signaler_pertes(n)` (log ≤ 1/s) |
+| `crates/core` (`fluxrust-core`) | Types et contrats partagés, pas de métier | `CanFrame` (Copy, 76 octets sur ce poste, ID 11/29 bits, champs privés ; trois constructeurs validés : `new` classique ≤ 8 octets, `new_fd` longueurs 0 à 8, 12, 16, 20, 24, 32, 48, 64 avec `brs` et `esi`, `new_remote` trame distante `dlc` 0 à 8 ; accesseurs `is_fd`, `brs`, `esi`, `is_remote`, `dlc`), `IdBus` (numéro de bus), `Sens` (Recue/Emise), `TrameBus` (enveloppe bus, séquence, horodatage, sens, trame : remplie par le futur bus logiciel), `Manifeste`, `Version`, `Besoin`, `Dependance`, `Budgets`, `nom_valide`, `DriverError` (Disconnected/Invalid/Timeout), trait `CanDriver` (async open/send/recv/close, futurs `Send`), `canal::<T>(cap)` (broadcast, cap ≥ 1), `suivant(&mut rx)` (saute les pertes, `None` si fermé), `signaler_pertes(n)` (log ≤ 1/s) |
 | `crates/app` (binaire `fluxrust`) | Assemble les modules | `superviser(nom, fabrique)` dans `main.rs` ; `module_exemple` = démo à retirer |
+| `crates/runtime` (`fluxrust-runtime`) | Registre : `verifier(&Assemblage) -> Result<Plan, ErreurRegistre>` ; rien n'est lancé | `Assemblage`, `Inscription`, `Liaison`, `Plan`, `Droit`, `ErreurRegistre`, `API` |
 | `crates/journal` | Aide : enregistrer, rejouer, handshake, en SQLite local | voir §5 |
 | `README.md` | Doc humaine (tutoriel) | — |
 
