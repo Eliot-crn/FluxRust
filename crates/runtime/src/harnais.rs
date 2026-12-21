@@ -26,6 +26,10 @@ use tokio::time::{sleep, timeout};
 /// le module n'est pas lancé, et l'ouvrir davantage coûterait un changement d'`orchestre.rs`.
 const PAS: Duration = Duration::from_millis(1);
 
+/// Plafond de la limite de `Banc::attendre` (constante de structure, pas une cible). Sans lui, une
+/// limite que l'horloge de tokio ne sait pas dater (`Duration::MAX`) ne tombe jamais, même en pause.
+const LIMITE_MAX: Duration = Duration::from_secs(3600);
+
 /// Un bus du banc : un réseau virtuel et le bus logiciel posé dessus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusEssai {
@@ -190,6 +194,8 @@ impl Banc {
 
     /// Vrai si le module est dans `etat` avant `limite`. Voit l'état courant : un état traversé
     /// brièvement se lit dans `suivi(..).sante().historique`.
+    /// `limite` est ramenée à une heure simulée au plus. Tant que le module n'est pas lancé (instance
+    /// inconnue, module écarté), l'attente sonde une fois par milliseconde simulée : garder la limite courte.
     pub async fn attendre(&self, instance: &str, etat: EtatModule, limite: Duration) -> bool {
         let boucle = async {
             loop {
@@ -199,10 +205,12 @@ impl Banc {
                 sleep(PAS).await;
             }
         };
-        timeout(limite, boucle).await.unwrap_or(false)
+        timeout(limite.min(LIMITE_MAX), boucle)
+            .await
+            .unwrap_or(false)
     }
 
-    /// Arrête les modules (ordre inverse du plan), puis les bus. Rend l'état final.
+    /// Arrête les modules (ordre inverse du lancement), puis les bus. Rend l'état final.
     /// Dure au pire la somme des `delai_arret` des modules, en temps simulé.
     pub async fn demonter(self) -> RapportBanc {
         let Banc {
@@ -259,7 +267,8 @@ pub struct RapportModule {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RapportBanc {
-    /// Dans l'ordre du plan. Compteurs lus après l'arrêt.
+    /// Dans l'ordre de lancement de l'orchestre (un prérequis avant ses dépendants), qui n'est pas
+    /// toujours celui de `PlanEssai::modules`. Compteurs lus après l'arrêt.
     pub modules: Vec<RapportModule>,
     /// Lus après l'arrêt des modules, avant celui des bus.
     pub bus: Vec<(String, Instantane)>,
@@ -273,8 +282,9 @@ impl RapportBanc {
     }
 }
 
-/// Ce qui sépare un module d'un passage nominal : lancé une fois, passé en marche, arrêté sur
-/// demande avec un bilan complet, sans refus, budgets rendus.
+/// Ce qui sépare un module d'un passage nominal : lancé une fois, passé en marche, arrêté avec un
+/// bilan complet, sans refus, budgets rendus. Non contrôlés : un module qui finit de lui-même avant
+/// l'arrêt demandé (`Sante::raison` vaut « fin normale »), un passage par `Degrade`, une tâche détachée.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ecart {
     Inconnu,
@@ -1511,9 +1521,12 @@ mod tests {
                 tx.send("p").await.ok();
                 ctx.pret();
                 let mut fournis = ctx.lien_fourni("sortie")?;
-                let (_, mut lien) = fournis
-                    .suivant(10 * SEC)
-                    .await?
+                // Sans consommateur, il attend l'arrêt : le même point d'entrée sert aux deux plans.
+                let suivant = tokio::select! {
+                    _ = ctx.arret() => return Ok(complet()),
+                    s = fournis.suivant(10 * SEC) => s?,
+                };
+                let (_, mut lien) = suivant
                     .ok_or_else(|| ErreurModule::Permanente("aucun consommateur".to_string()))?;
                 let m = lien.recevoir(10 * SEC).await.map_err(de_transport)?;
                 lien.envoyer(&m, 10 * SEC).await.map_err(de_transport)?;
@@ -1538,18 +1551,14 @@ mod tests {
             ..base("mp")
         });
         // Un module seul : le plan de départ.
-        let mut p = plan(&[], vec![module_essai("p", m_p, &[], fournisseur)]);
-        let seul = monter(PlanEssai {
-            bus: vec![],
-            espaces: vec![],
-            liens: vec![],
-            modules: vec![module_essai("p", m_p, &[], sage())],
-        })
-        .await;
+        let depart = || plan(&[], vec![module_essai("p", m_p, &[], fournisseur.clone())]);
+        let seul = monter(depart()).await;
         assert!(seul.attendre("p", EnMarche, SEC).await);
+        assert_eq!(recu(&mut ordre).await, "p");
         let r = seul.demonter().await;
         assert!(ecarts_de_conformite(&r, "p").is_empty());
         // Le même plan, plus deux lignes : un `ModuleALancer` et son `LienAssemble`.
+        let mut p = depart();
         p.modules.push(module_essai(
             "c",
             man(Manifeste {
@@ -1816,5 +1825,136 @@ mod tests {
                 "ligne en double : {n} {nom}"
             );
         }
+    }
+
+    // ---- Tests de relecture (D-06b) ----
+
+    fn taches_vivantes() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    /// `monter` en erreur arrête la `Fabric` déjà montée : aucune tâche ne reste, sans même rendre
+    /// la main. Lâcher la `Fabric` sans `arreter` laisserait ses tâches de bus en vie jusqu'à leur tour.
+    #[tokio::test(start_paused = true)]
+    async fn att_monter_en_erreur_ne_laisse_aucune_tache() {
+        assert_eq!(taches_vivantes(), 0);
+        // Bus en double, puis réseau refusé : le premier bus est déjà monté.
+        let doublon = plan(&["a", "a"], vec![]);
+        assert!(matches!(
+            Banc::monter(doublon).await.err(),
+            Some(ErreurBanc::Bus(_))
+        ));
+        assert_eq!(taches_vivantes(), 0, "bus en double");
+        let mut vide = plan(&["a", "b"], vec![]);
+        vide.bus[1].reglages = ReglagesVirtuels::neutres(0, false);
+        assert!(matches!(
+            Banc::monter(vide).await.err(),
+            Some(ErreurBanc::Reseau(_))
+        ));
+        assert_eq!(taches_vivantes(), 0, "réseau refusé");
+        // Assemblage refusé : deux bus montés.
+        let refuse = plan(
+            &["a", "b"],
+            vec![module_essai("a.b", man(base("m")), &[], sage())],
+        );
+        assert!(matches!(
+            Banc::monter(refuse).await.err(),
+            Some(ErreurBanc::Assemblage(_))
+        ));
+        assert_eq!(taches_vivantes(), 0, "assemblage refusé");
+        // Témoin : un banc monté a des tâches, et `demonter` n'en laisse aucune.
+        let banc = monter(plan(
+            &["a"],
+            vec![module_essai("m", man(base("m")), &[], sage())],
+        ))
+        .await;
+        assert!(banc.attendre("m", EnMarche, SEC).await);
+        assert!(taches_vivantes() > 0);
+        assert!(banc.demonter().await.fabric_arretee);
+        assert_eq!(taches_vivantes(), 0, "après demonter");
+    }
+
+    /// `attendre` rend `false` à la limite : état jamais atteint, instance inconnue, limite nulle,
+    /// limite que l'horloge ne sait pas dater. Un plan vide se monte et se démonte.
+    #[tokio::test(start_paused = true)]
+    async fn att_attendre_rend_faux_a_la_limite() {
+        let banc = monter(plan(&[], vec![])).await;
+        assert!(banc.etats().is_empty() && banc.pair("x").is_none());
+        assert!(banc.instantane("x").is_none() && banc.reseau("x").is_none());
+        let r = banc.demonter().await;
+        assert!(r.modules.is_empty() && r.bus.is_empty() && r.fabric_arretee);
+        assert_eq!(ecarts_de_conformite(&r, "m"), [Ecart::Inconnu]);
+
+        let banc = monter(plan(
+            &[],
+            vec![module_essai("m", man(base("m")), &[], sage())],
+        ))
+        .await;
+        assert!(banc.attendre("m", EnMarche, SEC).await);
+        assert!(banc.attendre("m", EnMarche, Duration::ZERO).await);
+        assert!(!banc.attendre("m", Quarantaine, Duration::ZERO).await);
+        let debut = Instant::now();
+        assert!(!banc.attendre("m", Quarantaine, SEC).await);
+        assert!(!banc.attendre("inconnu", EnMarche, SEC).await);
+        assert!(proche(debut.elapsed(), 2 * SEC));
+        // Sans plafond, cet appel ne rend jamais, même en pause.
+        let debut = Instant::now();
+        assert!(!banc.attendre("m", Quarantaine, Duration::MAX).await);
+        assert!(proche(debut.elapsed(), LIMITE_MAX));
+        assert!(ecarts_de_conformite(&banc.demonter().await, "m").is_empty());
+    }
+
+    /// Le rapport suit l'ordre de lancement, pas celui de `PlanEssai::modules`.
+    #[tokio::test(start_paused = true)]
+    async fn att_rapport_dans_l_ordre_de_lancement() {
+        const DEP_B: &[Dependance] = &[Dependance {
+            id: "mb",
+            version_min: Version::new(1, 0, 0),
+            optionnelle: false,
+        }];
+        let ma = man(Manifeste {
+            dependances: DEP_B,
+            ..base("ma")
+        });
+        let banc = monter(plan(
+            &[],
+            vec![
+                module_essai("a", ma, &[], sage()),
+                module_essai("b", man(base("mb")), &[], sage()),
+            ],
+        ))
+        .await;
+        assert!(banc.attendre("a", EnMarche, SEC).await);
+        let r = banc.demonter().await;
+        let noms: Vec<&str> = r.modules.iter().map(|m| m.etat.instance.as_str()).collect();
+        assert_eq!(noms, ["b", "a"]);
+        assert!(ecarts_de_conformite(&r, "a").is_empty());
+        assert!(ecarts_de_conformite(&r, "b").is_empty());
+    }
+
+    /// Ce que `ecarts_de_conformite` ne voit pas, écrit pour qu'un changement se voie : un module
+    /// qui finit de lui-même, et un rapport écrit à la main sans santé ni raison.
+    #[tokio::test(start_paused = true)]
+    async fn att_limites_du_controle_de_conformite() {
+        let pressee = point_entree(|ctx| async move {
+            ctx.pret();
+            Ok(complet())
+        });
+        let banc = monter(plan(
+            &[],
+            vec![module_essai("m", man(base("m")), &[], pressee)],
+        ))
+        .await;
+        assert!(banc.attendre("m", Arrete, SEC).await);
+        let r = banc.demonter().await;
+        let sante = r.module("m").unwrap().etat.sante.clone().unwrap();
+        assert_eq!(sante.raison.as_deref(), Some("fin normale"));
+        assert!(ecarts_de_conformite(&r, "m").is_empty());
+
+        let mut m = nominal("m");
+        m.etat.sante = None;
+        assert_eq!(ecarts_de(m), [Ecart::NonLance(String::new())]);
     }
 }
