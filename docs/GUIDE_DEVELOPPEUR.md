@@ -70,7 +70,7 @@ Règles à retenir :
 - `delai_arret` et `battement_max` ne dépassent pas 60 s ; pour un battement plus lent, `battement_max: None` (Q-40) ;
 - `delai_demarrage` est obligatoire et non nul (Q-46) : c'est la durée entre le lancement et `ctx.pret()` ;
 - un pack sans stockage ni émission met `disque_octets` et `travaux` à 0, comme le modèle.
-Contrôle : `cargo check --offline -p fluxrust-pack-<nom>` compile (voir le pas 6 pour le verrou) ; un manifeste incomplet ne compile pas (MOD-04).
+Contrôle : `cargo check --offline -p fluxrust-pack-<nom>` compile ; un manifeste incomplet ne compile pas (MOD-04). Cette commande et celle du pas 5 ne marchent qu'une fois le paquet inscrit (pas 6) : avant, `cargo` répond « did not match any packages ». Pour compiler à chaque pas, fais le pas 6 dès maintenant.
 
 ### Pas 4. Écrire le point d'entrée
 Le point d'entrée est `async fn(ctx: ModuleContext) -> Result<Bilan, ErreurModule>`, enveloppé par `point_entree`.
@@ -110,14 +110,14 @@ Contrôle : `docs/MODULE_CONTRACTS.md` §6 ; le pas 5 le vérifie.
 Fichier réel : `packs/modele/tests/conformite.rs`, à garder et adapter. Le harnais (`fluxrust_runtime::harnais`) monte un banc : `Banc::monter(PlanEssai { .. })`, `module_essai(instance, &MANIFESTE, &[(role, bus)], entree())`, `banc.pair(bus)` pour jouer le monde extérieur, `banc.attendre(..)`, puis `banc.demonter()`. `ecarts_de_conformite(&rapport, instance)` doit être vide.
 - L'horloge doit être en pause : `#[tokio::test(start_paused = true)]`. Le harnais ne le vérifie pas (`readmeIA.md` §8.8).
 - Les essais vont dans `tests/` ou dans `src/tests.rs` sous `#[cfg(test)]` ; ils peuvent utiliser `Box::leak`, `Orchestre`, `verifier` (D08C-05).
-- Contrôle : `cargo test -p fluxrust-pack-<nom> --offline`. Recettes d'essai : `readmeIA.md` §7. Un passage sur le banc ne prouve rien sur du matériel (FAB-20).
+- Contrôle, après le pas 6 : `cargo test -p fluxrust-pack-<nom> --offline --locked`. Recettes d'essai : `readmeIA.md` §7. Un passage sur le banc ne prouve rien sur du matériel (FAB-20).
 
 ### Pas 6. L'inscrire au workspace et au verrou
 - Ajouter `"packs/<nom>"` à `members` du `Cargo.toml` racine. Rien dans `[workspace.dependencies]`.
 - Dépendances permises dans `[dependencies]` : `fluxrust-core`, `fluxrust-runtime`, `tokio`, et les packs déclarés en `dependances` du manifeste. Rien d'autre sans accord. `[dev-dependencies]` : `tokio` avec `test-util` et, pour un essai d'assemblage, un autre pack du dépôt donné par `path` ; il n'entre dans aucune application (liste d'audit, point 2).
 - Le verrou : une seule commande sans `--locked`, hors ligne : `cargo check --offline -p fluxrust-pack-<nom>`.
 - Contrôle : `git diff Cargo.lock` ne montre que le bloc du paquet (`cargo metadata --offline` écrit le même bloc mais sort en erreur) ; puis `cargo test --workspace --locked`.
-- Contrôle : `cargo tree -p fluxrust-pack-<nom> -e normal` ne montre ni un autre pack, ni rien de plus que les dépendances permises.
+- Contrôle : `cargo tree -p fluxrust-pack-<nom> -e normal` ne montre, au premier niveau, ni un autre pack, ni rien de plus que les dépendances permises (les dépendances de `tokio` s'affichent en dessous : c'est attendu).
 
 ### Pas 7. Passer la liste d'audit
 La « Liste d'audit des packs » de `docs/MODULE_CONTRACTS.md` compte quinze points ; elle est obligatoire avant la remise (Q-35, Q-49). Un point non tenu est un refus de l'audit, sauf accord écrit du propriétaire. Elle porte sur le code compilé dans le module : tout `src/` hors `#[cfg(test)]`. Le texte de la liste fait foi.
@@ -146,7 +146,7 @@ fn module(
 }
 ```
 
-Les modules démarrent par `Orchestre::demarrer(Ressources { .. }, modules)` et s'arrêtent par `orchestre.arreter()`. Contrôles : `cargo test --workspace --locked` et `cargo run -p fluxrust --locked` (sortie : `AGENTS.md` §5).
+Les modules démarrent par `Orchestre::demarrer(Ressources { .. }, modules)` et s'arrêtent par `orchestre.arreter()`. Trois points pour le démonstrateur : la ligne de dépendance change `Cargo.lock` (une ligne dans le bloc de `fluxrust`), donc une seconde commande sans `--locked`, `cargo check --offline -p fluxrust` ; le nom de l'instance s'ajoute à `PHASE_1`, à la même place que dans `plan_phase_1`, sinon le relevé se décale et la démonstration finit en échec ; les essais d'`app` comptent les modules (`chaque_module_est_lance_une_fois_sans_refus`) et sont à adapter. Contrôles : `cargo test --workspace --locked` et `cargo run -p fluxrust --locked` (sortie : `AGENTS.md` §5).
 
 ## 4. Relier deux packs
 

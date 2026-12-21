@@ -3,7 +3,7 @@
 > Mesures du banc externe et de l'ancien code, non refaites.
 
 - Statut : relevés datés, recopiés mot pour mot depuis `README.md` (« Chiffres mesurés », « Valeurs testées », « Notes mesurées dans le banc externe ») et `readmeIA.md` (§10, §11) avant leur mise à plat (D-10, A6). Aucune de ces valeurs n'a été refaite ni reproduite : voir `docs/reports/PHASE_A_BASELINE.md` §1 (lignes « Mesures `vcan0` / SocketCAN du README » et « Mesures journal du README »).
-- Date des relevés : 19/12/2026 pour ceux qui portent une date ; les autres sont antérieurs. Le banc `FluxRust_tests_limites/banc` est hors de ce dépôt.
+- Date des relevés : 19/12/2026 pour ceux qui portent une date ; les autres n'en portent pas (entrés dans le dépôt le 19/12/2026, commits `382a299` et `23e43ed`). Le banc `FluxRust_tests_limites/banc` est hors de ce dépôt.
 - Ce ne sont pas des cibles (Q-43, OWN-08) ni des mesures du code actuel. Aucune mesure du code actuel à ce jour.
 - Les renvois internes des textes recopiés (« Valeurs testées », « §11 », « README ») visent ce fichier.
 

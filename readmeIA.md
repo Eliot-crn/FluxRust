@@ -194,6 +194,7 @@ let (_suivi, fin_bus) = superviser(reglages_bus, adapter(move || bus::lire_bus(t
 let (_suivi, fin_ui) = superviser(reglages_ui, adapter(move || { let rx = pour_ui.subscribe(); bus::afficher(rx) }));
 let _ = tokio::join!(fin_bus, fin_ui);   // attendre tous les JoinHandle, jamais un seul .await
 ```
+- Dans l'extrait, `bus::lire_bus` et `bus::afficher` sont deux fonctions d'exemple de l'ancienne signature : elles ne sont pas dans le dépôt.
 - `Ok` = arrêt définitif (pas de relance). `Err` relançable (`Transitoire`, `Dependance`, `Ressource`) ou panique = relance avec attente 100 ms → ×2 → plafond 30 s ; reset à 100 ms après 60 s de marche (constantes en dur de `crates/runtime/src/superviseur.rs` : les changer demande de modifier le fichier). Une panique dans un module ne fait pas tomber les autres.
 - `Permanente` et `Configuration` arrêtent le module.
 - Plus de `relances` échecs dans `fenetre_relances` : `Quarantaine` (plus de relance ; `Suivi::lever_quarantaine`).

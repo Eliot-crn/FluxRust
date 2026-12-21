@@ -120,7 +120,7 @@ Renvois : ADR-0001 D1 à D3 ; `docs/SDK_REQUIREMENTS.md` Q-10.
 ## 9. Journal
 
 - Place : `crates/journal`, optionnel. SQLite local (`rusqlite`, mode `bundled`), un fichier par jour UTC et par base, aucun serveur ni port.
-- Format v1 : tables `sessions` et `trous` en plus des trames ; une trame perdue est comptée et marquée, jamais silencieuse ; l'ordre fait foi par l'identifiant dans le fichier, puis par la date du fichier.
+- Format v1 : tables `sessions` et `trous` en plus des trames ; une perte vue par la capture est comptée et inscrite dans `trous` (limites : trames encore en file au signal d'arrêt, trames reçues pendant la panne d'un bus, `readmeIA.md` §8.1 et §8.3) ; l'ordre fait foi par l'identifiant dans le fichier, puis par la date du fichier.
 - Deux niveaux : strict (échec à la première perte) et télémétrie (la capture continue, chaque perte est un trou) ; le niveau choisit la politique de l'abonnement.
 - Deux modules supervisés : l'enregistreur (`can.lire` et `stockage.ecrire`) et le rejeu (`can.emettre` et `stockage.lire`). Le rejeu émet sur un autre bus que celui qui est enregistré.
 - Une trame FD ou distante n'est pas écrite : elle est comptée perdue (Q-21, Q-17).
