@@ -113,8 +113,16 @@ pub enum EtatBus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinAbonnement {
+    /// Abonnement strict fermé parce que sa file était pleine : au moins une trame perdue (FAB-11).
     Debordement,
+    /// Arrêt demandé du bus, ou registre lâché : fin normale, rien n'est perdu.
+    /// Aussi : abonné retiré parce que son propre `Waker` a paniqué (D-05d) ; pour lui seul, les
+    /// trames passées après son retrait ne lui sont pas livrées.
     Ferme,
+    /// La tâche du bus s'est terminée sans arrêt demandé (panique). Des trames ont pu passer sans
+    /// être vues, en nombre inconnu. Ne dit pas si le bus reviendra (relance ou quarantaine) :
+    /// il faut s'abonner de nouveau (ADR-0007).
+    Panne,
 }
 
 /// Configuration d'un bus. Aucune valeur par défaut.
@@ -310,6 +318,8 @@ const FILE_COMMANDES: usize = 8;
 
 const RAISON_FERME: u8 = 0;
 const RAISON_DEBORDEMENT: u8 = 1;
+/// Abonné retiré parce que son propre `Waker` a paniqué : le bus tourne, ce n'est pas une panne.
+const RAISON_REVEIL: u8 = 2;
 
 /// Bus : ce que le registre garde d'une tâche.
 struct Bus {
@@ -327,7 +337,7 @@ struct Bus {
 /// Sort des poignées après une panique, pour un bus relançable :
 /// - un abonnement a son état dans la tâche morte (file, filtres) ; le rattacher cacherait une perte
 ///   de nombre inconnu (trames du backend entre la panique et la relance), ce que `Strict` interdit
-///   (FAB-11) ; FAB-04 impose `Ferme` : il faut s'abonner de nouveau ;
+///   (FAB-11) ; l'abonné lit `Panne` (ADR-0007) : il faut s'abonner de nouveau ;
 /// - un émetteur n'a aucun état dans la tâche ; ses droits sont portés par la poignée et fixés au
 ///   démarrage (FAB-23) : il lit les files de la génération courante, rien de ce qui était en file ne
 ///   survit. Entre la panique et la relance, la file lue est fermée : `BusArrete`.
@@ -337,6 +347,9 @@ struct Acces {
     /// `FILE_COMMANDES` places : une par commande en file (le canal lui-même n'attend jamais).
     places: Arc<Semaphore>,
     emissions: mpsc::Sender<Demande>,
+    /// Levé par la tâche de cette génération quand elle sort de sa boucle par l'arrêt. File fermée
+    /// sans débordement ni retrait du fautif : drapeau levé = `Ferme`, sinon `Panne` (ADR-0007).
+    fin_propre: Arc<AtomicBool>,
 }
 
 /// Ce qu'il faut pour bâtir une génération de la tâche d'un bus.
@@ -362,6 +375,7 @@ impl Moule {
         backend: D,
         commandes: mpsc::UnboundedReceiver<AboTache>,
         emissions: mpsc::Receiver<Demande>,
+        fin_propre: Arc<AtomicBool>,
     ) -> Tache<D> {
         let etat = GardeEtat {
             tx: self.etat.clone(),
@@ -381,6 +395,7 @@ impl Moule {
             arret: self.arret.clone(),
             commandes,
             emissions,
+            fin_propre,
             seuil: self.seuil,
             timeouts_suite: 0,
             abos: Vec::new(),
@@ -393,12 +408,14 @@ impl Moule {
     fn renouveler<D>(&self, backend: D) -> Tache<D> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (emi_tx, emi_rx) = mpsc::channel(self.capacite_emission);
+        let fin_propre = Arc::new(AtomicBool::new(false));
         self.acces.send_replace(Acces {
             commandes: cmd_tx,
             places: Arc::new(Semaphore::new(FILE_COMMANDES)),
             emissions: emi_tx,
+            fin_propre: fin_propre.clone(),
         });
-        self.tache(backend, cmd_rx, emi_rx)
+        self.tache(backend, cmd_rx, emi_rx, fin_propre)
     }
 }
 
@@ -448,10 +465,12 @@ impl Fabric {
     ) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (emi_tx, emi_rx) = mpsc::channel(config.capacite_emission);
+        let fin_propre = Arc::new(AtomicBool::new(false));
         let (acces_tx, acces_rx) = watch::channel(Acces {
             commandes: cmd_tx,
             places: Arc::new(Semaphore::new(FILE_COMMANDES)),
             emissions: emi_tx,
+            fin_propre: fin_propre.clone(),
         });
         let (arret_tx, arret_rx) = watch::channel(false);
         let (etat_tx, etat_rx) = watch::channel(EtatBus::Actif);
@@ -469,7 +488,7 @@ impl Fabric {
             acces: Arc::new(acces_tx),
             arret: arret_rx,
         };
-        let tache = moule.tache(backend, cmd_rx, emi_rx);
+        let tache = moule.tache(backend, cmd_rx, emi_rx, fin_propre);
         let tache = lancer(moule, tache);
         self.bus.push(Bus {
             nom,
@@ -579,9 +598,9 @@ impl Fabric {
             return Err(ErreurBus::Capacite);
         }
         // Copiés : le `borrow()` ne dure pas au-delà de cette ligne.
-        let (commandes, places) = {
+        let (commandes, places, fin_propre) = {
             let a = b.acces.borrow();
-            (a.commandes.clone(), a.places.clone())
+            (a.commandes.clone(), a.places.clone(), a.fin_propre.clone())
         };
         let (sortie, entree) = match politique {
             Politique::Telemetrie => {
@@ -620,6 +639,7 @@ impl Fabric {
         Ok(AbonnementCan {
             entree,
             raison,
+            fin_propre,
             cpt,
             bus: b.compteurs.clone(),
         })
@@ -709,11 +729,37 @@ enum Entree {
 pub struct AbonnementCan {
     entree: Entree,
     raison: Arc<AtomicU8>,
+    fin_propre: Arc<AtomicBool>,
     cpt: Arc<CptAbo>,
     bus: Arc<CptBus>,
 }
 
 impl AbonnementCan {
+    /// Fin de l'abonnement si son canal est déjà fermé, sans rien consommer : `None` tant qu'il est
+    /// ouvert. Les trames restées en file ne sont pas rendues par cet appel ; la fin est celle que
+    /// `suivante` rendrait une fois la file vidée. Sert à voir une panne cachée par une file pleine.
+    pub fn fin_constatee(&self) -> Option<FinAbonnement> {
+        let ferme = match &self.entree {
+            Entree::Tele(rx) => rx.is_closed(),
+            Entree::Strict(rx) => rx.is_closed(),
+        };
+        ferme.then(|| self.fin())
+    }
+
+    /// Fin à rendre quand la file est fermée et vide. Invariant : la file d'un abonné encore vivant
+    /// n'est fermée que par un débordement (`RAISON_DEBORDEMENT`), par le retrait du fautif dont le
+    /// `Waker` a paniqué (`RAISON_REVEIL`) ou par la fin de la tâche (`fin_propre`, levé par un arrêt).
+    /// Fin de la tâche sans le drapeau : panique, donc `Panne`. Toute cause nouvelle de fermeture
+    /// doit avoir sa propre raison, sinon elle serait lue `Panne`.
+    fn fin(&self) -> FinAbonnement {
+        match self.raison.load(Relaxed) {
+            RAISON_DEBORDEMENT => FinAbonnement::Debordement,
+            RAISON_REVEIL => FinAbonnement::Ferme,
+            _ if self.fin_propre.load(Relaxed) => FinAbonnement::Ferme,
+            _ => FinAbonnement::Panne,
+        }
+    }
+
     /// Trame suivante, ou marque de perte. Sûr à l'annulation : annulé, rien n'est consommé
     /// (`broadcast::Receiver::recv` et `mpsc::Receiver::recv` le sont ; les compteurs ne bougent
     /// qu'après leur retour).
@@ -729,17 +775,14 @@ impl AbonnementCan {
                     self.bus.perdues.fetch_add(n, Relaxed);
                     Ok(Livraison::Perte(n))
                 }
-                Err(broadcast::error::RecvError::Closed) => Err(FinAbonnement::Ferme),
+                Err(broadcast::error::RecvError::Closed) => Err(self.fin()),
             },
             Entree::Strict(rx) => match rx.recv().await {
                 Some(t) => {
                     self.cpt.livrees.fetch_add(1, Relaxed);
                     Ok(Livraison::Trame(t))
                 }
-                None if self.raison.load(Relaxed) == RAISON_DEBORDEMENT => {
-                    Err(FinAbonnement::Debordement)
-                }
-                None => Err(FinAbonnement::Ferme),
+                None => Err(self.fin()),
             },
         }
     }
@@ -759,7 +802,7 @@ impl AbonnementCan {
                     Ok(Some(Livraison::Perte(n)))
                 }
                 Err(broadcast::error::TryRecvError::Empty) => Ok(None),
-                Err(broadcast::error::TryRecvError::Closed) => Err(FinAbonnement::Ferme),
+                Err(broadcast::error::TryRecvError::Closed) => Err(self.fin()),
             },
             Entree::Strict(rx) => match rx.try_recv() {
                 Ok(t) => {
@@ -767,12 +810,7 @@ impl AbonnementCan {
                     Ok(Some(Livraison::Trame(t)))
                 }
                 Err(mpsc::error::TryRecvError::Empty) => Ok(None),
-                Err(mpsc::error::TryRecvError::Disconnected)
-                    if self.raison.load(Relaxed) == RAISON_DEBORDEMENT =>
-                {
-                    Err(FinAbonnement::Debordement)
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => Err(FinAbonnement::Ferme),
+                Err(mpsc::error::TryRecvError::Disconnected) => Err(self.fin()),
             },
         }
     }
@@ -971,6 +1009,13 @@ impl AboTache {
         }
     }
 
+    /// Son propre `Waker` a paniqué : retiré avec sa propre raison, il lit `Ferme` et non `Panne`
+    /// (le bus tourne). Les trames passées après son retrait ne lui sont pas livrées.
+    fn fautif(&self) -> Issue {
+        self.raison.store(RAISON_REVEIL, Relaxed);
+        Issue::Retire
+    }
+
     async fn livrer(&self, tb: TrameBus, cpt: &CptBus, arret: &mut watch::Receiver<bool>) -> Issue {
         if self.abandonne() {
             return Issue::Retire;
@@ -985,11 +1030,13 @@ impl AboTache {
             None => Issue::Retire,
             Some(Sortie::Tele(tx)) => match gardee(cpt, || tx.send(tb)) {
                 Some(Ok(_)) => Issue::Garde,
-                Some(Err(_)) | None => Issue::Retire,
+                Some(Err(_)) => Issue::Retire,
+                None => self.fautif(),
             },
             Some(Sortie::Strict(tx, frein)) => match gardee(cpt, || tx.try_send(tb)) {
                 Some(Ok(())) => Issue::Garde,
-                Some(Err(mpsc::error::TrySendError::Closed(_))) | None => Issue::Retire,
+                Some(Err(mpsc::error::TrySendError::Closed(_))) => Issue::Retire,
+                None => self.fautif(),
                 Some(Err(mpsc::error::TrySendError::Full(tb))) => {
                     self.plein(tx, *frein, tb, cpt, arret).await
                 }
@@ -1017,7 +1064,7 @@ impl AboTache {
                     Ok(Ok(place)) => {
                         return match gardee(cpt, || place.send(tb)) {
                             Some(_) => Issue::Garde,
-                            None => Issue::Retire,
+                            None => self.fautif(),
                         };
                     }
                     Ok(Err(_)) => return Issue::Retire,
@@ -1230,6 +1277,8 @@ struct Tache<D> {
     arret: watch::Receiver<bool>,
     commandes: mpsc::UnboundedReceiver<AboTache>,
     emissions: mpsc::Receiver<Demande>,
+    /// Levé à la sortie de la boucle par l'arrêt (voir `Acces`).
+    fin_propre: Arc<AtomicBool>,
     /// `config.seuil_degrade`.
     seuil: u32,
     timeouts_suite: u32,
@@ -1304,6 +1353,8 @@ impl<D: CanDriver> Tache<D> {
                 }
             }
         }
+        // Sortie par l'arrêt : première instruction, avant tout ce qui peut paniquer (`close()`).
+        self.fin_propre.store(true, Relaxed);
         // Avant `close()`, qui n'est pas borné : plus d'émission acceptée, celles en file échouent.
         self.emissions.close();
         while let Ok(mut d) = self.emissions.try_recv() {
@@ -2151,7 +2202,7 @@ mod tests {
         let p = f.ajouter_bus(cfg("p"), Paniquant).await.unwrap();
         let (b, _r, mut tx) = banc(&mut f, cfg("b")).await;
         let mut abo_b = tele(&f, b, 4).await;
-        // La panique peut survenir avant ou après l'abonnement : les deux cas finissent en `Ferme`.
+        // La panique peut survenir avant ou après l'abonnement : les deux cas finissent en `Panne`.
         let abo_p = f
             .abonner(p, 1, &[], &[], Politique::Telemetrie, 4, false)
             .await;
@@ -2159,7 +2210,7 @@ mod tests {
         assert_eq!(f.etat(p), Some(EtatBus::Arrete));
         assert_eq!(f.instantane(p).unwrap().abonnements, 0);
         if let Ok(mut a) = abo_p {
-            assert_eq!(a.suivante().await, Err(FinAbonnement::Ferme));
+            assert_eq!(a.suivante().await, Err(FinAbonnement::Panne));
         }
         assert_eq!(
             f.abonner(p, 1, &[], &[], Politique::Strict, 4, false)
@@ -3307,14 +3358,14 @@ mod tests {
         let t0 = empoisonner(&mut pair).await;
         for abo in [&mut t, &mut s] {
             assert_eq!(ids(abo, 1).await, [1]);
-            assert_eq!(abo.suivante().await, Err(FinAbonnement::Ferme));
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Panne));
         }
         sleep_until(t0 + 101 * MS).await;
         assert_eq!(f.etat(id), Some(EtatBus::Actif));
         pair.send(trame(2)).await.unwrap();
         sleep(MS).await;
         for abo in [&mut t, &mut s] {
-            assert_eq!(abo.suivante().await, Err(FinAbonnement::Ferme));
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Panne));
         }
         assert_eq!(f.instantane(id).unwrap().abonnements, 0);
         let mut neuf = tele(&f, id, 8).await;
@@ -3683,7 +3734,7 @@ mod tests {
     async fn meme_scenario_avec_relance_meme_resultat() {
         let (a, b) = (scenario_relance().await, scenario_relance().await);
         assert_eq!(a.2, 1);
-        assert!(a.0.contains(&Err(FinAbonnement::Ferme)));
+        assert!(a.0.contains(&Err(FinAbonnement::Panne)));
         assert!(a.1.len() > 1);
         assert_eq!(a, b);
     }
@@ -4571,7 +4622,7 @@ mod tests {
             (FILE_COMMANDES as u64 + 1, 1, 0)
         );
         for a in &mut anciens {
-            assert_eq!(a.suivante().await, Err(FinAbonnement::Ferme));
+            assert_eq!(a.suivante().await, Err(FinAbonnement::Panne));
         }
     }
 
@@ -4605,6 +4656,163 @@ mod tests {
         );
         // Un autre appelant s'abonne sans attendre.
         let _autre = strict(&f, id, 1).await;
+        f.arreter().await;
+    }
+
+    // ---- Fin d'un abonnement : panne ou arrêt (ADR-0007) ----
+
+    #[tokio::test(start_paused = true)]
+    async fn panique_rend_panne_apres_les_trames_en_file() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        let mut t = tele(&f, id, 8).await;
+        let mut s = strict(&f, id, 8).await;
+        pair.send(trame(1)).await.unwrap();
+        empoisonner(&mut pair).await;
+        for abo in [&mut t, &mut s] {
+            assert_eq!(ids(abo, 1).await, [1]);
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Panne));
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Panne));
+            assert_eq!(abo.suivante_sans_attente(), Err(FinAbonnement::Panne));
+        }
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panique_pendant_l_arret_rend_ferme() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            close_panique: true,
+            ..Defauts::default()
+        };
+        let (id, _r, _pair, _a) = banc_rel(&mut f, "a", d, rel(5, HEURE)).await;
+        let mut t = tele(&f, id, 8).await;
+        let mut s = strict(&f, id, 8).await;
+        f.arreter().await;
+        for abo in [&mut t, &mut s] {
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Ferme));
+            assert_eq!(abo.suivante_sans_attente(), Err(FinAbonnement::Ferme));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registre_lache_rend_ferme() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let mut t = tele(&f, id, 8).await;
+        let mut s = strict(&f, id, 8).await;
+        drop(f);
+        for abo in [&mut t, &mut s] {
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Ferme));
+            assert_eq!(abo.suivante_sans_attente(), Err(FinAbonnement::Ferme));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn debordement_l_emporte_sur_la_panne() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        let mut s = strict(&f, id, 1).await;
+        for n in 1..=2 {
+            pair.send(trame(n)).await.unwrap();
+            sleep(MS).await;
+        }
+        empoisonner(&mut pair).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Arrete));
+        assert_eq!(ids(&mut s, 1).await, [1]);
+        assert_eq!(s.suivante().await, Err(FinAbonnement::Debordement));
+        assert_eq!(s.suivante().await, Err(FinAbonnement::Debordement));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abonnement_de_la_generation_relancee_finit_en_ferme() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        let mut ancien = tele(&f, id, 8).await;
+        let t0 = empoisonner(&mut pair).await;
+        sleep_until(t0 + 101 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        let mut neuf = tele(&f, id, 8).await;
+        let mut neuf_strict = strict(&f, id, 8).await;
+        f.arreter().await;
+        for abo in [&mut neuf, &mut neuf_strict] {
+            assert_eq!(abo.suivante().await, Err(FinAbonnement::Ferme));
+        }
+        assert_eq!(ancien.suivante().await, Err(FinAbonnement::Panne));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fautif_retire_lit_ferme_pas_panne() {
+        for pol in [Politique::Telemetrie, Politique::Strict] {
+            let mut f = Fabric::new(Horloge::avec_epoque(0));
+            let (id, _r, mut pair) = banc(&mut f, cfg("a")).await;
+            let mut piege = f.abonner(id, 1, &[], &[], pol, 1, false).await.unwrap();
+            let mut fut = Box::pin(piege.suivante());
+            assert!(sonder(fut.as_mut(), true, false));
+            pair.send(trame(1)).await.unwrap();
+            sleep(MS).await;
+            drop(fut);
+            // Sa file est lue jusqu'à la fin : la fin est la même à chaque appel.
+            let fin = loop {
+                match piege.suivante_sans_attente() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("file fermée attendue"),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(fin, FinAbonnement::Ferme);
+            assert_eq!(piege.suivante_sans_attente(), Err(FinAbonnement::Ferme));
+            let i = f.instantane(id).unwrap();
+            assert_eq!((i.etat, i.reveils_en_panique), (EtatBus::Actif, 1));
+            f.arreter().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fautif_retire_pendant_le_frein_lit_ferme() {
+        // Troisième écriture de `RAISON_REVEIL` : le réveil panique pendant l'envoi qui suit l'attente du frein.
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let c = ConfigBus {
+            delai_frein: 100 * MS,
+            ..cfg("a")
+        };
+        let (id, _r, mut pair) = banc(&mut f, c).await;
+        let mut piege = strict(&f, id, 1).await;
+        for n in 1..=2 {
+            pair.send(trame(n)).await.unwrap();
+            sleep(MS).await;
+        }
+        // La trame 2 attend une place. Lire la trame 1 libère la place, puis le réveil piégé s'inscrit
+        // avant que la tâche ne reprenne : son `send` le réveille.
+        assert_eq!(ids(&mut piege, 1).await, [1]);
+        let mut fut = Box::pin(piege.suivante());
+        assert!(sonder(fut.as_mut(), true, false));
+        sleep(MS).await;
+        drop(fut);
+        assert_eq!(ids(&mut piege, 1).await, [2]);
+        assert_eq!(piege.suivante().await, Err(FinAbonnement::Ferme));
+        assert_eq!(piege.suivante_sans_attente(), Err(FinAbonnement::Ferme));
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.etat, i.reveils_en_panique), (EtatBus::Actif, 1));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fin_constatee_ne_consomme_rien() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", POIS, rel(5, HEURE)).await;
+        let mut t = tele(&f, id, 8).await;
+        let mut s = strict(&f, id, 8).await;
+        assert_eq!((t.fin_constatee(), s.fin_constatee()), (None, None));
+        pair.send(trame(1)).await.unwrap();
+        empoisonner(&mut pair).await;
+        for abo in [&mut t, &mut s] {
+            assert_eq!(abo.fin_constatee(), Some(FinAbonnement::Panne));
+            // La trame restée en file est encore là.
+            assert_eq!(ids(abo, 1).await, [1]);
+            assert_eq!(abo.fin_constatee(), Some(FinAbonnement::Panne));
+        }
         f.arreter().await;
     }
 }
