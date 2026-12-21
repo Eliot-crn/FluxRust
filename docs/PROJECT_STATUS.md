@@ -55,8 +55,8 @@ Décisions Q-15 à Q-24 (`SDK_REQUIREMENTS.md`). Documents : ADR-0002, ADR-0003,
 2. Crate `fluxrust-runtime` : registre et manifeste (ADR-0003, `MODULE_CONTRACTS.md`) — fait (D-02, relu niveau 3, fusionné le 21/12/2026).
 3. Bus CAN logiciel et bus virtuel (`CAN_FABRIC_SPEC.md`) — en cours : D-04a (bus virtuel), D-04b1 (bus logiciel, réception) et D-04b2 (émission, `Degrade`, transitions comptées) faits et fusionnés le 21/12/2026. Restent : droits et budgets par module (D-05), relance d'une tâche de bus après panique (FAB-04).
 4. Superviseur : états, limite de relances, quarantaine (B-13) — en cours : D-03a (supervision d'un module) et D-03b (orchestration, arrêt ordonné, Ctrl+C, Q-25/Q-26) faits et fusionnés le 21/12/2026 ; D-05a (lancement non séquentiel, D03B-01 et D03B-03) fait et fusionné le 21/12/2026.
-5. Journal porté sur le bus logiciel, format v1, cause `non_representable` (B-05, B-06) — en cours : D-07a1 (format v1, stockage), D-07a2 (enregistrer : niveaux, trous, bilan) et D-07c (rejeu avec bilan) faits et fusionnés le 21/12/2026 ; D-07b (portage sur le bus logiciel, arrêt sur signal) à venir.
-6. Liens de messages et harnais de conformité.
+5. Journal porté sur le bus logiciel, format v1, cause `non_representable` (B-05, B-06) — en cours : D-07a1 (format v1, stockage), D-07a2 (enregistrer : niveaux, trous, bilan) et D-07c (rejeu avec bilan) faits et fusionnés le 21/12/2026 ; D-07b1 (enregistreur sur le bus logiciel, horodatage de l'enveloppe) fait et fusionné le 21/12/2026 ; D-07b2 (arrêt sur signal, rejeu sur `EmetteurCan`) et D-07b3 (enregistreur et rejeu comme modules) à venir.
+6. Liens de messages et harnais de conformité — en cours : D-06a (liens bornés en mémoire et virtuels, `PointAcces` dans `core`) fait et fusionné le 21/12/2026 ; droits des liens (D-05b) et harnais (D-06b) à venir.
 7. `packs/modele`, `pico-liaison`, `pico-requete` (B-12).
 8. Campagnes de mesure (B-15).
 9. Guide court du développeur.

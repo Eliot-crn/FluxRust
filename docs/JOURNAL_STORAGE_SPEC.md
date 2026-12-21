@@ -227,6 +227,7 @@ Essai : horodatages décroissants insérés : le rejeu suit l'ordre d'écriture.
 **JRN-27 : horodatage = heure de dépilement.**
 Doit : la documentation dit que l'horodatage actuel est l'heure de dépilement, pas de réception, comprimé sous charge. L'horodatage à la source est défini par `docs/decisions/ADR-0002-trame-can-fd-et-enveloppe.md` §3 et `docs/CAN_FABRIC_SPEC.md` FAB-16 ; reste à coder.
 État : écart de fond (R3), `maintenant_us()` est appelé à la sortie de `suivant_avec` (J:350). La documentation est corrigée (B-14 : J:59, J:278, `readmeIA.md` §5, `README.md`). L'horodatage à la source reste à coder.
+Mise à jour D-07b1 (21/12/2026) : acquis sur le bus logiciel, `enregistrer_bus` écrit `TrameBus.horodatage_us` (test `bus_garde_l_horodatage_de_l_enveloppe`). L'entrée `enregistrer` (flux `broadcast`) garde l'heure de dépilement.
 Essai : contrôle documentaire : J:278 et `readmeIA.md` §5 disent « heure de dépilement » (B-14).
 
 **JRN-28 : le jour ne recule jamais.**

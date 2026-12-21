@@ -99,6 +99,14 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 - `pub const ECART_MAX: Duration` (`lib.rs:22`), 10 s : valeur de référence publique pour `ReglagesRejeu::ecart_max`, qui reste libre.
 - Les numéros de ligne de cet ADR valent pour `a6dc691` ; ils ont dérivé avec D-07c.
 
+### D6ter. Enregistreur sur le bus logiciel (D-07b1)
+- `journal` dépend désormais de `fluxrust-runtime` (aucun cycle : le runtime ne dépend pas de `journal`).
+- `pub async fn enregistrer_bus(chemin: PathBuf, flux: &'static str, reglages: ReglagesCapture, horloge: Horloge, abonnement: AbonnementCan) -> Result<BilanCapture, ErreurCapture>` : expose deux types du runtime (`AbonnementCan`, `Horloge`).
+- Heure écrite = `TrameBus.horodatage_us` (JRN-27, FAB-25). `Livraison::Perte(n)` = trou `abonne_lent` de nombre exact `n`, daté à la lecture par l'horloge de la `Fabric`. `FinAbonnement::Debordement` = trou `abonne_lent` de nombre inconnu (NULL), une perte comptée (minimum connu), session `echouee`, `Err(ErreurCapture::Perte)` quel que soit le niveau. `FinAbonnement::Ferme` = fin normale.
+- L'ancienne entrée `enregistrer` (flux `broadcast`) est conservée, signature et comportement inchangés ; les deux entrées partagent une seule boucle privée (`capturer`). Son retrait éventuel est une suppression d'API publique, à décider plus tard (D-07b3 ou D-08d).
+- `AbonnementCan` gagne `suivante_sans_attente`, aux mêmes compteurs que `suivante`.
+- Le format du fichier et `VERSION_SCHEMA` (1) ne changent pas.
+
 ## 3. Alternatives rejetées
 
 - Garder `Result<(), String>` et un compteur global : contraire à JRN-13 et JRN-22.

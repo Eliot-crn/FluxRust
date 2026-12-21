@@ -391,3 +391,12 @@ Scénarios du plan §8.3 :
 - Les transitions d'état sont comptées (`Instantane.transitions`) et tracées sur la sortie d'erreur (numéro de bus, ancien et nouvel état), sans contenu de trame.
 - La file d'émission est vidée en trois points de la reconnexion (entrée, attente, après chaque `open`) : rien de ce qui a été demandé avant ou pendant la coupure ne part après. Fenêtre résiduelle entre le dernier vidage et le passage `Actif`, sans `.await` entre les deux, atteignable seulement en multi-thread par un appelant suspendu pendant toute la coupure (D04B2-05).
 - L'exigence d'annulation sûre de `recv` et `send` est écrite dans le commentaire du trait `CanDriver` (`crates/core/src/lib.rs`).
+
+## Précisions de la phase D (D-07b1, enregistreur sur le bus, relu par Fable, 21/12/2026)
+
+- `AbonnementCan::suivante_sans_attente` : mêmes compteurs que `suivante` ; en strict, la file est rendue en entier avant `Debordement`.
+- Côté enregistreur, au débordement : une perte comptée (`observees = commitees + perdues`, bilan non `complet()`) et un trou de nombre NULL (FAB-11) ; ce compte est un minimum connu. `Debordement` fait échouer la capture aux deux niveaux. `Ferme` donne une fin normale et ne distingue pas un arrêt demandé d'une panique de la tâche du bus.
+- Le sens et la séquence ne sont pas écrits (FAB-26). Un bus `Deconnecte` pendant la capture n'invente aucun trou.
+- Horloges : trames et trous de lecture suivent l'horloge du bus ; début et fin de session, choix du fichier du jour au démarrage et fin d'un trou `panique_ecriture` restent à l'heure système, les deux peuvent s'écarter.
+- D07B1-05 : le trou `Perte(n)` est daté à la lecture, donc après les trames qui le suivent dans la file ; à minuit, il peut tomber dans le fichier du lendemain (déclencheur de l'écart JRN-28).
+- D07B1-06 : si la tâche d'écriture panique sur le lot qui porte la marque de débordement, le trou `panique_ecriture` a un nombre exact et le « nombre inconnu » disparaît ; la session reste `echouee`.
