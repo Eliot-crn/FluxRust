@@ -1,7 +1,7 @@
 //! Binaire : assemble les modules et les confie au runtime.
 
 use fluxrust_core::{Budgets, Manifeste, Version};
-use fluxrust_runtime::{adapter, Inscription, ModuleALancer, Orchestre, API};
+use fluxrust_runtime::{adapter, Inscription, ModuleALancer, Orchestre, Ressources, API};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -42,7 +42,13 @@ async fn main() -> ExitCode {
         },
         entree: adapter(module_exemple),
     }];
-    let orchestre = match Orchestre::demarrer(vec![], vec![], modules) {
+    let orchestre = match Orchestre::demarrer(
+        Ressources {
+            fabric: None,
+            espaces: vec![],
+        },
+        modules,
+    ) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("assemblage refusé : {e}");

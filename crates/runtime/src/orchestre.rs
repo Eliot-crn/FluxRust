@@ -1,11 +1,15 @@
 //! Orchestre : lance plusieurs modules, chacun dès que ses propres prérequis sont en marche, et les
 //! arrête dans l'ordre inverse du plan.
 
+use crate::contexte::{Compteurs, Services};
+use crate::superviseur::superviser_avec;
 use crate::{
-    superviser, verifier, Assemblage, ErreurRegistre, EtatModule, Inscription, PointEntree,
-    Reglages, Sante, Suivi,
+    verifier, Assemblage, CompteursModule, ErreurRegistre, EtatModule, Fabric, Inscription,
+    PointEntree, Reglages, Sante, Suivi,
 };
-use std::sync::Arc;
+use fluxrust_core::IdBus;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -39,30 +43,84 @@ enum Poste {
 /// Modules lancés, triés par place dans le plan : (place dans le plan, supervision).
 type Lances = Vec<(usize, JoinHandle<Sante>)>;
 
+/// Un espace de stockage et son dossier. Le dossier ne sert qu'à partir de b2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Espace {
+    pub nom: String,
+    pub dossier: PathBuf,
+}
+
+/// Ce que l'assemblage confie à l'orchestre. Aucune valeur par défaut.
+pub struct Ressources {
+    /// Les bus. `None` : aucun bus. L'appelant garde son propre `Arc` pour arrêter la `Fabric`
+    /// après l'orchestre.
+    pub fabric: Option<Arc<Fabric>>,
+    pub espaces: Vec<Espace>,
+}
+
 /// Lance et arrête un ensemble de modules. Si l'orchestre est lâché sans `arreter`, les supervisions
 /// déjà lancées continuent et plus aucun module n'est lancé ; `arreter` est la seule fin propre.
+/// Les contextes ne tiennent qu'un `Weak` de la `Fabric` : une fois l'orchestre lâché et l'`Arc` de
+/// l'appelant lâché, toute nouvelle demande de poignée rend `Fermee` ; les poignées déjà obtenues
+/// continuent.
 pub struct Orchestre {
     /// Instances dans l'ordre du plan.
     instances: Vec<String>,
     postes: watch::Receiver<Vec<Poste>>,
     arret: watch::Sender<bool>,
     lanceur: JoinHandle<Lances>,
+    /// Seul `Arc` fort de l'orchestre sur la `Fabric`, lâché par `arreter`.
+    fabric: Option<Arc<Fabric>>,
+    /// Compteurs de chaque instance (même `Arc` que dans son contexte).
+    compteurs: Vec<(String, Arc<Compteurs>)>,
 }
 
 impl Orchestre {
     /// Vérifie l'assemblage. En cas d'erreur, rien n'est lancé. Sinon rend aussitôt : les lancements
     /// se font en tâche de fond, chaque module dès que ses prérequis sont en marche. À appeler dans un
     /// runtime tokio.
+    /// Les noms de bus sont ceux de la `Fabric`.
     pub fn demarrer(
-        bus: Vec<String>,
-        espaces: Vec<String>,
+        ressources: Ressources,
         modules: Vec<ModuleALancer>,
     ) -> Result<Self, ErreurRegistre> {
+        let Ressources { fabric, espaces } = ressources;
+        let bus = fabric
+            .as_deref()
+            .map(|f| {
+                (0..=u16::MAX)
+                    .map_while(|n| f.nom(IdBus::new(n)).map(|nom| nom.as_str().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let plan = verifier(&Assemblage {
             bus,
-            espaces,
+            espaces: espaces.into_iter().map(|e| e.nom).collect(),
             inscriptions: modules.iter().map(|m| m.inscription.clone()).collect(),
         })?;
+        // `qui` : rang de l'inscription plus un (0 est laissé au code hors module).
+        let compteurs: Vec<Arc<Compteurs>> = modules
+            .iter()
+            .map(|m| Arc::new(Compteurs::nouveau(&m.inscription.manifeste.budgets)))
+            .collect();
+        let services: Vec<Services> = modules
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                Services::nouveau(
+                    m.inscription.manifeste.besoins,
+                    Arc::from(plan.droits.get(i).cloned().unwrap_or_default()),
+                    fabric.as_ref().map_or_else(Weak::new, Arc::downgrade),
+                    i as u64 + 1,
+                    compteurs[i].clone(),
+                )
+            })
+            .collect();
+        let compteurs = modules
+            .iter()
+            .zip(compteurs)
+            .map(|(m, c)| (m.inscription.instance.clone(), c))
+            .collect();
         let instances = plan
             .ordre
             .iter()
@@ -74,6 +132,7 @@ impl Orchestre {
             plan.ordre,
             plan.prerequis,
             modules,
+            services,
             postes_tx,
             arret_rx,
         ));
@@ -82,7 +141,17 @@ impl Orchestre {
             postes,
             arret,
             lanceur,
+            fabric,
+            compteurs,
         })
+    }
+
+    /// Compteurs d'un module, lancé ou non. Réservé à l'assemblage : un module n'a pas l'orchestre.
+    pub fn compteurs(&self, instance: &str) -> Option<CompteursModule> {
+        self.compteurs
+            .iter()
+            .find(|(nom, _)| nom == instance)
+            .map(|(_, c)| c.instantane())
     }
 
     /// Poignée d'un module déjà lancé.
@@ -121,6 +190,8 @@ impl Orchestre {
             postes,
             arret,
             lanceur,
+            fabric,
+            compteurs: _,
         } = self;
         arret.send_replace(true);
         let vus = postes.borrow().clone();
@@ -144,7 +215,10 @@ impl Orchestre {
                 }
             }
         }
-        etats_des(&instances, &postes)
+        let etats = etats_des(&instances, &postes);
+        // Les contextes n'ont qu'un `Weak` : l'`Arc` de l'appelant devient le seul fort.
+        drop(fabric);
+        etats
     }
 }
 
@@ -218,6 +292,7 @@ async fn poste_decide(
 async fn attendre_et_lancer(
     k: usize,
     module: ModuleALancer,
+    services: Services,
     prerequis: Vec<(usize, String)>,
     postes: Arc<watch::Sender<Vec<Poste>>>,
     mut arret: watch::Receiver<bool>,
@@ -248,7 +323,7 @@ async fn attendre_et_lancer(
         entree,
     } = module;
     let reglages = Reglages::du_manifeste(&inscription.instance, inscription.manifeste);
-    let (suivi, fin) = superviser(reglages, entree);
+    let (suivi, fin) = superviser_avec(reglages, entree, services);
     postes.send_modify(|v| v[k] = Poste::Lance(suivi));
     Some(fin)
 }
@@ -261,6 +336,7 @@ async fn lancer(
     ordre: Vec<usize>,
     prerequis: Vec<Vec<usize>>,
     modules: Vec<ModuleALancer>,
+    services: Vec<Services>,
     postes: watch::Sender<Vec<Poste>>,
     arret: watch::Receiver<bool>,
 ) -> Lances {
@@ -274,10 +350,11 @@ async fn lancer(
         .map(|m| m.inscription.instance.clone())
         .collect();
     let mut modules: Vec<Option<ModuleALancer>> = modules.into_iter().map(Some).collect();
+    let mut services: Vec<Option<Services>> = services.into_iter().map(Some).collect();
     let postes = Arc::new(postes);
     let mut taches = Vec::new();
     for (k, &i) in ordre.iter().enumerate() {
-        let Some(module) = modules[i].take() else {
+        let (Some(module), Some(services)) = (modules[i].take(), services[i].take()) else {
             continue;
         };
         let siens = prerequis[i]
@@ -289,6 +366,7 @@ async fn lancer(
             tokio::spawn(attendre_et_lancer(
                 k,
                 module,
+                services,
                 siens,
                 postes.clone(),
                 arret.clone(),
@@ -319,7 +397,10 @@ async fn lancer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point_entree, Bilan, ErreurModule, Liaison, API};
+    use crate::{
+        point_entree, Bilan, ConfigBus, ErreurModule, Horloge, Liaison, Livraison, Politique,
+        ReglagesVirtuels, ReseauVirtuel, API,
+    };
     use fluxrust_core::{Besoin, Budgets, Dependance, Manifeste, Version};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -459,7 +540,13 @@ mod tests {
     }
 
     fn demarrer(modules: Vec<ModuleALancer>) -> Result<Orchestre, ErreurRegistre> {
-        Orchestre::demarrer(vec![], vec![], modules)
+        Orchestre::demarrer(
+            Ressources {
+                fabric: None,
+                espaces: vec![],
+            },
+            modules,
+        )
     }
 
     async fn laisser_faire(secondes: u64) {
@@ -1060,6 +1147,227 @@ mod tests {
             (2, 1, 1)
         );
         assert!(lu(&j).contains(&"relance:x".to_string()));
+        o.arreter().await;
+    }
+
+    // ---- Droits et compteurs (D-05b1) ----
+
+    const LIT_EMET: &[Besoin] = &[
+        Besoin {
+            capacite: "can.lire",
+            role: "entree",
+        },
+        Besoin {
+            capacite: "can.emettre",
+            role: "sortie",
+        },
+    ];
+
+    fn lie(role: &'static str, bus: &str) -> Vec<Liaison> {
+        vec![Liaison {
+            role,
+            ressource: bus.to_string(),
+        }]
+    }
+
+    async fn fabric_avec(noms: &[&str]) -> Arc<Fabric> {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        for nom in noms {
+            let r = ReseauVirtuel::new(nom, 1, ReglagesVirtuels::neutres(8, false)).unwrap();
+            let config = ConfigBus {
+                nom: nom.to_string(),
+                backend_id: "x".to_string(),
+                fd_autorise: false,
+                capacite_emission: 4,
+                delai_frein: Duration::ZERO,
+                attente_reconnexion: Duration::from_millis(10),
+                seuil_degrade: 3,
+            };
+            f.ajouter_bus(config, r.noeud()).await.unwrap();
+        }
+        Arc::new(f)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relances_sont_comptees() {
+        let j = journal();
+        let o = demarrer(vec![simple(
+            "a",
+            man("ma", &[]),
+            echoue("a", ErreurModule::Transitoire("essai".into()), &j),
+        )])
+        .unwrap();
+        laisser_faire(60).await;
+        let c = o.compteurs("a").unwrap();
+        // `B.relances` vaut 1 : le deuxième échec de la fenêtre mène en quarantaine.
+        assert_eq!(
+            (c.relances.limite, c.relances.courant, c.relances.maximum),
+            (1, 2, 2)
+        );
+        assert_eq!(c.relances.refus, 1);
+        assert_eq!(o.suivi("a").unwrap().etat(), EtatModule::Quarantaine);
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn demarrer_prend_les_bus_de_la_fabric() {
+        let j = journal();
+        let m = man_avec("ml", LIT_EMET, &[], &[], Duration::from_secs(1), B);
+        let fabric = fabric_avec(&["moteur"]).await;
+        let ressources = |f: Option<Arc<Fabric>>| Ressources {
+            fabric: f,
+            espaces: vec![],
+        };
+        let liaisons = |bus: &str| {
+            let mut v = lie("entree", bus);
+            v.extend(lie("sortie", bus));
+            v
+        };
+        let o = Orchestre::demarrer(
+            ressources(Some(fabric.clone())),
+            vec![a_lancer("l", m, liaisons("moteur"), sage("l", &j))],
+        )
+        .unwrap();
+        laisser_faire(1).await;
+        o.arreter().await;
+        let r = Orchestre::demarrer(
+            ressources(Some(fabric.clone())),
+            vec![a_lancer("l", m, liaisons("absent"), sage("l", &j))],
+        );
+        assert!(matches!(r, Err(ErreurRegistre::RoleNonLie { .. })));
+        let r = Orchestre::demarrer(
+            ressources(None),
+            vec![a_lancer("l", m, liaisons("moteur"), sage("l", &j))],
+        );
+        assert!(matches!(r, Err(ErreurRegistre::RoleNonLie { .. })));
+        laisser_faire(1).await;
+        assert_eq!(
+            lu(&j),
+            ["lance:l", "fin:l"],
+            "seul le premier assemblage a tourné"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deux_instances_ont_des_identites_distinctes() {
+        let fabric = fabric_avec(&["moteur"]).await;
+        let m = man_avec("ml", LIT_EMET, &[], &[], Duration::from_secs(1), B);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let entree = point_entree(move |ctx| {
+            let tx = tx.clone();
+            async move {
+                let abo = ctx
+                    .can_lire("entree", &[], Politique::Telemetrie, 4)
+                    .await
+                    .ok()
+                    .unwrap();
+                let em = ctx.can_emettre("sortie").ok().unwrap();
+                tx.send((ctx.instance().to_string(), abo, em)).await.ok();
+                ctx.arret().await;
+                Ok(bilan("propre"))
+            }
+        });
+        let liaisons = || {
+            let mut v = lie("entree", "moteur");
+            v.extend(lie("sortie", "moteur"));
+            v
+        };
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: Some(fabric),
+                espaces: vec![],
+            },
+            vec![
+                a_lancer("i1", m, liaisons(), entree.clone()),
+                a_lancer("i2", m, liaisons(), entree),
+            ],
+        )
+        .unwrap();
+        let mut modules = vec![rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+        modules.sort_by(|a, b| a.0.cmp(&b.0));
+        let [(_, mut a1, e1), (_, mut a2, e2)] = <[_; 2]>::try_from(modules).ok().unwrap();
+        let vue = |t: fluxrust_core::TrameBus| (t.trame.id(), t.sens);
+        let un_pas = Duration::from_millis(10);
+        e1.emettre(fluxrust_core::CanFrame::new(1, false, &[]).unwrap(), un_pas)
+            .await
+            .unwrap();
+        e2.emettre(fluxrust_core::CanFrame::new(2, false, &[]).unwrap(), un_pas)
+            .await
+            .unwrap();
+        // Chacun voit l'émission de l'autre, jamais la sienne.
+        for (abo, attendu) in [(&mut a1, 2), (&mut a2, 1)] {
+            match tokio::time::timeout(Duration::from_secs(1), abo.suivante())
+                .await
+                .unwrap()
+            {
+                Ok(Livraison::Trame(t)) => {
+                    assert_eq!(vue(t), (attendu, fluxrust_core::Sens::Emise))
+                }
+                autre => panic!("trame attendue, reçu {autre:?}"),
+            }
+            assert!(matches!(abo.suivante_sans_attente(), Ok(None)));
+        }
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chaque_instance_recoit_ses_propres_droits() {
+        use fluxrust_core::CanFrame;
+        let fabric = fabric_avec(&["x", "y"]).await;
+        const LIT1: &[Besoin] = &[Besoin {
+            capacite: "can.lire",
+            role: "entree",
+        }];
+        let deps: &'static [Dependance] = Box::leak(Box::new([dep("mb", false)]));
+        let ma = man_avec("ma", LIT1, deps, &[], Duration::from_secs(1), B);
+        let mb = man_avec("mb", LIT1, &[], &[], Duration::from_secs(1), B);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let entree = point_entree(move |ctx| {
+            let tx = tx.clone();
+            async move {
+                let abo = ctx
+                    .can_lire("entree", &[], Politique::Telemetrie, 4)
+                    .await
+                    .ok()
+                    .unwrap();
+                ctx.pret();
+                tx.send((ctx.instance().to_string(), abo)).await.ok();
+                ctx.arret().await;
+                Ok(bilan("propre"))
+            }
+        });
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: Some(fabric.clone()),
+                espaces: vec![],
+            },
+            vec![
+                a_lancer("a", ma, lie("entree", "x"), entree.clone()),
+                a_lancer("b", mb, lie("entree", "y"), entree),
+            ],
+        )
+        .unwrap();
+        let mut modules = vec![rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+        modules.sort_by(|p, q| p.0.cmp(&q.0));
+        let [(_, mut aa), (_, mut ab)] = <[_; 2]>::try_from(modules).ok().unwrap();
+        let pas = Duration::from_millis(10);
+        let ex = fabric.emetteur(fabric.id("x").unwrap(), 0).unwrap();
+        let ey = fabric.emetteur(fabric.id("y").unwrap(), 0).unwrap();
+        ex.emettre(CanFrame::new(1, false, &[]).unwrap(), pas)
+            .await
+            .unwrap();
+        ey.emettre(CanFrame::new(2, false, &[]).unwrap(), pas)
+            .await
+            .unwrap();
+        sleep(pas).await;
+        // Chaque instance ne voit que le bus qui lui est lié.
+        for (abo, attendu) in [(&mut aa, 1), (&mut ab, 2)] {
+            match abo.suivante_sans_attente() {
+                Ok(Some(Livraison::Trame(t))) => assert_eq!(t.trame.id(), attendu),
+                autre => panic!("trame attendue, reçu {autre:?}"),
+            }
+            assert!(matches!(abo.suivante_sans_attente(), Ok(None)));
+        }
         o.arreter().await;
     }
 }
