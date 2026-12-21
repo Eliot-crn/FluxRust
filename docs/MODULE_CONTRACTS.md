@@ -118,7 +118,7 @@ Doit : chaque budget de D7 applicable aux capacités du module est renseigné. A
 Essai : module avec `can.lire` sans budget de file : refusé.
 
 **MOD-12 : refus typés.**
-Doit : chaque refus de MOD-03 et de MOD-05 à MOD-11 est une variante de `ErreurRegistre` (13 variantes), jamais une chaîne ni une panique. Le démarrage échoue en entier avant de lancer un module (rien n'est lancé à moitié).
+Doit : chaque refus de MOD-03 et de MOD-05 à MOD-11 est une variante de `ErreurRegistre` (14 variantes depuis D-05d), jamais une chaîne ni une panique. Le démarrage échoue en entier avant de lancer un module (rien n'est lancé à moitié).
 État actuel : n'existe pas.
 Essai : manifeste invalide ; plan §8.3 n° 14 ; aucun module démarré.
 
@@ -439,9 +439,19 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - Un rôle absent ou déclaré pour une autre capacité : `DroitRefuse` (lire n'implique jamais émettre). Un rôle déclaré sans ressource, lié à un bus absent, ou dont le droit ne correspond pas à la capacité du besoin : `NonLie`.
 - Conversions : `Fermee` (lancement terminé, bus arrêté, `Fabric` lâchée, orchestre arrêté) → `ErreurModule::Dependance` (relançable) ; `DroitRefuse` et `NonLie` → `Configuration` (non relançable) ; `BudgetEpuise` → `Ressource` (relançable).
 - `can_lire` refuse par `BudgetEpuise` plus de 32 filtres ou une capacité supérieure à 65 536 (plafonds de sûreté contre l'attaque A2 et l'avortement du processus A8 ; à revoir en D-09).
-- Budget `travaux` épuisé : `ErreurEmission::FilePleine`, compté dans `travaux.refus` (Q-35). Il borne les appels d'`emettre` non revenus, ni le débit ni la file du bus : la trame peut rester dans la file commune après le retour, et une échéance nulle permet de la remplir (attaque A1, correction en D-05d).
+- Budget `travaux` épuisé : `ErreurEmission::FilePleine`, compté dans `travaux.refus` (Q-35). Sens de `travaux` : voir les précisions D-05d.
 - `CompteursModule` : cinq `CompteurBudget` (limite, courant, maximum, refus) plus `refus_droits` et `indisponibles`. `disque_octets` n'a que sa limite jusqu'à D-05b2. `relances.courant` est la valeur vue au dernier échec (elle ne redescend pas quand la fenêtre glisse) ; `relances.refus` compte les quarantaines. Le maximum de `sessions` peut compter une demande ensuite refusée pour `file_entree`.
 - `EvenementRefus` : service, rôle pris au manifeste (jamais le texte du module), erreur, instant ; 32 événements par module. Un contexte d'un lancement mort compte ses refus sans les tracer.
 - Les poignées meurent à la fin du lancement qui les a obtenues et restent vivantes pendant `delai_arret`. Émettre sur une poignée morte : `DroitRefuse`, `refus_droits` compté ; lire : `Ferme`. Une émission déjà commencée quand le témoin s'éteint va au bout (bornée par `travaux`).
 - Pas d'écho (un module ne relit jamais ses émissions), pas de filtre accordé (`accordes` vide, Q-35). `superviser` seul donne un contexte sans aucun droit.
 - Frontière d'API, pas de sécurité : un module Rust du même processus peut la contourner par `unsafe`, un statique, `std::fs`, `std::net` ou `exit`. Elle ne vaut que si chaque pack est audité (Q-35, liste de onze points de l'analyse de menace).
+
+## Précisions de la phase D (D-05d, 22/12/2026)
+
+- `travaux` borne les émissions du module dont l'appel n'est pas revenu ou dont la demande est encore dans la file du bus ; il ne borne pas le débit. Après un `Echeance`, la part reste prise jusqu'à ce que le bus retire la demande : réémettre aussitôt peut rendre `FilePleine`, compté dans `travaux.refus` (Q-44).
+- Plafonds de sûreté du manifeste (Q-40) : `delai_arret` ≤ 60 s et `battement_max` ≤ 60 s, borne incluse. Au-delà : `ErreurRegistre::DureeHorsBornes { id, champ }` (`"delai_arret"` nommé d'abord, puis `"battement_max"`). Battement plus lent que 60 s : `battement_max: None`. Durées nulles acceptées. MOD-12 : 14 variantes.
+- A7b : `battement_max = Some(Duration::MAX)` faisait paniquer la supervision ; fermé pour tout manifeste par le plafond, ouvert (gravité basse) pour `superviser` appelé seul : correction en D-05b3 (`checked_add`).
+- `can_lire` garde son contrat : il attend tant que la file de commandes du bus est pleine, rend `Fermee` si le bus tombe pendant l'attente. Un `can_lire` oublié laisse un abonnement ouvert jusqu'à la purge et garde sa `session` : il ne pénalise que son module.
+- Un module dont un `Waker` panique perd son abonnement ou sa réponse, sans toucher le bus ni les autres modules.
+- Reste : aucun contrôle de la somme des `travaux` contre `capacite_emission` ; aucun budget de débit ; une demande morte garde sa place et sa part jusqu'à son tour ; `std::mem::forget` du futur d'`emettre` perd la part du module pour toujours (lui seul).
+- Proposition pour la liste d'audit des packs (Q-35), en attente de décision du propriétaire : aucun `Waker` écrit à la main ; aucun `Drop` qui panique ni charge de panique (`panic_any`) ; aucun futur de `can_lire` ou d'`emettre` gardé sans être sondé ; aucun `std::process::{abort, exit}`.
