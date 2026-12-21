@@ -409,3 +409,7 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - `config.lire` n'a pas de liaison : sa ressource est l'instance.
 - Une liaison vers une ressource inexistante, ou deux liaisons pour un même rôle, sont refusées (`RoleNonLie`, `LiaisonSansBesoin`).
 - Compatibilité d'API : le runtime doit être au moins à la version visée par le module (`API.satisfait(manifeste.api)`).
+- Erreur ou panique alors que l'arrêt est déjà demandé : traitée comme une erreur pendant l'arrêt, bilan incomplet, sans relance (D-03a).
+- Le battement est surveillé dès le lancement, donc aussi en `Demarrage` : un module qui déclare `battement_max` et reste bloqué avant `pret()` est mis en échec (lève en partie le point ouvert « échéance de `pret()` »).
+- `Reglages::du_manifeste` dérive les réglages du superviseur du manifeste ; l'historique des transitions est borné à 32 entrées.
+- `Suivi::attendre(etat)` observe l'état courant : un état traversé brièvement peut ne pas être vu ; l'historique fait foi.
