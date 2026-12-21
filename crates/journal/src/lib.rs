@@ -19,7 +19,7 @@ fn non_representable(trame: &CanFrame) -> bool {
 /// Attente maximale quand un autre processus tient la base.
 const ATTENTE_BASE: Duration = Duration::from_secs(5);
 /// Pause maximale entre deux trames au rejeu : un saut d'horloge ne bloque pas le rejeu.
-const ECART_MAX: Duration = Duration::from_secs(10);
+pub const ECART_MAX: Duration = Duration::from_secs(10);
 
 /// Version du format de fichier écrite par cette version (JRN-39).
 const VERSION_SCHEMA: i64 = 1;
@@ -1588,55 +1588,231 @@ fn fusionner_un(fichier: &Path) -> Result<(), ErreurJournal> {
         .map_err(base)
 }
 
-/// Module supervisé : rejoue le flux enregistré sur `tx`, avec les mêmes écarts de temps.
-/// `chemin` est la base sans date (`donnees/enregistreur.db`) : tous ses fichiers du jour sont lus
-/// dans l'ordre, un trou entre deux jours compris.
-/// `facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite. Doit être > 0.
-/// Aucun fichier : erreur, rien n'est créé.
-/// Termine après la dernière trame (`Ok`), ou tout de suite si plus personne n'écoute `tx`.
-/// Une relance recommence depuis le début.
-pub async fn rejouer(
-    chemin: PathBuf,
-    flux: &'static str,
-    tx: broadcast::Sender<CanFrame>,
-    facteur: f64,
-) -> Result<(), String> {
-    if facteur.is_nan() || facteur <= 0.0 {
-        return Err("facteur de rejeu : doit être > 0".into());
+/// Réglages d'un rejeu. Aucune valeur par défaut.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReglagesRejeu {
+    /// 1.0 = temps réel, 2.0 = deux fois plus vite. Doit être > 0.
+    pub facteur: f64,
+    /// Pause maximale entre deux trames, appliquée après division par `facteur`.
+    pub ecart_max: Duration,
+}
+
+/// Ce qu'un rejeu a fait et ce qui manquait dans les fichiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BilanRejeu {
+    pub rejouees: u64,
+    pub fichiers_lus: u64,
+    /// Lignes de `trous` du flux dans les fichiers lus.
+    pub trous: u64,
+    /// Somme de leurs `nombre` quand il est connu.
+    pub perdues_connues: u64,
+    /// Trous dont le nombre est inconnu.
+    pub trous_de_nombre_inconnu: u64,
+    /// Fichiers d'avant le format v1 : leurs pertes ne sont pas connues.
+    pub fichiers_v0: u64,
+    /// Fichiers dont la lecture est incomplète (ouverture, lecture des trous ou ligne abîmée en échec).
+    /// Un fichier dont seule la lecture des trous a échoué y figure, alors que ses trames ont été rejouées.
+    pub fichiers_abimes: Vec<PathBuf>,
+    /// Fichiers qui avaient encore un `-wal` à côté d'eux au moment de la lecture.
+    pub fichiers_en_wal: Vec<PathBuf>,
+    /// Jours sans fichier entre le premier et le dernier fichier.
+    pub jours_manquants: u64,
+    /// Vrai si le rejeu s'est arrêté parce que plus personne n'écoutait `tx`.
+    pub interrompu: bool,
+}
+
+impl BilanRejeu {
+    /// Rien ne manque : aucun trou, aucun fichier v0, abîmé ou en WAL, aucun jour manquant, non interrompu.
+    pub fn complet(&self) -> bool {
+        self.trous == 0
+            && self.fichiers_v0 == 0
+            && self.fichiers_abimes.is_empty()
+            && self.fichiers_en_wal.is_empty()
+            && self.jours_manquants == 0
+            && !self.interrompu
     }
-    // La lecture se fait trame par trame dans une tâche bloquante : rien n'est chargé en entier.
-    let (envoi, mut recues) = mpsc::channel::<Enregistrement>(LOT);
-    let lecture = tokio::task::spawn_blocking(move || -> Result<(), ErreurJournal> {
-        for fichier in fichiers_du_flux(&chemin)? {
-            if envoi.is_closed() {
-                break;
-            }
-            Journal::ouvrir_lecture(&fichier)?
-                .lire_par(flux, |e| envoi.blocking_send(e).is_ok())?;
+}
+
+/// Échec d'un rejeu : seuls les défauts qui empêchent de rejouer. Une corruption n'en est pas un.
+#[derive(Debug)]
+pub enum ErreurRejeu {
+    /// `facteur` nul, négatif ou non numérique.
+    Facteur,
+    /// Aucun fichier du jour, ou dossier illisible.
+    Fichiers(ErreurJournal),
+    /// Défaut interne (tâche de lecture).
+    Interne(String),
+}
+
+impl std::fmt::Display for ErreurRejeu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Facteur => write!(f, "facteur de rejeu : doit être > 0"),
+            Self::Fichiers(e) => write!(f, "fichiers du rejeu : {e}"),
+            Self::Interne(m) => write!(f, "défaut interne du rejeu : {m}"),
         }
-        Ok(())
-    });
-    let mut precedent: Option<i64> = None;
-    while let Some(e) = recues.recv().await {
-        if let Some(p) = precedent {
-            let ecart =
-                Duration::from_micros(((e.horodatage_us - p).max(0) as f64 / facteur) as u64)
-                    .min(ECART_MAX);
-            if !ecart.is_zero() {
-                tokio::time::sleep(ecart).await;
-            }
+    }
+}
+
+impl std::error::Error for ErreurRejeu {}
+
+/// Numéro de jour UTC d'une date civile : inverse de `date_du_jour` (H. Hinnant).
+fn numero_du_jour(annee: i64, mois: u32, jour: u32) -> i64 {
+    let a = annee - i64::from(mois <= 2);
+    let ere = a.div_euclid(400);
+    let annee_ere = a.rem_euclid(400);
+    let mois_decale = i64::from(if mois > 2 { mois - 3 } else { mois + 9 }); // 0 = mars
+    let jour_annee = (153 * mois_decale + 2) / 5 + i64::from(jour) - 1;
+    let doe = annee_ere * 365 + annee_ere / 4 - annee_ere / 100 + jour_annee;
+    ere * 146_097 + doe - 719_468
+}
+
+/// Jour UTC lu dans le nom `<nom>-AAAA-MM-JJ.db`.
+fn jour_du_fichier(fichier: &Path) -> Option<i64> {
+    let nom = fichier.file_name()?.to_str()?.strip_suffix(".db")?;
+    let date = nom.get(nom.len().checked_sub(10)?..)?;
+    let mut champs = date.split('-');
+    let a = champs.next()?.parse::<i64>().ok()?;
+    let m = champs.next()?.parse::<u32>().ok()?;
+    let j = champs.next()?.parse::<u32>().ok()?;
+    ((1..=12).contains(&m) && (1..=31).contains(&j)).then(|| numero_du_jour(a, m, j))
+}
+
+/// Jours sans fichier entre deux fichiers consécutifs (liste triée).
+fn jours_manquants(fichiers: &[PathBuf]) -> u64 {
+    let jours: Vec<i64> = fichiers.iter().filter_map(|f| jour_du_fichier(f)).collect();
+    jours
+        .windows(2)
+        .map(|p| (p[1] - p[0] - 1).max(0) as u64)
+        .fold(0, u64::saturating_add)
+}
+
+/// Lit les fichiers un par un et envoie leurs trames. Compte tout ce qui manque.
+/// Ne s'arrête que si `envoi` est fermé. `rejouees`, `jours_manquants` et `interrompu` sont laissés à 0.
+fn lire_les_fichiers(
+    fichiers: &[PathBuf],
+    flux: &str,
+    envoi: &mpsc::Sender<Enregistrement>,
+) -> BilanRejeu {
+    let mut bilan = BilanRejeu {
+        rejouees: 0,
+        fichiers_lus: 0,
+        trous: 0,
+        perdues_connues: 0,
+        trous_de_nombre_inconnu: 0,
+        fichiers_v0: 0,
+        fichiers_abimes: Vec::new(),
+        fichiers_en_wal: Vec::new(),
+        jours_manquants: 0,
+        interrompu: false,
+    };
+    for fichier in fichiers {
+        let mut annexe = fichier.clone().into_os_string();
+        annexe.push("-wal");
+        if Path::new(&annexe).exists() {
+            bilan.fichiers_en_wal.push(fichier.clone());
         }
-        precedent = Some(e.horodatage_us);
-        if tx.send(e.trame).is_err() {
+        let Ok(journal) = Journal::ouvrir_lecture(fichier) else {
+            bilan.fichiers_abimes.push(fichier.clone());
+            continue;
+        };
+        bilan.fichiers_lus += 1;
+        let mut abime = false;
+        match journal.version() {
+            Ok(0) => bilan.fichiers_v0 += 1,
+            Ok(_) => {
+                let lu = journal.trous_par(flux, |t| {
+                    bilan.trous += 1;
+                    match t.nombre {
+                        Some(n) => {
+                            bilan.perdues_connues = bilan.perdues_connues.saturating_add(n);
+                        }
+                        None => bilan.trous_de_nombre_inconnu += 1,
+                    }
+                    true
+                });
+                abime |= lu.is_err();
+            }
+            Err(_) => abime = true,
+        }
+        let mut ferme = false;
+        abime |= journal
+            .lire_par(flux, |e| {
+                ferme = envoi.blocking_send(e).is_err();
+                !ferme
+            })
+            .is_err();
+        if abime {
+            bilan.fichiers_abimes.push(fichier.clone());
+        }
+        if ferme {
             break;
         }
     }
+    bilan
+}
+
+/// Module supervisé : rejoue le flux enregistré sur `tx`, avec les mêmes écarts de temps.
+/// `chemin` est la base sans date (`donnees/enregistreur.db`) : tous ses fichiers du jour sont lus
+/// dans l'ordre (par date, puis par `id`), un jour sans fichier entre deux jours compris.
+/// Les pauses suivent des échéances absolues depuis la première trame : un retard est rattrapé.
+/// Aucun fichier : `Err(Fichiers)`, rien n'est créé. Le rejeu ne modifie aucun fichier.
+/// Une corruption (fichier ou ligne abîmés) n'arrête pas le rejeu : elle est dite dans le bilan,
+/// rendu en `Ok` (une erreur ferait recommencer le rejeu depuis le début).
+/// Termine après la dernière trame, ou tout de suite si plus personne n'écoute `tx`.
+pub async fn rejouer(
+    chemin: PathBuf,
+    flux: &'static str,
+    reglages: ReglagesRejeu,
+    tx: broadcast::Sender<CanFrame>,
+) -> Result<BilanRejeu, ErreurRejeu> {
+    let ReglagesRejeu { facteur, ecart_max } = reglages;
+    if facteur.is_nan() || facteur <= 0.0 {
+        return Err(ErreurRejeu::Facteur);
+    }
+    // La lecture se fait trame par trame dans une tâche bloquante : rien n'est chargé en entier.
+    let (envoi, mut recues) = mpsc::channel::<Enregistrement>(LOT);
+    let lecture = tokio::task::spawn_blocking(move || {
+        // La lecture du dossier est bloquante : elle se fait ici, pas dans la tâche async.
+        let fichiers = fichiers_du_flux(&chemin)?;
+        let manquants = jours_manquants(&fichiers);
+        Ok::<_, ErreurJournal>((lire_les_fichiers(&fichiers, flux, &envoi), manquants))
+    });
+    let mut rejouees = 0u64;
+    let mut interrompu = false;
+    // Échéance absolue : `depart` pris à la première trame, `cumul` = somme des écarts.
+    let mut depart: Option<tokio::time::Instant> = None;
+    let mut cumul = Duration::ZERO;
+    let mut precedent = 0i64;
+    while let Some(e) = recues.recv().await {
+        let origine = *depart.get_or_insert_with(tokio::time::Instant::now);
+        if rejouees > 0 {
+            let ecart = Duration::from_micros(
+                ((e.horodatage_us - precedent).max(0) as f64 / facteur) as u64,
+            )
+            .min(ecart_max);
+            cumul = cumul.saturating_add(ecart);
+            if let Some(echeance) = origine.checked_add(cumul) {
+                tokio::time::sleep_until(echeance).await;
+            }
+        }
+        precedent = e.horodatage_us;
+        if tx.send(e.trame).is_err() {
+            interrompu = true;
+            break;
+        }
+        rejouees += 1;
+    }
     // Fermer la file avant d'attendre la lecture : sinon elle reste bloquée sur `blocking_send`.
     drop(recues);
-    lecture
+    let (mut bilan, manquants) = lecture
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(|e| ErreurRejeu::Interne(e.to_string()))?
+        .map_err(ErreurRejeu::Fichiers)?;
+    bilan.rejouees = rejouees;
+    bilan.jours_manquants = manquants;
+    bilan.interrompu = interrompu;
+    Ok(bilan)
 }
 
 /// Échec d'un handshake.
@@ -1712,6 +1888,13 @@ mod tests {
                 true
             })?;
             Ok(resultat)
+        }
+    }
+
+    fn reglages_rejeu(facteur: f64) -> ReglagesRejeu {
+        ReglagesRejeu {
+            facteur,
+            ecart_max: ECART_MAX,
         }
     }
 
@@ -1793,7 +1976,9 @@ mod tests {
             .unwrap();
 
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
-        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
+            .await
+            .unwrap();
         assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(2)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(3)));
@@ -1812,7 +1997,9 @@ mod tests {
         }
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
         let debut = tokio::time::Instant::now();
-        rejouer(chemin.clone(), "bus", sortie, 2.0).await.unwrap();
+        rejouer(chemin.clone(), "bus", reglages_rejeu(2.0), sortie)
+            .await
+            .unwrap();
         assert_eq!(debut.elapsed(), Duration::from_millis(200));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(2)));
@@ -1824,7 +2011,8 @@ mod tests {
         let chemin = chemin_test("absent");
         effacer(&chemin);
         let (tx, _) = canal::<CanFrame>(1);
-        assert!(rejouer(chemin.clone(), "bus", tx, 1.0).await.is_err());
+        let r = rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), tx).await;
+        assert!(matches!(r, Err(ErreurRejeu::Fichiers(_))));
         assert!(!chemin.exists(), "le rejeu ne doit rien créer");
     }
 
@@ -1899,7 +2087,9 @@ mod tests {
                 .unwrap();
         }
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
-        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
+            .await
+            .unwrap();
         assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(2)));
         effacer(&chemin);
@@ -1908,10 +2098,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rejeu_s_arrete_sur_une_ligne_invalide() {
+    async fn rejeu_continue_apres_une_ligne_invalide() {
         let chemin = chemin_test("ligne-invalide");
         effacer(&chemin);
-        // Valide, invalide, valide : la troisième trame ne doit jamais partir.
+        // Valide, invalide, valide : la troisième trame ne part pas, le rejeu continue sans erreur.
         let mut j = Journal::ouvrir(du_jour(&chemin)).unwrap();
         j.ecrire_lot("bus", &[(1_000, trame(1))]).unwrap();
         // can_id 2048 : hors plage pour une trame standard, donc refusée à la lecture.
@@ -1925,7 +2115,11 @@ mod tests {
         j.ecrire_lot("bus", &[(3_000, trame(3))]).unwrap();
         drop(j);
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
-        assert!(rejouer(chemin.clone(), "bus", sortie, 1.0).await.is_err());
+        let bilan = rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
+            .await
+            .unwrap();
+        assert_eq!(bilan.fichiers_abimes, vec![du_jour(&chemin)]);
+        assert!(!bilan.complet());
         assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
         assert_eq!(suivant(&mut lecteur).await, None);
         effacer(&chemin);
@@ -2039,7 +2233,9 @@ mod tests {
         let (sortie, lecteur) = canal::<CanFrame>(16);
         drop(lecteur);
         let debut = tokio::time::Instant::now();
-        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
+            .await
+            .unwrap();
         assert_eq!(debut.elapsed(), Duration::ZERO);
         effacer(&chemin);
     }
@@ -2059,7 +2255,7 @@ mod tests {
         drop(lecteur);
         let resultat = tokio::time::timeout(
             Duration::from_secs(10),
-            rejouer(chemin.clone(), "bus", sortie, 1.0),
+            rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie),
         )
         .await;
         assert!(resultat.is_ok(), "rejouer est resté bloqué");
@@ -2116,7 +2312,9 @@ mod tests {
         }
         let (sortie, _lecteur) = canal::<CanFrame>(16);
         let debut = tokio::time::Instant::now();
-        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
+            .await
+            .unwrap();
         assert_eq!(debut.elapsed(), ECART_MAX);
         effacer(&chemin);
     }
@@ -2124,8 +2322,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rejeu_refuse_un_facteur_nul() {
         let (tx, _) = canal::<CanFrame>(1);
-        let r = rejouer(chemin_test("inutile"), "bus", tx, 0.0).await;
-        assert!(r.is_err());
+        let r = rejouer(chemin_test("inutile"), "bus", reglages_rejeu(0.0), tx).await;
+        assert!(matches!(r, Err(ErreurRejeu::Facteur)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2232,7 +2430,9 @@ mod tests {
             .collect();
         assert_eq!(relues, vec![trame(1), trame(4)]);
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
-        rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
+        rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
+            .await
+            .unwrap();
         assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
         assert_eq!(suivant(&mut lecteur).await, Some(trame(4)));
         effacer(&chemin);
@@ -3233,5 +3433,315 @@ mod tests {
         assert_eq!(suivi.sortir_de_panne(), None);
         // Une nouvelle série logue de nouveau à son entrée.
         assert!(suivi.entrer_en_panne(1));
+    }
+
+    // ---- Rejeu : bilan, corruption, jours manquants, échéances absolues ----
+
+    const JOUR_US: i64 = 86_400_000_000;
+
+    /// Écrit un fichier du jour numéro `jour` : `(décalage en µs dans le jour, octet)`.
+    fn ecrire_jour(chemin: &Path, jour: i64, trames: &[(i64, u8)]) {
+        let lot: Vec<(i64, CanFrame)> = trames
+            .iter()
+            .map(|&(dec, o)| (jour * JOUR_US + dec, trame(o)))
+            .collect();
+        let mut j = Journal::ouvrir(fichier_du_jour(chemin, jour)).unwrap();
+        j.ecrire_lot("bus", &lot).unwrap();
+        // Hors WAL, comme `enregistrer` le laisse : une lecture seule ne crée alors aucun annexe.
+        finir(j).unwrap();
+    }
+
+    /// Efface les fichiers des jours donnés, avec leurs annexes.
+    fn effacer_jours(chemin: &Path, jours: &[i64]) {
+        for &j in jours {
+            let f = fichier_du_jour(chemin, j);
+            for ext in ["db", "db-wal", "db-shm"] {
+                let _ = std::fs::remove_file(f.with_extension(ext));
+            }
+        }
+    }
+
+    /// Rejoue avec le facteur donné et rend le bilan et les trames reçues.
+    async fn rejouer_et_lire(chemin: &Path, facteur: f64) -> (BilanRejeu, Vec<CanFrame>) {
+        let (sortie, mut lecteur) = canal::<CanFrame>(64);
+        let bilan = rejouer(chemin.to_path_buf(), "bus", reglages_rejeu(facteur), sortie)
+            .await
+            .unwrap();
+        let mut recues = Vec::new();
+        while let Some(t) = suivant(&mut lecteur).await {
+            recues.push(t);
+        }
+        (bilan, recues)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_complet_rend_un_bilan_complet() {
+        let chemin = chemin_test("bilan-complet");
+        effacer_jours(&chemin, &[0, 1]);
+        ecrire_jour(&chemin, 0, &[(1_000, 1), (2_000, 2)]);
+        ecrire_jour(&chemin, 1, &[(1_000, 3)]);
+        let (bilan, recues) = rejouer_et_lire(&chemin, 1.0).await;
+        effacer_jours(&chemin, &[0, 1]);
+        assert_eq!(recues, vec![trame(1), trame(2), trame(3)]);
+        assert_eq!(bilan.rejouees, 3);
+        assert_eq!(bilan.fichiers_lus, 2);
+        assert!(bilan.complet(), "{bilan:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_passe_au_fichier_suivant_apres_un_fichier_abime() {
+        let chemin = chemin_test("fichier-abime");
+        effacer_jours(&chemin, &[0, 1, 2]);
+        ecrire_jour(&chemin, 0, &[(1_000, 1)]);
+        std::fs::write(fichier_du_jour(&chemin, 1), vec![0xABu8; 4096]).unwrap();
+        ecrire_jour(&chemin, 2, &[(1_000, 3)]);
+        let (bilan, recues) = rejouer_et_lire(&chemin, 1.0).await;
+        effacer_jours(&chemin, &[0, 1, 2]);
+        assert_eq!(recues, vec![trame(1), trame(3)]);
+        assert_eq!(bilan.fichiers_abimes, vec![fichier_du_jour(&chemin, 1)]);
+        assert!(!bilan.complet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ligne_abimee_au_milieu_garde_le_debut_du_fichier() {
+        let chemin = chemin_test("ligne-milieu");
+        effacer_jours(&chemin, &[0, 1]);
+        {
+            let mut j = Journal::ouvrir(fichier_du_jour(&chemin, 0)).unwrap();
+            j.ecrire_lot("bus", &[(1_000, trame(1))]).unwrap();
+            j.conn
+                .execute(
+                    "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees)
+                     VALUES ('bus', 2000, 2048, 0, x'')",
+                    [],
+                )
+                .unwrap();
+            j.ecrire_lot("bus", &[(3_000, trame(3))]).unwrap();
+        }
+        ecrire_jour(&chemin, 1, &[(1_000, 4)]);
+        let (bilan, recues) = rejouer_et_lire(&chemin, 1.0).await;
+        effacer_jours(&chemin, &[0, 1]);
+        assert_eq!(recues, vec![trame(1), trame(4)]);
+        assert_eq!(bilan.fichiers_abimes, vec![fichier_du_jour(&chemin, 0)]);
+        assert_eq!(bilan.fichiers_lus, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bilan_compte_les_trous() {
+        let chemin = chemin_test("trous");
+        effacer_jours(&chemin, &[0]);
+        {
+            let mut j = Journal::ouvrir(fichier_du_jour(&chemin, 0)).unwrap();
+            j.ecrire_lot("bus", &[(1_000, trame(1))]).unwrap();
+            let session = j.ouvrir_session("bus", Niveau::Telemetrie, 1).unwrap();
+            for nombre in [Some(7), None] {
+                j.ecrire_trou(&Trou {
+                    session,
+                    flux: "bus".into(),
+                    apres_trame: Some(1),
+                    debut_us: 10,
+                    fin_us: 20,
+                    nombre,
+                    cause: Cause::AbonneLent,
+                })
+                .unwrap();
+            }
+        }
+        let (bilan, recues) = rejouer_et_lire(&chemin, 1.0).await;
+        effacer_jours(&chemin, &[0]);
+        assert_eq!(recues.len(), 1);
+        assert_eq!(bilan.trous, 2);
+        assert_eq!(bilan.perdues_connues, 7);
+        assert_eq!(bilan.trous_de_nombre_inconnu, 1);
+        assert!(!bilan.complet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fichier_v0_est_signale() {
+        let chemin = chemin_test("signale-v0");
+        effacer_jours(&chemin, &[0]);
+        let fichier = fichier_du_jour(&chemin, 0);
+        fichier_v0(&fichier);
+        let (bilan, recues) = rejouer_et_lire(&chemin, 1.0).await;
+        let version = version_brute(&fichier);
+        effacer_jours(&chemin, &[0]);
+        assert_eq!(recues.len(), 1);
+        assert_eq!(bilan.fichiers_v0, 1);
+        assert!(!bilan.complet());
+        assert_eq!(version, 0, "le rejeu ne migre pas");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jour_manquant_est_compte() {
+        for (nom, jours, attendu) in [("manque-1-3", [1, 3], 1), ("manque-1-2", [1, 2], 0)] {
+            let chemin = chemin_test(nom);
+            effacer_jours(&chemin, &jours);
+            for j in jours {
+                ecrire_jour(&chemin, j, &[(1_000, 1)]);
+            }
+            let (bilan, _) = rejouer_et_lire(&chemin, 1.0).await;
+            effacer_jours(&chemin, &jours);
+            assert_eq!(bilan.jours_manquants, attendu, "{nom}");
+            assert_eq!(bilan.complet(), attendu == 0, "{nom}");
+        }
+    }
+
+    #[test]
+    fn numero_de_jour_est_l_inverse_de_la_date() {
+        for jour in -100_000..100_000i64 {
+            let (a, m, d) = date_du_jour(jour);
+            assert_eq!(numero_du_jour(a, m, d), jour, "{a}-{m}-{d}");
+        }
+        // 29 février d'une année bissextile, et un jour avant 1970.
+        assert_eq!(numero_du_jour(2000, 2, 29), 11_016);
+        assert_eq!(numero_du_jour(2024, 2, 29) + 1, numero_du_jour(2024, 3, 1));
+        assert_eq!(numero_du_jour(1969, 12, 31), -1);
+        // Le jour se lit dans le nom du fichier.
+        let fichier = fichier_du_jour(Path::new("x/bus.db"), 11_016);
+        assert_eq!(jour_du_fichier(&fichier), Some(11_016));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fichier_avec_wal_est_signale() {
+        let chemin = chemin_test("signale-wal");
+        let source = chemin_test("signale-wal-src");
+        effacer_jours(&chemin, &[0]);
+        let fichier = fichier_du_jour(&chemin, 0);
+        fichier_avec_wal(&source, &fichier, 9);
+        let (bilan, _) = rejouer_et_lire(&chemin, 1.0).await;
+        effacer_jours(&chemin, &[0]);
+        assert_eq!(bilan.fichiers_en_wal, vec![fichier]);
+        assert!(!bilan.complet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_ne_cree_ni_ne_modifie_rien() {
+        let dossier =
+            std::env::temp_dir().join(format!("journal-test-{}-lecture", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dossier);
+        std::fs::create_dir_all(&dossier).unwrap();
+        let chemin = dossier.join("bus.db");
+        ecrire_jour(&chemin, 0, &[(1_000, 1), (2_000, 2)]);
+        ecrire_jour(&chemin, 1, &[(1_000, 3)]);
+        let etat = |d: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let m = e.metadata().unwrap();
+                    (e.file_name(), m.len(), m.modified().unwrap())
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let avant = etat(&dossier);
+        let (bilan, _) = rejouer_et_lire(&chemin, 1.0).await;
+        let apres = etat(&dossier);
+        let _ = std::fs::remove_dir_all(&dossier);
+        assert_eq!(bilan.rejouees, 3);
+        assert_eq!(avant, apres);
+    }
+
+    /// Reçoit les trames dans une tâche et note l'instant de chaque réception.
+    fn noter_les_instants(
+        mut lecteur: broadcast::Receiver<CanFrame>,
+    ) -> JoinHandle<Vec<tokio::time::Instant>> {
+        tokio::spawn(async move {
+            let mut instants = Vec::new();
+            while suivant(&mut lecteur).await.is_some() {
+                instants.push(tokio::time::Instant::now());
+            }
+            instants
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delais_sans_derive_cumulee() {
+        let chemin = chemin_test("sans-derive");
+        effacer_jours(&chemin, &[0]);
+        let ecarts_ms = [100u64, 250, 50, 700, 1];
+        let mut dec = 1_000i64;
+        let mut trames = vec![(dec, 0u8)];
+        for (i, e) in ecarts_ms.iter().enumerate() {
+            dec += *e as i64 * 1_000;
+            trames.push((dec, i as u8 + 1));
+        }
+        ecrire_jour(&chemin, 0, &trames);
+        let (sortie, lecteur) = canal::<CanFrame>(64);
+        let suivi = noter_les_instants(lecteur);
+        let depart = tokio::time::Instant::now();
+        rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
+            .await
+            .unwrap();
+        let instants = suivi.await.unwrap();
+        effacer_jours(&chemin, &[0]);
+        assert_eq!(instants.len(), 6);
+        let mut cumul = Duration::ZERO;
+        assert_eq!(instants[0], depart);
+        for (i, e) in ecarts_ms.iter().enumerate() {
+            cumul += Duration::from_millis(*e);
+            assert_eq!(instants[i + 1], depart + cumul, "trame {}", i + 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ecart_plafonne_par_le_reglage() {
+        let chemin = chemin_test("plafond-reglage");
+        effacer_jours(&chemin, &[0]);
+        ecrire_jour(&chemin, 0, &[(1_000, 1), (3_601_000_000, 2)]);
+        let (sortie, _lecteur) = canal::<CanFrame>(16);
+        let reglages = ReglagesRejeu {
+            facteur: 1.0,
+            ecart_max: Duration::from_secs(1),
+        };
+        let debut = tokio::time::Instant::now();
+        rejouer(chemin.clone(), "bus", reglages, sortie)
+            .await
+            .unwrap();
+        effacer_jours(&chemin, &[0]);
+        assert_eq!(debut.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn facteur_accelere() {
+        let chemin = chemin_test("facteur-2");
+        effacer_jours(&chemin, &[0]);
+        ecrire_jour(&chemin, 0, &[(0, 1), (1_000_000, 2), (4_000_000, 3)]);
+        let (sortie, _lecteur) = canal::<CanFrame>(16);
+        let debut = tokio::time::Instant::now();
+        rejouer(chemin.clone(), "bus", reglages_rejeu(2.0), sortie)
+            .await
+            .unwrap();
+        effacer_jours(&chemin, &[0]);
+        assert_eq!(debut.elapsed(), Duration::from_millis(2_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_interrompu_si_personne_n_ecoute() {
+        let chemin = chemin_test("interrompu");
+        effacer_jours(&chemin, &[0]);
+        ecrire_jour(&chemin, 0, &[(1_000_000, 1), (3_000_000, 2)]);
+        let (sortie, lecteur) = canal::<CanFrame>(16);
+        drop(lecteur);
+        let debut = tokio::time::Instant::now();
+        let bilan = rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
+            .await
+            .unwrap();
+        effacer_jours(&chemin, &[0]);
+        assert!(bilan.interrompu);
+        assert_eq!(bilan.rejouees, 0);
+        assert!(!bilan.complet());
+        assert_eq!(debut.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordre_suit_l_id_pas_l_horodatage() {
+        let chemin = chemin_test("ordre-id");
+        effacer_jours(&chemin, &[0]);
+        ecrire_jour(&chemin, 0, &[(5_000, 1), (3_000, 2), (1_000, 3)]);
+        let (_, recues) = rejouer_et_lire(&chemin, 1.0).await;
+        effacer_jours(&chemin, &[0]);
+        assert_eq!(recues, vec![trame(1), trame(2), trame(3)]);
     }
 }
