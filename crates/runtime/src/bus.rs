@@ -1,15 +1,17 @@
-//! Bus CAN logiciel, côté réception : registre de bus logiques, une tâche par bus qui lit son
-//! backend, date et numérote chaque trame, puis la distribue à des abonnés qui ont chacun leur file
-//! bornée (télémétrie : perte signalée ; strict : échec ou frein borné).
+//! Bus CAN logiciel : registre de bus logiques, une tâche par bus qui lit son backend, date et
+//! numérote chaque trame, puis la distribue à des abonnés qui ont chacun leur file bornée
+//! (télémétrie : perte signalée ; strict : échec ou frein borné). Côté émission : une file bornée
+//! par bus et une poignée `EmetteurCan` ; la trame émise est redistribuée (`Sens::Emise`) ; les
+//! `Timeout` répétés du backend mettent le bus en `Degrade`.
 //!
-//! Hors de ce fichier (paquets suivants) : émission, trames `Sens::Emise`, état `Degrade`, droits.
+//! Hors de ce fichier (paquets suivants) : droits, budgets par module, relance après panique.
 //! Ce que rien ne prouve ici : seul un backend virtuel a servi aux essais.
 
 use fluxrust_core::{nom_valide, CanDriver, CanFrame, DriverError, IdBus, Sens, TrameBus};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -116,13 +118,13 @@ pub struct ConfigBus {
     /// Identifiant propre au backend, passé tel quel à `CanDriver::open`.
     pub backend_id: String,
     pub fd_autorise: bool,
-    /// File d'émission (utilisée au paquet suivant) ; au moins 1.
+    /// Taille de la file d'émission du bus ; au moins 1.
     pub capacite_emission: usize,
     /// Frein du niveau strict ; nul = échec immédiat.
     pub delai_frein: Duration,
     /// Attente entre deux essais de reconnexion ; non nulle.
     pub attente_reconnexion: Duration,
-    /// Nombre de `Timeout` consécutifs avant `Degrade` (utilisé au paquet suivant) ; au moins 1.
+    /// Nombre de `Timeout` consécutifs du backend avant `Degrade` ; au moins 1.
     pub seuil_degrade: u32,
 }
 
@@ -157,15 +159,61 @@ impl std::fmt::Display for ErreurBus {
 
 impl std::error::Error for ErreurBus {}
 
+/// Pourquoi une émission a échoué. Un module ne voit jamais `DriverError`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErreurEmission {
+    /// La file d'émission du bus est pleine : refus immédiat.
+    FilePleine,
+    /// L'échéance de l'appelant est passée, ou le pilote a rendu `Timeout`.
+    /// Si la trame avait déjà été donnée au pilote, son sort est indéterminé.
+    Echeance,
+    /// Le bus est `Deconnecte` : rien n'est gardé pour plus tard.
+    BusDeconnecte,
+    /// La tâche du bus est arrêtée (arrêt demandé ou panique).
+    BusArrete,
+    /// Trame FD sur un bus classique, ou `DriverError::Invalid` du pilote.
+    TrameInvalide,
+    /// Droit d'émettre absent. Jamais rendu par ce fichier : réservé au contexte des modules (D-05).
+    DroitRefuse,
+}
+
+impl std::fmt::Display for ErreurEmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let texte = match self {
+            Self::FilePleine => "file d'émission pleine",
+            Self::Echeance => "échéance d'émission dépassée",
+            Self::BusDeconnecte => "bus déconnecté",
+            Self::BusArrete => "bus arrêté",
+            Self::TrameInvalide => "trame invalide pour ce bus",
+            Self::DroitRefuse => "droit d'émettre refusé",
+        };
+        f.write_str(texte)
+    }
+}
+
+impl std::error::Error for ErreurEmission {}
+
+/// États d'une trame émise (FAB-14). Un état ne prouve que ce qu'il dit.
+/// Où le lire : `EnFile` = `Instantane.en_file` ; `AccepteeBackend` = `Instantane.emises` et le `Ok`
+/// de `emettre` ; `LivreePairVirtuel` = `CompteursVirtuels.livrees` du réseau virtuel (le bus logiciel
+/// ne le sait pas) ; `Echec` = l'`Err` de `emettre` et les compteurs d'émission d'`Instantane`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtatEmission {
+    EnFile,
+    AccepteeBackend,
+    LivreePairVirtuel,
+    Echec,
+}
+
 /// Compteurs d'un bus, copiés à un instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Instantane {
     pub etat: EtatBus,
     /// Trames distribuables sorties du backend.
     pub recues: u64,
-    /// 0 dans ce paquet.
+    /// Trames acceptées par le pilote (`send` a rendu `Ok`).
     pub emises: u64,
-    /// 0 dans ce paquet.
+    /// Émissions refusées parce que la file d'émission était pleine.
     pub rejetees: u64,
     /// Somme des pertes des abonnés. Télémétrie : comptée quand l'abonné lit la marque de perte.
     pub perdues: u64,
@@ -179,6 +227,18 @@ pub struct Instantane {
     pub reconnexions: u64,
     /// Abonnements ouverts en ce moment.
     pub abonnements: u64,
+    /// Émissions en attente dans la file, en ce moment (0 si le bus est arrêté).
+    pub en_file: u64,
+    /// Trames écartées de la file sans être envoyées (échéance ou abandon de l'appelant).
+    pub echeances: u64,
+    /// Appelant parti alors que la trame était chez le pilote.
+    pub echeances_apres_remise: u64,
+    /// Émissions refusées par `BusDeconnecte`.
+    pub emissions_coupees: u64,
+    /// `DriverError::Timeout` rendus par le pilote (`recv` et `send`).
+    pub timeouts: u64,
+    /// Changements d'état du bus.
+    pub transitions: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +257,13 @@ struct CptBus {
     retardees: AtomicU64,
     reconnexions: AtomicU64,
     abonnements: AtomicU64,
+    emises: AtomicU64,
+    rejetees: AtomicU64,
+    echeances: AtomicU64,
+    echeances_apres_remise: AtomicU64,
+    emissions_coupees: AtomicU64,
+    timeouts: AtomicU64,
+    transitions: AtomicU64,
 }
 
 #[derive(Default)]
@@ -214,6 +281,8 @@ struct Bus {
     nom: NomBus,
     delai_frein: Duration,
     commandes: mpsc::Sender<AboTache>,
+    emissions: mpsc::Sender<Demande>,
+    fd_autorise: bool,
     arret: watch::Sender<bool>,
     etat: watch::Receiver<EtatBus>,
     compteurs: Arc<CptBus>,
@@ -263,6 +332,7 @@ impl Fabric {
             .map_err(ErreurBus::Ouverture)?;
         let id = IdBus::new(numero);
         let (cmd_tx, cmd_rx) = mpsc::channel(FILE_COMMANDES);
+        let (emi_tx, emi_rx) = mpsc::channel(config.capacite_emission);
         let (arret_tx, arret_rx) = watch::channel(false);
         let (etat_tx, etat_rx) = watch::channel(EtatBus::Actif);
         let compteurs = Arc::new(CptBus::default());
@@ -274,9 +344,16 @@ impl Fabric {
             bus: id,
             horloge: self.horloge,
             cpt: compteurs.clone(),
-            etat: GardeEtat(etat_tx),
+            etat: GardeEtat {
+                tx: etat_tx,
+                cpt: compteurs.clone(),
+                bus: id,
+            },
             arret: arret_rx,
             commandes: cmd_rx,
+            emissions: emi_rx,
+            seuil: config.seuil_degrade,
+            timeouts_suite: 0,
             abos: Vec::new(),
             seq: 0,
         };
@@ -289,6 +366,8 @@ impl Fabric {
             nom,
             delai_frein: config.delai_frein,
             commandes: cmd_tx,
+            emissions: emi_tx,
+            fd_autorise: config.fd_autorise,
             arret: arret_tx,
             etat: etat_rx,
             compteurs,
@@ -310,7 +389,7 @@ impl Fabric {
         self.bus.get(usize::from(bus.numero()))
     }
 
-    /// `qui` : identité de l'abonné (servira à ne pas lui renvoyer ses propres émissions).
+    /// `qui` : identité de l'abonné ; sans `echo`, il ne reçoit pas les trames émises sous la même identité.
     /// `accordes` : filtre imposé par les droits ; `demandes` : filtre voulu par l'abonné.
     #[allow(clippy::too_many_arguments)]
     pub async fn abonner(
@@ -327,9 +406,6 @@ impl Fabric {
         if capacite == 0 || capacite > CAPACITE_MAX {
             return Err(ErreurBus::Capacite);
         }
-        // Écart au cahier : `qui` et `echo` ne servent qu'à l'émission (paquet suivant) ; ils ne
-        // sont pas stockés ici pour ne pas porter de champ jamais lu.
-        let _ = (qui, echo);
         let (sortie, entree) = match politique {
             Politique::Telemetrie => {
                 let (tx, rx) = broadcast::channel(capacite);
@@ -344,6 +420,8 @@ impl Fabric {
         let raison = Arc::new(AtomicU8::new(RAISON_FERME));
         let cpt = Arc::new(CptAbo::default());
         let abo = AboTache {
+            qui,
+            echo,
             accordes: accordes.to_vec(),
             demandes: demandes.to_vec(),
             sortie,
@@ -364,6 +442,22 @@ impl Fabric {
         })
     }
 
+    /// Poignée d'émission sur `bus`. `qui` : la même identité que celle donnée à `abonner` pour ne
+    /// pas se relire. Erreurs : `BusInconnu`, `Arrete` (tâche du bus terminée).
+    pub fn emetteur(&self, bus: IdBus, qui: u64) -> Result<EmetteurCan, ErreurBus> {
+        let b = self.entree(bus).ok_or(ErreurBus::BusInconnu)?;
+        if *b.etat.borrow() == EtatBus::Arrete || b.emissions.is_closed() {
+            return Err(ErreurBus::Arrete);
+        }
+        Ok(EmetteurCan {
+            file: b.emissions.clone(),
+            qui,
+            fd_autorise: b.fd_autorise,
+            etat: b.etat.clone(),
+            cpt: b.compteurs.clone(),
+        })
+    }
+
     pub fn etat(&self, bus: IdBus) -> Option<EtatBus> {
         self.entree(bus).map(|b| *b.etat.borrow())
     }
@@ -375,8 +469,8 @@ impl Fabric {
         Some(Instantane {
             etat,
             recues: c.recues.load(Relaxed),
-            emises: 0,
-            rejetees: 0,
+            emises: c.emises.load(Relaxed),
+            rejetees: c.rejetees.load(Relaxed),
             perdues: c.perdues.load(Relaxed),
             filtrees: c.filtrees.load(Relaxed),
             invalides: c.invalides.load(Relaxed),
@@ -388,6 +482,16 @@ impl Fabric {
             } else {
                 c.abonnements.load(Relaxed)
             },
+            en_file: if etat == EtatBus::Arrete {
+                0
+            } else {
+                (b.emissions.max_capacity() - b.emissions.capacity()) as u64
+            },
+            echeances: c.echeances.load(Relaxed),
+            echeances_apres_remise: c.echeances_apres_remise.load(Relaxed),
+            emissions_coupees: c.emissions_coupees.load(Relaxed),
+            timeouts: c.timeouts.load(Relaxed),
+            transitions: c.transitions.load(Relaxed),
         })
     }
 
@@ -462,8 +566,65 @@ impl AbonnementCan {
     }
 }
 
+/// Poignée d'émission sur un bus, pour une identité `qui`.
+pub struct EmetteurCan {
+    file: mpsc::Sender<Demande>,
+    qui: u64,
+    fd_autorise: bool,
+    etat: watch::Receiver<EtatBus>,
+    cpt: Arc<CptBus>,
+}
+
+impl EmetteurCan {
+    /// Met la trame en file et attend que le pilote l'accepte (`CanDriver::send` a rendu `Ok`),
+    /// au plus `echeance`. `Ok` ne prouve ni la remise à un pair, ni une présence sur un fil.
+    /// Sûr à l'annulation : abandonné, la trame encore en file n'est pas envoyée ; déjà donnée au
+    /// pilote, son sort est indéterminé.
+    pub async fn emettre(&self, trame: CanFrame, echeance: Duration) -> Result<(), ErreurEmission> {
+        // Aucun `.await` avant l'attente de la réponse : refus immédiats, file bornée.
+        if trame.is_fd() && !self.fd_autorise {
+            self.cpt.invalides.fetch_add(1, Relaxed);
+            return Err(ErreurEmission::TrameInvalide);
+        }
+        let etat = *self.etat.borrow();
+        if etat == EtatBus::Deconnecte {
+            self.cpt.emissions_coupees.fetch_add(1, Relaxed);
+            return Err(ErreurEmission::BusDeconnecte);
+        }
+        let (reponse, attente) = oneshot::channel();
+        let demande = Demande {
+            trame,
+            qui: self.qui,
+            reponse,
+        };
+        match self.file.try_send(demande) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.cpt.rejetees.fetch_add(1, Relaxed);
+                return Err(ErreurEmission::FilePleine);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(ErreurEmission::BusArrete),
+        }
+        // Lâcher `attente` (échéance ou annulation) est le signal que la tâche lit : `Demande.reponse`.
+        match tokio::time::timeout(echeance, attente).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(ErreurEmission::BusArrete),
+            Err(_) => Err(ErreurEmission::Echeance),
+        }
+    }
+}
+
+/// Une émission demandée, côté tâche.
+struct Demande {
+    trame: CanFrame,
+    qui: u64,
+    reponse: oneshot::Sender<Result<(), ErreurEmission>>,
+}
+
 /// Côté tâche d'un abonnement.
 struct AboTache {
+    qui: u64,
+    echo: bool,
     accordes: Vec<Filtre>,
     demandes: Vec<Filtre>,
     sortie: Sortie,
@@ -549,12 +710,41 @@ async fn arret_demande(arret: &mut watch::Receiver<bool>) {
     let _ = arret.wait_for(|a| *a).await;
 }
 
-/// Passe l'état à `Arrete` quand la tâche se termine, normalement ou par panique.
-struct GardeEtat(watch::Sender<EtatBus>);
+/// Seul point d'écriture de l'état du bus. Passe l'état à `Arrete` quand la tâche se termine,
+/// normalement ou par panique.
+struct GardeEtat {
+    tx: watch::Sender<EtatBus>,
+    cpt: Arc<CptBus>,
+    bus: IdBus,
+}
+
+impl GardeEtat {
+    fn lire(&self) -> EtatBus {
+        *self.tx.borrow()
+    }
+
+    /// Écrit le nouvel état ; s'il diffère, compte la transition et la trace (jamais de trame).
+    fn passer(&self, nouveau: EtatBus) {
+        let mut ancien = nouveau;
+        self.tx.send_if_modified(|e| {
+            ancien = *e;
+            if *e == nouveau {
+                false
+            } else {
+                *e = nouveau;
+                true
+            }
+        });
+        if ancien != nouveau {
+            self.cpt.transitions.fetch_add(1, Relaxed);
+            eprintln!("bus {} : {ancien:?} -> {nouveau:?}", self.bus.numero());
+        }
+    }
+}
 
 impl Drop for GardeEtat {
     fn drop(&mut self) {
-        self.0.send_replace(EtatBus::Arrete);
+        self.passer(EtatBus::Arrete);
     }
 }
 
@@ -569,42 +759,170 @@ struct Tache<D> {
     etat: GardeEtat,
     arret: watch::Receiver<bool>,
     commandes: mpsc::Receiver<AboTache>,
+    emissions: mpsc::Receiver<Demande>,
+    /// `config.seuil_degrade`.
+    seuil: u32,
+    timeouts_suite: u32,
     abos: Vec<AboTache>,
     seq: u64,
 }
 
 impl<D: CanDriver> Tache<D> {
     async fn executer(mut self) {
-        // `backend.recv()` doit être sûr à l'annulation : une commande ou l'arrêt l'interrompt.
+        // `backend.recv()` doit être sûr à l'annulation : une commande, une émission ou l'arrêt
+        // l'interrompt.
+        // Partage réception/émission : après chaque retour de `recv` traité, au plus une demande
+        // d'émission est servie par `try_recv` ; sous charge, c'est un pour un (aucune mesure ne
+        // le justifie encore, point ouvert de la spec §14).
+        // Pendant un `send`, la tâche ne lit pas le backend et ne sert pas les commandes : effet de
+        // tête de file, borné par l'échéance de l'appelant.
+        // Non fait : la dégradation par « file d'émission saturée de façon durable » (FAB-03) n'a
+        // pas de définition mesurée ; seule la répétition des `Timeout` dégrade.
         loop {
             tokio::select! {
                 biased;
                 () = arret_demande(&mut self.arret) => break,
                 Some(abo) = self.commandes.recv() => self.abos.push(abo),
-                r = self.backend.recv() => match r {
-                    Ok(trame) => {
-                        if self.distribuer(trame).await {
+                r = self.backend.recv() => {
+                    if self.apres_recv(r).await {
+                        break;
+                    }
+                    if let Ok(d) = self.emissions.try_recv() {
+                        if self.servir(d).await {
                             break;
                         }
                     }
-                    Err(DriverError::Invalid(_)) => {
-                        self.cpt.invalides.fetch_add(1, Relaxed);
-                        tokio::task::yield_now().await;
+                }
+                Some(d) = self.emissions.recv() => {
+                    if self.servir(d).await {
+                        break;
                     }
-                    Err(DriverError::Timeout) => tokio::task::yield_now().await,
-                    Err(DriverError::Disconnected) => {
-                        if self.reconnecter().await {
-                            break;
-                        }
-                    }
-                },
+                }
+            }
+        }
+        // Avant `close()`, qui n'est pas borné : plus d'émission acceptée, celles en file échouent.
+        self.emissions.close();
+        while let Ok(d) = self.emissions.try_recv() {
+            if d.reponse.is_closed() {
+                self.cpt.echeances.fetch_add(1, Relaxed);
+            } else {
+                let _ = d.reponse.send(Err(ErreurEmission::BusArrete));
             }
         }
         self.backend.close().await;
         // `self` tombe ici : les files des abonnés se ferment, l'état passe à `Arrete`.
     }
 
-    /// Vrai si l'arrêt a été demandé pendant la distribution.
+    /// Vrai si l'arrêt a été demandé.
+    async fn apres_recv(&mut self, r: Result<CanFrame, DriverError>) -> bool {
+        match r {
+            Ok(trame) => {
+                self.succes();
+                self.distribuer(trame).await
+            }
+            Err(DriverError::Invalid(_)) => {
+                self.cpt.invalides.fetch_add(1, Relaxed);
+                tokio::task::yield_now().await;
+                false
+            }
+            Err(DriverError::Timeout) => {
+                self.un_timeout();
+                tokio::task::yield_now().await;
+                false
+            }
+            Err(DriverError::Disconnected) => self.reconnecter().await,
+        }
+    }
+
+    /// Un succès du pilote (`recv` ou `send` a rendu `Ok`) : fin de la série de `Timeout`.
+    fn succes(&mut self) {
+        self.timeouts_suite = 0;
+        if self.etat.lire() == EtatBus::Degrade {
+            self.etat.passer(EtatBus::Actif);
+        }
+    }
+
+    fn un_timeout(&mut self) {
+        self.cpt.timeouts.fetch_add(1, Relaxed);
+        self.timeouts_suite = self.timeouts_suite.saturating_add(1);
+        if self.timeouts_suite >= self.seuil && self.etat.lire() == EtatBus::Actif {
+            self.etat.passer(EtatBus::Degrade);
+        }
+    }
+
+    /// Sert une demande d'émission, bus connecté. Vrai si l'arrêt a été demandé.
+    async fn servir(&mut self, d: Demande) -> bool {
+        let Demande {
+            trame,
+            qui,
+            mut reponse,
+        } = d;
+        // Appelant parti (échéance ou abandon) : la trame n'est jamais envoyée.
+        if reponse.is_closed() {
+            self.cpt.echeances.fetch_add(1, Relaxed);
+            return false;
+        }
+        let r = tokio::select! {
+            biased;
+            () = arret_demande(&mut self.arret) => {
+                // Sort de la trame indéterminé.
+                let _ = reponse.send(Err(ErreurEmission::BusArrete));
+                return true;
+            }
+            () = reponse.closed() => {
+                // `send` abandonné : sort indéterminé, pas de numéro.
+                self.cpt.echeances_apres_remise.fetch_add(1, Relaxed);
+                return false;
+            }
+            r = self.backend.send(trame) => r,
+        };
+        match r {
+            Ok(()) => {
+                self.succes();
+                self.seq += 1;
+                self.cpt.emises.fetch_add(1, Relaxed);
+                // Réponse avant la distribution ; appelant parti entre-temps : trame distribuée quand même.
+                if reponse.send(Ok(())).is_err() {
+                    self.cpt.echeances_apres_remise.fetch_add(1, Relaxed);
+                }
+                self.diffuser(trame, Sens::Emise, Some(qui)).await
+            }
+            Err(DriverError::Invalid(_)) => {
+                self.cpt.invalides.fetch_add(1, Relaxed);
+                let _ = reponse.send(Err(ErreurEmission::TrameInvalide));
+                false
+            }
+            Err(DriverError::Timeout) => {
+                self.un_timeout();
+                let _ = reponse.send(Err(ErreurEmission::Echeance));
+                false
+            }
+            Err(DriverError::Disconnected) => {
+                self.cpt.emissions_coupees.fetch_add(1, Relaxed);
+                let _ = reponse.send(Err(ErreurEmission::BusDeconnecte));
+                self.reconnecter().await
+            }
+        }
+    }
+
+    /// Refuse toute demande en file : rien n'est gardé pour après la coupure.
+    fn vider_emissions(&mut self) {
+        while let Ok(d) = self.emissions.try_recv() {
+            self.refuser_coupure(d);
+        }
+    }
+
+    fn refuser_coupure(&self, d: Demande) {
+        // Appelant déjà parti : trame restée en file, comptée comme échéance (§4.6), sans réponse.
+        if d.reponse.is_closed() {
+            self.cpt.echeances.fetch_add(1, Relaxed);
+            return;
+        }
+        self.cpt.emissions_coupees.fetch_add(1, Relaxed);
+        let _ = d.reponse.send(Err(ErreurEmission::BusDeconnecte));
+    }
+
+    /// Trame reçue : vrai si l'arrêt a été demandé pendant la distribution.
     async fn distribuer(&mut self, trame: CanFrame) -> bool {
         // Une trame FD écartée ne consomme pas de numéro : la séquence n'a pas de trou.
         if trame.is_fd() && !self.fd {
@@ -613,15 +931,25 @@ impl<D: CanDriver> Tache<D> {
         }
         self.seq += 1;
         self.cpt.recues.fetch_add(1, Relaxed);
+        self.diffuser(trame, Sens::Recue, None).await
+    }
+
+    /// Distribue la trame (déjà numérotée : `self.seq`) aux abonnés. `emetteur` : un abonné de cette
+    /// identité sans `echo` est sauté, sans aucun compteur. Vrai si l'arrêt a été demandé.
+    async fn diffuser(&mut self, trame: CanFrame, sens: Sens, emetteur: Option<u64>) -> bool {
         let tb = TrameBus {
             bus: self.bus,
             seq: self.seq,
             horodatage_us: self.horloge.maintenant_us(),
-            sens: Sens::Recue,
+            sens,
             trame,
         };
         let mut i = 0;
         while i < self.abos.len() {
+            if emetteur == Some(self.abos[i].qui) && !self.abos[i].echo {
+                i += 1;
+                continue;
+            }
             match self.abos[i].livrer(tb, &self.cpt, &mut self.arret).await {
                 Issue::Garde => i += 1,
                 Issue::Retire => {
@@ -635,9 +963,12 @@ impl<D: CanDriver> Tache<D> {
     }
 
     /// Reconnexion après `Disconnected`. Vrai si l'arrêt a été demandé. Les abonnements restent
-    /// ouverts : rien n'arrive, aucune perte n'est inventée.
+    /// ouverts : rien n'arrive, aucune perte n'est inventée. Aucune émission demandée avant ou
+    /// pendant la coupure ne part après : file vidée à l'entrée, pendant l'attente et après chaque `open`.
     async fn reconnecter(&mut self) -> bool {
-        self.etat.0.send_replace(EtatBus::Deconnecte);
+        self.etat.passer(EtatBus::Deconnecte);
+        self.timeouts_suite = 0;
+        self.vider_emissions();
         loop {
             let attente = tokio::time::sleep(self.attente);
             tokio::pin!(attente);
@@ -646,6 +977,7 @@ impl<D: CanDriver> Tache<D> {
                     biased;
                     () = arret_demande(&mut self.arret) => return true,
                     Some(abo) = self.commandes.recv() => self.abos.push(abo),
+                    Some(d) = self.emissions.recv() => self.refuser_coupure(d),
                     () = &mut attente => break,
                 }
             }
@@ -654,8 +986,9 @@ impl<D: CanDriver> Tache<D> {
                 biased;
                 () = arret_demande(&mut self.arret) => return true,
                 r = self.backend.open(&self.backend_id) => {
+                    self.vider_emissions();
                     if r.is_ok() {
-                        self.etat.0.send_replace(EtatBus::Actif);
+                        self.etat.passer(EtatBus::Actif);
                         return false;
                     }
                 }
@@ -1272,5 +1605,875 @@ mod tests {
         let (a, b) = (scenario().await, scenario().await);
         assert!(!a.is_empty() && a.len() < 50);
         assert_eq!(a, b);
+    }
+    // ---- Émission (D-04b2) ----
+
+    /// Pilote d'essai scripté, sans `Mutex` : des canaux bornés que le test pilote.
+    struct Scripte {
+        entrees: mpsc::Receiver<Result<CanFrame, DriverError>>,
+        delai_send: Duration,
+        resultats_send: mpsc::Receiver<Result<(), DriverError>>,
+        acceptees: mpsc::Sender<CanFrame>,
+        resultats_open: mpsc::Receiver<Result<(), DriverError>>,
+    }
+
+    /// Côté test du `Scripte`.
+    struct Pilotage {
+        entrees: mpsc::Sender<Result<CanFrame, DriverError>>,
+        resultats_send: mpsc::Sender<Result<(), DriverError>>,
+        acceptees: mpsc::Receiver<CanFrame>,
+        resultats_open: mpsc::Sender<Result<(), DriverError>>,
+    }
+
+    fn scripte(delai_send: Duration) -> (Scripte, Pilotage) {
+        let (e_tx, e_rx) = mpsc::channel(32);
+        let (s_tx, s_rx) = mpsc::channel(32);
+        let (a_tx, a_rx) = mpsc::channel(32);
+        let (o_tx, o_rx) = mpsc::channel(32);
+        (
+            Scripte {
+                entrees: e_rx,
+                delai_send,
+                resultats_send: s_rx,
+                acceptees: a_tx,
+                resultats_open: o_rx,
+            },
+            Pilotage {
+                entrees: e_tx,
+                resultats_send: s_tx,
+                acceptees: a_rx,
+                resultats_open: o_tx,
+            },
+        )
+    }
+
+    impl CanDriver for Scripte {
+        async fn open(&mut self, _: &str) -> Result<(), DriverError> {
+            self.resultats_open.try_recv().unwrap_or(Ok(()))
+        }
+        async fn send(&mut self, trame: CanFrame) -> Result<(), DriverError> {
+            sleep(self.delai_send).await;
+            let r = self.resultats_send.try_recv().unwrap_or(Ok(()));
+            if r.is_ok() {
+                self.acceptees.try_send(trame).unwrap();
+            }
+            r
+        }
+        async fn recv(&mut self) -> Result<CanFrame, DriverError> {
+            match self.entrees.recv().await {
+                Some(r) => r,
+                None => std::future::pending().await,
+            }
+        }
+        async fn close(&mut self) {}
+    }
+
+    impl Pilotage {
+        /// Identifiants des trames acceptées jusqu'ici.
+        fn vues(&mut self) -> Vec<u32> {
+            let mut v = Vec::new();
+            while let Ok(t) = self.acceptees.try_recv() {
+                v.push(t.id());
+            }
+            v
+        }
+    }
+
+    async fn banc_scripte(f: &mut Fabric, c: ConfigBus, delai: Duration) -> (IdBus, Pilotage) {
+        let (s, p) = scripte(delai);
+        (f.ajouter_bus(c, s).await.unwrap(), p)
+    }
+
+    async fn tb(a: &mut AbonnementCan) -> TrameBus {
+        match a.suivante().await {
+            Ok(Livraison::Trame(t)) => t,
+            autre => panic!("trame attendue, reçu {autre:?}"),
+        }
+    }
+
+    fn emetteur(f: &Fabric, id: IdBus, qui: u64) -> Arc<EmetteurCan> {
+        Arc::new(f.emetteur(id, qui).unwrap())
+    }
+
+    fn lancer(
+        em: &Arc<EmetteurCan>,
+        id: u32,
+        echeance: Duration,
+    ) -> JoinHandle<Result<(), ErreurEmission>> {
+        let em = em.clone();
+        tokio::spawn(async move { em.emettre(trame(id), echeance).await })
+    }
+
+    async fn abo_qui(f: &Fabric, id: IdBus, qui: u64, echo: bool) -> AbonnementCan {
+        f.abonner(id, qui, &[], &[], Politique::Telemetrie, 16, echo)
+            .await
+            .unwrap()
+    }
+
+    const LONG: Duration = Duration::from_secs(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn emettre_rend_ok_quand_le_pilote_accepte() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, r, mut pair) = banc(&mut f, cfg("a")).await;
+        let em = f.emetteur(id, 2).unwrap();
+        assert_eq!(em.emettre(trame(5), LONG).await, Ok(()));
+        assert_eq!(timeout(MS, pair.recv()).await, Ok(Ok(trame(5))));
+        assert_eq!(f.instantane(id).unwrap().emises, 1);
+        assert_eq!(r.compteurs().emises, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sans_pair_l_emission_s_arrete_a_acceptee_backend() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let seul = reseau("seul");
+        let a = f.ajouter_bus(cfg("seul"), seul.noeud()).await.unwrap();
+        let (b, avec, _pair) = banc(&mut f, cfg("avec")).await;
+        for (bus, reseau) in [(a, &seul), (b, &avec)] {
+            let em = f.emetteur(bus, 2).unwrap();
+            assert_eq!(em.emettre(trame(1), LONG).await, Ok(()));
+            assert_eq!(f.instantane(bus).unwrap().emises, 1);
+            assert_eq!(reseau.compteurs().emises, 1);
+        }
+        assert_eq!(seul.compteurs().livrees, 0);
+        assert_eq!(avec.compteurs().livrees, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trame_emise_est_vue_par_les_autres_abonnes() {
+        let mut f = Fabric::new(Horloge::avec_epoque(1_000));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let mut abo = abo_qui(&f, id, 1, false).await;
+        let em = f.emetteur(id, 2).unwrap();
+        advance(2 * MS).await;
+        em.emettre(trame(7), LONG).await.unwrap();
+        let t = tb(&mut abo).await;
+        assert_eq!((t.sens, t.bus, t.seq), (Sens::Emise, id, 1));
+        assert_eq!(t.horodatage_us, 3_000);
+        assert_eq!(t.trame, trame(7));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sequence_commune_aux_recues_et_aux_emises() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut a1 = abo_qui(&f, id, 1, false).await;
+        let mut a2 = abo_qui(&f, id, 3, false).await;
+        let em = f.emetteur(id, 2).unwrap();
+        pair.send(trame(1)).await.unwrap();
+        let (x, y) = (tb(&mut a1).await, tb(&mut a2).await);
+        assert_eq!((x.seq, x.sens, x), (1, Sens::Recue, y));
+        em.emettre(trame(2), LONG).await.unwrap();
+        let (x, y) = (tb(&mut a1).await, tb(&mut a2).await);
+        assert_eq!((x.seq, x.sens, x), (2, Sens::Emise, y));
+        pair.send(trame(3)).await.unwrap();
+        let (x, y) = (tb(&mut a1).await, tb(&mut a2).await);
+        assert_eq!((x.seq, x.sens, x), (3, Sens::Recue, y));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l_emetteur_ne_se_relit_pas_sans_echo() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut abo = abo_qui(&f, id, 7, false).await;
+        let em = f.emetteur(id, 7).unwrap();
+        em.emettre(trame(1), LONG).await.unwrap();
+        pair.send(trame(2)).await.unwrap();
+        let t = tb(&mut abo).await;
+        assert_eq!((t.seq, t.sens, t.trame.id()), (2, Sens::Recue, 2));
+        let c = abo.compteurs();
+        assert_eq!((c.filtrees, c.perdues), (0, 0));
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.filtrees, i.perdues), (0, 0));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l_emetteur_se_relit_avec_echo() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let mut abo = abo_qui(&f, id, 7, true).await;
+        let em = f.emetteur(id, 7).unwrap();
+        em.emettre(trame(1), LONG).await.unwrap();
+        let t = tb(&mut abo).await;
+        assert_eq!((t.seq, t.sens), (1, Sens::Emise));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn l_echo_ne_concerne_que_son_identite() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let mut abo = abo_qui(&f, id, 8, false).await;
+        let em = f.emetteur(id, 7).unwrap();
+        em.emettre(trame(1), LONG).await.unwrap();
+        assert_eq!(tb(&mut abo).await.sens, Sens::Emise);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trame_emise_passe_par_les_filtres() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let mut abo = f
+            .abonner(
+                id,
+                1,
+                &[],
+                &[fil(0x100, 0x7FF)],
+                Politique::Telemetrie,
+                8,
+                false,
+            )
+            .await
+            .unwrap();
+        let em = f.emetteur(id, 2).unwrap();
+        em.emettre(trame(0x200), LONG).await.unwrap();
+        sleep(MS).await;
+        assert!(timeout(5 * MS, abo.suivante()).await.is_err());
+        assert_eq!(abo.compteurs().filtrees, 1);
+        assert_eq!(f.instantane(id).unwrap().filtrees, 1);
+        em.emettre(trame(0x100), LONG).await.unwrap();
+        assert_eq!(tb(&mut abo).await.seq, 2);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emission_ne_fuit_pas_vers_un_autre_bus() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (a, _ra, _pa) = banc(&mut f, cfg("a")).await;
+        let (b, _rb, mut pb) = banc(&mut f, cfg("b")).await;
+        let mut aa = abo_qui(&f, a, 1, false).await;
+        let mut ab = abo_qui(&f, b, 1, false).await;
+        let em = f.emetteur(a, 2).unwrap();
+        em.emettre(trame(1), LONG).await.unwrap();
+        assert_eq!(tb(&mut aa).await.sens, Sens::Emise);
+        assert!(timeout(5 * MS, ab.suivante()).await.is_err());
+        assert_eq!(f.instantane(b).unwrap().emises, 0);
+        pb.send(trame(2)).await.unwrap();
+        assert_eq!(tb(&mut ab).await.seq, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emissions_partent_dans_l_ordre_de_la_file() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 5 * MS).await;
+        let em = f.emetteur(id, 2).unwrap();
+        let (x, y, z) = tokio::join!(
+            em.emettre(trame(1), LONG),
+            em.emettre(trame(2), LONG),
+            em.emettre(trame(3), LONG)
+        );
+        assert_eq!((x, y, z), (Ok(()), Ok(()), Ok(())));
+        assert_eq!(p.vues(), [1, 2, 3]);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_d_emission_pleine_refuse_aussitot() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(
+            &mut f,
+            ConfigBus {
+                capacite_emission: 2,
+                ..cfg("a")
+            },
+            10 * MS,
+        )
+        .await;
+        let (autre, mut pautre) = banc_scripte(&mut f, cfg("b"), MS).await;
+        let em = emetteur(&f, id, 2);
+        let h1 = lancer(&em, 1, LONG);
+        sleep(MS).await; // la tâche a pris la première : elle est chez le pilote
+        let h2 = lancer(&em, 2, LONG);
+        let h3 = lancer(&em, 3, LONG);
+        sleep(MS).await;
+        assert_eq!(f.instantane(id).unwrap().en_file, 2);
+        let avant = Instant::now();
+        assert_eq!(
+            em.emettre(trame(4), LONG).await,
+            Err(ErreurEmission::FilePleine)
+        );
+        assert_eq!(Instant::now(), avant);
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.rejetees, i.en_file), (1, 2));
+        // Un autre bus n'est pas gêné.
+        let ea = f.emetteur(autre, 2).unwrap();
+        assert_eq!(ea.emettre(trame(9), LONG).await, Ok(()));
+        assert_eq!(pautre.vues(), [9]);
+        for h in [h1, h2, h3] {
+            assert_eq!(h.await.unwrap(), Ok(()));
+        }
+        assert_eq!(p.vues(), [1, 2, 3]);
+        assert_eq!(f.instantane(id).unwrap().rejetees, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn echeance_en_file_ecarte_la_trame() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let em = emetteur(&f, id, 2);
+        let h1 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        let debut = Instant::now();
+        assert_eq!(
+            em.emettre(trame(2), 5 * MS).await,
+            Err(ErreurEmission::Echeance)
+        );
+        assert_eq!(Instant::now() - debut, 5 * MS);
+        assert_eq!(h1.await.unwrap(), Ok(()));
+        sleep(MS).await;
+        assert_eq!(p.vues(), [1]);
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.echeances, i.echeances_apres_remise, i.emises), (1, 0, 1));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn echeance_pendant_le_send_est_comptee_apres_remise() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let mut abo = abo_qui(&f, id, 1, false).await;
+        let em = f.emetteur(id, 2).unwrap();
+        let debut = Instant::now();
+        assert_eq!(
+            em.emettre(trame(1), 5 * MS).await,
+            Err(ErreurEmission::Echeance)
+        );
+        assert_eq!(Instant::now() - debut, 5 * MS);
+        sleep(MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.echeances_apres_remise, i.echeances, i.emises), (1, 0, 0));
+        assert_eq!(em.emettre(trame(2), LONG).await, Ok(()));
+        // Aucun numéro n'a été consommé par la trame abandonnée.
+        let t = tb(&mut abo).await;
+        assert_eq!((t.seq, t.trame.id()), (1, 2));
+        assert_eq!(p.vues(), [2]);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emettre_abandonne_n_envoie_pas_la_trame_en_file() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let em = emetteur(&f, id, 2);
+        let h1 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        tokio::select! {
+            biased;
+            _ = em.emettre(trame(2), LONG) => panic!("ne doit pas finir"),
+            () = sleep(MS) => {}
+        }
+        assert_eq!(f.instantane(id).unwrap().en_file, 1);
+        assert_eq!(h1.await.unwrap(), Ok(()));
+        sleep(MS).await;
+        assert_eq!(p.vues(), [1]);
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.echeances, i.en_file), (1, 0));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trame_fd_refusee_a_l_emission_sur_bus_classique() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut abo = abo_qui(&f, id, 1, false).await;
+        let em = f.emetteur(id, 2).unwrap();
+        let fd = CanFrame::new_fd(2, false, &[0; 12], false, false).unwrap();
+        assert_eq!(
+            em.emettre(fd, LONG).await,
+            Err(ErreurEmission::TrameInvalide)
+        );
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.invalides, i.en_file, i.emises), (1, 0, 0));
+        assert_eq!(r.compteurs().emises, 0);
+        pair.send(trame(1)).await.unwrap();
+        assert_eq!(tb(&mut abo).await.seq, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_du_pilote_rend_trame_invalide_sans_changer_l_etat() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), MS).await;
+        p.resultats_send
+            .try_send(Err(DriverError::Invalid("essai")))
+            .unwrap();
+        let em = f.emetteur(id, 2).unwrap();
+        assert_eq!(
+            em.emettre(trame(1), LONG).await,
+            Err(ErreurEmission::TrameInvalide)
+        );
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.transitions, i.invalides, i.emises),
+            (EtatBus::Actif, 0, 1, 0)
+        );
+        assert!(p.vues().is_empty());
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_du_pilote_a_l_emission_rend_echeance() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, p) = banc_scripte(&mut f, cfg("a"), MS).await;
+        let mut abo = abo_qui(&f, id, 1, false).await;
+        p.resultats_send
+            .try_send(Err(DriverError::Timeout))
+            .unwrap();
+        let em = f.emetteur(id, 2).unwrap();
+        assert_eq!(
+            em.emettre(trame(1), LONG).await,
+            Err(ErreurEmission::Echeance)
+        );
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.timeouts, i.emises, i.echeances), (1, 0, 0));
+        // Pas de numéro consommé.
+        em.emettre(trame(2), LONG).await.unwrap();
+        assert_eq!(tb(&mut abo).await.seq, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emettre_sur_bus_deconnecte_est_refuse() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, r, _pair) = banc(&mut f, cfg("a")).await;
+        let em = f.emetteur(id, 2).unwrap();
+        r.deconnecter();
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Deconnecte));
+        let avant = Instant::now();
+        assert_eq!(
+            em.emettre(trame(1), LONG).await,
+            Err(ErreurEmission::BusDeconnecte)
+        );
+        assert_eq!(Instant::now(), avant);
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.emissions_coupees, i.en_file), (1, 0));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deconnexion_vide_la_file_d_emission() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 5 * MS).await;
+        p.resultats_send
+            .try_send(Err(DriverError::Disconnected))
+            .unwrap();
+        let em = emetteur(&f, id, 2);
+        let hs = [
+            lancer(&em, 1, LONG),
+            lancer(&em, 2, LONG),
+            lancer(&em, 3, LONG),
+        ];
+        for h in hs {
+            assert_eq!(h.await.unwrap(), Err(ErreurEmission::BusDeconnecte));
+        }
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.emissions_coupees, i.en_file, i.emises), (3, 0, 0));
+        sleep(15 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        assert_eq!(em.emettre(trame(4), LONG).await, Ok(()));
+        assert_eq!(p.vues(), [4]);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emission_pendant_la_coupure_ne_part_pas_apres() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), MS).await;
+        p.resultats_open
+            .try_send(Err(DriverError::Disconnected))
+            .unwrap();
+        let em = emetteur(&f, id, 2);
+        // La demande n'est pas encore en file ici : la tâche du bus n'a pas tourné. Le bus est encore
+        // `Actif` quand elle entre en file ; la coupure arrive avant qu'elle soit servie.
+        let h = lancer(&em, 1, LONG);
+        sleep(Duration::ZERO).await;
+        p.entrees.try_send(Err(DriverError::Disconnected)).unwrap();
+        assert_eq!(h.await.unwrap(), Err(ErreurEmission::BusDeconnecte));
+        assert_eq!(f.etat(id), Some(EtatBus::Deconnecte));
+        // Pendant la coupure (attente, premier `open` refusé), rien n'est accepté.
+        assert_eq!(
+            em.emettre(trame(2), LONG).await,
+            Err(ErreurEmission::BusDeconnecte)
+        );
+        sleep(40 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        assert_eq!(em.emettre(trame(3), LONG).await, Ok(()));
+        assert_eq!(p.vues(), [3]);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeouts_repetes_passent_en_degrade_puis_un_succes_retablit() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, p) = banc_scripte(&mut f, cfg("a"), MS).await;
+        for _ in 0..2 {
+            p.entrees.try_send(Err(DriverError::Timeout)).unwrap();
+        }
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        p.entrees.try_send(Err(DriverError::Timeout)).unwrap();
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Degrade));
+        p.entrees.try_send(Ok(trame(1))).unwrap();
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.timeouts, i.transitions), (3, 2));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeouts_non_consecutifs_ne_degradent_pas() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, p) = banc_scripte(&mut f, cfg("a"), MS).await;
+        for r in [
+            Err(DriverError::Timeout),
+            Err(DriverError::Timeout),
+            Ok(trame(1)),
+            Err(DriverError::Timeout),
+            Err(DriverError::Timeout),
+        ] {
+            p.entrees.try_send(r).unwrap();
+        }
+        sleep(MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.etat, i.timeouts, i.transitions), (EtatBus::Actif, 4, 0));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn degrade_puis_deconnexion_puis_actif() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, p) = banc_scripte(&mut f, cfg("a"), MS).await;
+        for _ in 0..3 {
+            p.entrees.try_send(Err(DriverError::Timeout)).unwrap();
+        }
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Degrade));
+        p.entrees.try_send(Err(DriverError::Disconnected)).unwrap();
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Deconnecte));
+        sleep(15 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        assert_eq!(f.instantane(id).unwrap().transitions, 3);
+        // La série de `Timeout` repart de zéro.
+        for _ in 0..2 {
+            p.entrees.try_send(Err(DriverError::Timeout)).unwrap();
+        }
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        p.entrees.try_send(Err(DriverError::Timeout)).unwrap();
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Degrade));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recv_interrompu_par_une_emission_ne_perd_aucune_trame() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let r = ReseauVirtuel::new(
+            "a",
+            1,
+            ReglagesVirtuels {
+                latence: 5 * MS,
+                ..ReglagesVirtuels::neutres(64, true)
+            },
+        )
+        .unwrap();
+        let id = f.ajouter_bus(cfg("a"), r.noeud()).await.unwrap();
+        let mut pair = r.noeud();
+        let mut abo = abo_qui(&f, id, 1, false).await;
+        let em = f.emetteur(id, 2).unwrap();
+        pair.send(trame(1)).await.unwrap();
+        sleep(MS).await; // la trame attend son échéance dans le nœud du bus
+        em.emettre(trame(2), LONG).await.unwrap();
+        let (a, b) = (tb(&mut abo).await, tb(&mut abo).await);
+        assert_eq!((a.sens, a.trame.id(), a.seq), (Sens::Emise, 2, 1));
+        assert_eq!((b.sens, b.trame.id(), b.seq), (Sens::Recue, 1, 2));
+        assert!(timeout(20 * MS, abo.suivante()).await.is_err());
+        assert_eq!(f.instantane(id).unwrap().recues, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reception_et_emission_alternent_sous_charge() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut abo = abo_qui(&f, id, 2, true).await;
+        let em = f.emetteur(id, 2).unwrap();
+        // Hypothèses : (1) `pair.send` ne rend pas la main, donc la tâche du bus ne tourne pas entre
+        // les envois ; (2) le `recv` virtuel est prêt dès la première interrogation à latence nulle
+        // (comportement de tokio 1.54.2, figé par `Cargo.lock`) ; (3) les quatre `emettre` sont en
+        // file avant que la tâche du bus tourne.
+        for n in 1..=4 {
+            pair.send(trame(n)).await.unwrap();
+        }
+        let (a, b, c, d) = tokio::join!(
+            em.emettre(trame(11), LONG),
+            em.emettre(trame(12), LONG),
+            em.emettre(trame(13), LONG),
+            em.emettre(trame(14), LONG)
+        );
+        assert_eq!((a, b, c, d), (Ok(()), Ok(()), Ok(()), Ok(())));
+        let mut vu = Vec::new();
+        for _ in 0..8 {
+            let t = tb(&mut abo).await;
+            vu.push((t.seq, t.sens));
+        }
+        let attendu: Vec<_> = (1..=8u64)
+            .map(|s| (s, if s % 2 == 1 { Sens::Recue } else { Sens::Emise }))
+            .collect();
+        assert_eq!(vu, attendu);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arret_refuse_les_emissions_en_file() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let em = emetteur(&f, id, 2);
+        let hs = [
+            lancer(&em, 1, LONG),
+            lancer(&em, 2, LONG),
+            lancer(&em, 3, LONG),
+        ];
+        sleep(MS).await;
+        f.arreter().await;
+        for h in hs {
+            assert_eq!(h.await.unwrap(), Err(ErreurEmission::BusArrete));
+        }
+        assert!(p.vues().is_empty());
+        assert_eq!(
+            em.emettre(trame(4), LONG).await,
+            Err(ErreurEmission::BusArrete)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panique_de_la_tache_refuse_les_emissions() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let p = f.ajouter_bus(cfg("p"), Paniquant).await.unwrap();
+        let (b, _r, mut pair) = banc(&mut f, cfg("b")).await;
+        let mut abo_b = abo_qui(&f, b, 1, false).await;
+        // La tâche du bus n'a pas encore tourné (mono-tâche) : la poignée existe.
+        let em = f.emetteur(p, 2).unwrap();
+        assert_eq!(
+            em.emettre(trame(1), LONG).await,
+            Err(ErreurEmission::BusArrete)
+        );
+        sleep(MS).await;
+        assert_eq!(f.etat(p), Some(EtatBus::Arrete));
+        let i = f.instantane(p).unwrap();
+        assert_eq!((i.abonnements, i.en_file, i.transitions), (0, 0, 1));
+        assert_eq!(f.emetteur(p, 2).err(), Some(ErreurBus::Arrete));
+        assert_eq!(
+            em.emettre(trame(1), LONG).await,
+            Err(ErreurEmission::BusArrete)
+        );
+        // L'autre bus émet et reçoit.
+        let eb = f.emetteur(b, 2).unwrap();
+        assert_eq!(eb.emettre(trame(2), LONG).await, Ok(()));
+        pair.send(trame(3)).await.unwrap();
+        assert_eq!(tb(&mut abo_b).await.sens, Sens::Emise);
+        assert_eq!(tb(&mut abo_b).await.sens, Sens::Recue);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emetteur_refuse_un_bus_inconnu() {
+        let f = Fabric::new(Horloge::avec_epoque(0));
+        assert_eq!(
+            f.emetteur(IdBus::new(9), 1).err(),
+            Some(ErreurBus::BusInconnu)
+        );
+    }
+
+    #[test]
+    fn erreurs_d_emission_ont_un_texte() {
+        for e in [
+            ErreurEmission::FilePleine,
+            ErreurEmission::Echeance,
+            ErreurEmission::BusDeconnecte,
+            ErreurEmission::BusArrete,
+            ErreurEmission::TrameInvalide,
+            ErreurEmission::DroitRefuse,
+        ] {
+            assert!(!e.to_string().is_empty());
+        }
+    }
+
+    /// Réception et émission mêlées, perte et gigue ; rend tout ce qui a été vu et les résultats d'émission.
+    async fn scenario_mele() -> (
+        Vec<Result<Livraison, FinAbonnement>>,
+        Vec<Result<(), ErreurEmission>>,
+    ) {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let reglages = ReglagesVirtuels {
+            latence: 2 * MS,
+            gigue: 3 * MS,
+            perte_pm: 200,
+            ..ReglagesVirtuels::neutres(64, true)
+        };
+        let r = ReseauVirtuel::new("a", 7, reglages).unwrap();
+        let id = f.ajouter_bus(cfg("a"), r.noeud()).await.unwrap();
+        let mut pair = r.noeud();
+        let mut abo = abo_qui(&f, id, 1, false).await;
+        let em = f.emetteur(id, 2).unwrap();
+        let mut resultats = Vec::new();
+        for n in 0..50 {
+            pair.send(trame(n)).await.unwrap();
+            if n % 3 == 0 {
+                resultats.push(em.emettre(trame(100 + n), 10 * MS).await);
+            }
+            sleep(MS).await;
+        }
+        let mut vu = Vec::new();
+        while let Ok(l) = timeout(100 * MS, abo.suivante()).await {
+            vu.push(l);
+        }
+        f.arreter().await;
+        (vu, resultats)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn meme_scenario_avec_emission_meme_resultat() {
+        let (a, b) = (scenario_mele().await, scenario_mele().await);
+        let sens = |v: &[Result<Livraison, FinAbonnement>]| {
+            let s: Vec<_> = v
+                .iter()
+                .filter_map(|l| match l {
+                    Ok(Livraison::Trame(t)) => Some(t.sens),
+                    _ => None,
+                })
+                .collect();
+            (s.contains(&Sens::Emise), s.contains(&Sens::Recue))
+        };
+        assert_eq!(sens(&a.0), (true, true));
+        assert_eq!(a, b);
+    }
+    // Demandes déposées directement dans la file privée : le bus est déjà `Deconnecte`, le chemin
+    // normal (`emettre`) les aurait refusées chez l'appelant.
+    struct Lent {
+        premier: bool,
+        coupe: bool,
+        vues: mpsc::Sender<CanFrame>,
+    }
+    impl CanDriver for Lent {
+        async fn open(&mut self, _: &str) -> Result<(), DriverError> {
+            if self.premier {
+                self.premier = false;
+            } else {
+                sleep(5 * MS).await;
+            }
+            Ok(())
+        }
+        async fn send(&mut self, t: CanFrame) -> Result<(), DriverError> {
+            self.vues.try_send(t).unwrap();
+            Ok(())
+        }
+        async fn recv(&mut self) -> Result<CanFrame, DriverError> {
+            if !self.coupe {
+                self.coupe = true;
+                return Err(DriverError::Disconnected);
+            }
+            std::future::pending().await
+        }
+        async fn close(&mut self) {}
+    }
+    fn injecter(f: &Fabric, n: u32) -> oneshot::Receiver<Result<(), ErreurEmission>> {
+        let (tx, rx) = oneshot::channel();
+        assert!(f.bus[0]
+            .emissions
+            .try_send(Demande {
+                trame: trame(n),
+                qui: 2,
+                reponse: tx
+            })
+            .is_ok());
+        rx
+    }
+    #[tokio::test(start_paused = true)]
+    async fn demande_en_file_pendant_l_attente_est_refusee() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (vtx, mut vrx) = mpsc::channel(8);
+        let id = f
+            .ajouter_bus(
+                cfg("a"),
+                Lent {
+                    premier: true,
+                    coupe: false,
+                    vues: vtx,
+                },
+            )
+            .await
+            .unwrap();
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Deconnecte));
+        let debut = Instant::now();
+        let r = injecter(&f, 1);
+        assert_eq!(r.await, Ok(Err(ErreurEmission::BusDeconnecte)));
+        assert_eq!(Instant::now(), debut);
+        sleep(30 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        assert!(vrx.try_recv().is_err());
+        assert_eq!(f.instantane(id).unwrap().emissions_coupees, 1);
+        f.arreter().await;
+    }
+    #[tokio::test(start_paused = true)]
+    async fn demande_en_file_pendant_open_est_refusee() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (vtx, mut vrx) = mpsc::channel(8);
+        let id = f
+            .ajouter_bus(
+                cfg("a"),
+                Lent {
+                    premier: true,
+                    coupe: false,
+                    vues: vtx,
+                },
+            )
+            .await
+            .unwrap();
+        sleep(11 * MS).await; // open en cours de 10 à 15 ms
+        assert_eq!(f.etat(id), Some(EtatBus::Deconnecte));
+        let debut = Instant::now();
+        let r = injecter(&f, 2);
+        assert_eq!(r.await, Ok(Err(ErreurEmission::BusDeconnecte)));
+        assert_eq!(Instant::now() - debut, 4 * MS);
+        sleep(MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        assert!(vrx.try_recv().is_err());
+        assert_eq!(f.instantane(id).unwrap().emissions_coupees, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn appelant_parti_pendant_la_coupure_compte_comme_echeance() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        p.resultats_send
+            .try_send(Err(DriverError::Disconnected))
+            .unwrap();
+        let em = emetteur(&f, id, 2);
+        let h1 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        assert_eq!(
+            em.emettre(trame(2), 5 * MS).await,
+            Err(ErreurEmission::Echeance)
+        );
+        assert_eq!(h1.await.unwrap(), Err(ErreurEmission::BusDeconnecte));
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.emissions_coupees, i.echeances, i.en_file), (1, 1, 0));
+        assert!(p.vues().is_empty());
+        f.arreter().await;
     }
 }

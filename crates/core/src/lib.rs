@@ -246,6 +246,13 @@ fn bilan(n: u64, maintenant_s: u64, en_attente: &AtomicU64, dernier_s: &AtomicU6
 
 /// Contrat que chaque pilote CAN implémente. Dans l'impl, écrire `async fn` :
 /// le futur renvoyé doit être `Send`.
+///
+/// Annulation. Le bus logiciel abandonne le futur de `recv` pour servir une commande, une émission
+/// ou l'arrêt, puis rappelle `recv`. Un `recv` abandonné ne doit perdre aucune trame : une trame
+/// déjà retirée de sa source est gardée par le pilote et rendue à l'appel suivant. Le futur de
+/// `send` peut être abandonné à l'échéance de l'émetteur : la trame est alors partie ou non, et le
+/// pilote doit rester utilisable. `open` et `close` ne sont pas bornés par le bus logiciel : ils
+/// doivent rendre la main d'eux-mêmes.
 pub trait CanDriver: Send {
     fn open(&mut self, bus: &str) -> impl Future<Output = Result<(), DriverError>> + Send;
     fn send(&mut self, frame: CanFrame) -> impl Future<Output = Result<(), DriverError>> + Send;
