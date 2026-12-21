@@ -99,7 +99,7 @@ pub enum ErreurRegistre {
     RessourceExclusive {
         ressource: String,
     },
-    /// `champ` : `"delai_arret"` ou `"battement_max"`.
+    /// `champ` : `"delai_arret"`, `"battement_max"` ou `"delai_demarrage"` (nul).
     DureeHorsBornes {
         id: String,
         champ: &'static str,
@@ -227,12 +227,15 @@ pub(crate) const DELAI_ARRET_MAX: Duration = Duration::from_secs(60);
 /// Plafond de `battement_max` (Q-40) : au-delà, `Instant + Duration` déborde dans `superviseur.rs`.
 pub(crate) const BATTEMENT_MAX_PLAFOND: Duration = Duration::from_secs(60);
 
-/// Refuse un `delai_arret` ou un `battement_max` au-delà des plafonds (borne incluse).
+/// Refuse un `delai_arret` ou un `battement_max` au-delà des plafonds (borne incluse),
+/// et un `delai_demarrage` nul (aucun plafond : Q-46).
 fn durees_bornees(m: &Manifeste) -> Result<(), ErreurRegistre> {
     let champ = if m.delai_arret > DELAI_ARRET_MAX {
         "delai_arret"
     } else if m.battement_max.is_some_and(|d| d > BATTEMENT_MAX_PLAFOND) {
         "battement_max"
+    } else if m.delai_demarrage.is_zero() {
+        "delai_demarrage"
     } else {
         return Ok(());
     };
@@ -552,6 +555,7 @@ mod tests {
             fournit,
             budgets: B,
             delai_arret: Duration::from_secs(1),
+            delai_demarrage: Duration::from_secs(1),
             battement_max: None,
         }
     }
@@ -926,6 +930,36 @@ mod tests {
         assert_eq!(essai(p, Some(Duration::MAX)), hors("battement_max"));
         assert_eq!(
             essai(Duration::MAX, Some(Duration::MAX)),
+            hors("delai_arret")
+        );
+    }
+
+    #[test]
+    fn delai_de_demarrage_nul_est_refuse() {
+        let essai = |delai_arret, delai_demarrage| {
+            seul(
+                lie(Manifeste {
+                    delai_arret,
+                    delai_demarrage,
+                    ..NU
+                }),
+                &[],
+            )
+        };
+        let hors = |champ| {
+            Err(ErreurRegistre::DureeHorsBornes {
+                id: "nu".into(),
+                champ,
+            })
+        };
+        let un = Duration::from_secs(1);
+        assert_eq!(essai(un, Duration::ZERO), hors("delai_demarrage"));
+        assert!(essai(un, Duration::from_nanos(1)).is_ok());
+        // Aucun plafond.
+        assert!(essai(un, Duration::MAX).is_ok());
+        // `delai_arret` est contrôlé avant.
+        assert_eq!(
+            essai(DELAI_ARRET_MAX + Duration::from_nanos(1), Duration::ZERO),
             hors("delai_arret")
         );
     }
