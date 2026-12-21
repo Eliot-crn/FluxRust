@@ -1,6 +1,8 @@
 //! Runtime : registre des modules (vérifie un assemblage), superviseur d'un module (états, arrêt, quarantaine)
 //! et orchestre (lance plusieurs modules dans l'ordre, les arrête dans l'ordre inverse).
+//! Le module public `harnais` monte un banc d'essai et contrôle la conformité d'un module ; il ne sert qu'aux essais.
 
+pub mod harnais;
 mod registre;
 mod virtuel;
 pub use registre::*;
