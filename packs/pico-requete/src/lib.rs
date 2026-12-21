@@ -8,6 +8,9 @@
 //! demandeur est une `Session` qu'un module de l'application construit sur son lien, sous le même
 //! manifeste et un autre nom d'instance. Le rôle `lien` sert aux deux capacités du manifeste.
 //! L'assemblage règle le lien à un seul message en file (`file_entree` 1) et à 448 octets au moins.
+//! Réglages refusés au lancement (`Configuration`) : une `ecoute` nulle, ou une `echeance_reponse` qui
+//! n'est pas plus courte que `delai_arret` du manifeste (l'envoi d'une réponse ne se coupe qu'à son échéance).
+//! Après `Ferme`, le demandeur lâche sa `Session` et en construit une autre sur un nouveau `ctx.lien`.
 //!
 //! Format (C2). Requête : un octet de type (`0x01` Echo, `0x02` Compter), puis le corps (447 octets au
 //! plus pour Echo, vide pour Compter). Réponse : un octet d'état (`0x00` succès, `0x01` refus « type
@@ -255,6 +258,12 @@ pub struct ReglagesRepondeur {
 /// Point d'entrée du répondeur.
 pub fn repondeur(reglages: ReglagesRepondeur) -> PointEntree {
     point_entree(move |ctx| async move {
+        if reglages.ecoute.is_zero() || reglages.echeance_reponse >= MANIFESTE.delai_arret {
+            return Err(ErreurModule::Configuration(
+                "réglages du répondeur refusés : écoute nulle, ou échéance au-delà du délai d'arrêt"
+                    .to_string(),
+            ));
+        }
         let mut lien = ctx.lien(ROLE_LIEN)?;
         ctx.pret();
         boucle(&mut lien, ctx.arret(), reglages, |t| ctx.log(t)).await

@@ -124,7 +124,8 @@ async fn echo_de_448_octets_est_trop_grand() {
         s.demander(Requete::Echo(&motif(448)), SEC).await,
         Err(ErreurRequete::TropGrand)
     );
-    assert_eq!(s.lien.compteurs().envoyes, 0);
+    let c = s.lien.compteurs();
+    assert_eq!((c.envoyes, c.trop_grands), (0, 0), "refusé avant le lien");
     assert!(!s.en_doute);
 }
 
@@ -385,6 +386,8 @@ fn bilan_vide() -> Bilan {
 enum Ordre {
     Echo(Vec<u8>),
     Compter,
+    /// Lâche l'extrémité puis rappelle `ctx.lien`, dans le même lancement.
+    Reprendre,
     Echouer,
     Paniquer,
 }
@@ -439,6 +442,11 @@ fn demandeur() -> (PointEntree, Pilote) {
                         Some(Ordre::Compter) => {
                             let r = s.demander(Requete::Compter, 5 * SEC).await;
                             rtx.send(r).await.ok();
+                        }
+                        Some(Ordre::Reprendre) => {
+                            // Lâcher d'abord : une seule extrémité ouverte par lien (`sessions` 1).
+                            drop(s);
+                            s = Session::nouvelle(ctx.lien(ROLE_LIEN)?);
                         }
                         Some(Ordre::Echouer) => {
                             return Err(ErreurModule::Transitoire("échec d'essai".to_string()))
@@ -903,4 +911,242 @@ async fn arret_rend_un_bilan_complet() {
     let b = bilan_de(&r, "repondeur");
     assert!(b.complet);
     assert_eq!(b.resume, "2 reçus, 0 réponses non remises");
+}
+
+// ---------------------------------------------------------------- ajouts de la relecture (D-08c)
+
+/// Le pack refuse lui-même un corps de plus de `CORPS_MAX`, sur un lien plus large aussi ; et un refus de
+/// taille venu du lien (lien trop étroit) ne laisse pas la session « en doute » : rien n'est parti.
+#[tokio::test(start_paused = true)]
+async fn corps_trop_grand_refuse_par_le_pack_puis_par_le_lien() {
+    let large = ReglagesLien {
+        taille_max: 1024,
+        capacite: 1,
+    };
+    let (a, _b) = lien_memoire(large).unwrap();
+    let mut s = Session::nouvelle(a);
+    assert_eq!(
+        s.demander(Requete::Echo(&motif(448)), SEC).await,
+        Err(ErreurRequete::TropGrand)
+    );
+    let c = s.lien.compteurs();
+    assert_eq!((c.envoyes, c.trop_grands), (0, 0), "refusé avant le lien");
+    assert!(!s.en_doute);
+
+    let etroit = ReglagesLien {
+        taille_max: 4,
+        capacite: 1,
+    };
+    let (a, _b) = lien_memoire(etroit).unwrap();
+    let mut s = Session::nouvelle(a);
+    assert_eq!(
+        s.demander(Requete::Echo(&motif(10)), SEC).await,
+        Err(ErreurRequete::TropGrand)
+    );
+    let c = s.lien.compteurs();
+    assert_eq!((c.envoyes, c.trop_grands), (0, 1), "refusé par le lien");
+    assert!(!s.en_doute);
+}
+
+/// Le vidage jette tout ce qui attend, pas seulement le premier message : sur un lien virtuel, une réponse
+/// tardive peut être retenue pour sa latence pendant qu'une autre est en file.
+#[tokio::test(start_paused = true)]
+async fn deux_reponses_tardives_sont_jetees() {
+    let (a, b) = paire_virtuelle(300 * MS);
+    let rep = lancer(b);
+    let mut s = Session::nouvelle(a);
+    assert_eq!(
+        s.demander(Requete::Compter, 10 * MS).await,
+        Err(ErreurRequete::Echeance)
+    );
+    // À 350 ms, la réponse 1 est en chemin : le vidage la retient sans pouvoir la jeter, la requête 2 part.
+    sleep(340 * MS).await;
+    assert_eq!(
+        s.demander(Requete::Compter, 10 * MS).await,
+        Err(ErreurRequete::Echeance)
+    );
+    sleep(2 * SEC).await;
+    assert_eq!(
+        s.demander(Requete::Compter, SEC).await,
+        Ok(Reponse::Compte(3)),
+        "les réponses 1 et 2 devaient être jetées"
+    );
+    rep.fin().await;
+}
+
+/// `biased;` : l'arrêt passe avant une requête déjà en file, à tous les coups.
+#[tokio::test(start_paused = true)]
+async fn arret_passe_avant_une_requete_en_file() {
+    for _ in 0..32 {
+        let (mut a, mut b) = paire();
+        a.envoyer(&[0x02], SEC).await.unwrap();
+        let bilan = boucle(&mut b, async {}, REG, |_| {}).await.unwrap();
+        assert_eq!(bilan.resume, "0 reçus, 0 réponses non remises");
+    }
+}
+
+/// Une réponse que le lien ne prend pas est jetée, comptée et tracée par un texte fixe ; la boucle continue
+/// et le bilan n'est pas complet.
+#[tokio::test(start_paused = true)]
+async fn reponse_non_remise_est_comptee_et_le_bilan_est_incomplet() {
+    let (mut a, mut b) = paire();
+    let traces = std::cell::RefCell::new(Vec::new());
+    let (arret, rx) = oneshot::channel::<()>();
+    let pilote = async {
+        // Deux requêtes sans lire : la première réponse remplit la file, la seconde n'y entre pas.
+        a.envoyer(&[0x01, 0xAA, 0xBB], SEC).await.unwrap();
+        sleep(10 * MS).await;
+        a.envoyer(&[0x01, 0xCC, 0xDD], SEC).await.unwrap();
+        sleep(SEC).await;
+        assert_eq!(a.recevoir(SEC).await, Ok(vec![0x00, 0xAA, 0xBB]));
+        // La boucle a continué : elle répond encore.
+        a.envoyer(&[0x02], SEC).await.unwrap();
+        assert_eq!(a.recevoir(SEC).await, Ok(vec![0, 0, 0, 0, 0, 0, 0, 0, 3]));
+        arret.send(()).unwrap();
+    };
+    let fin = async {
+        let _ = rx.await;
+    };
+    let (r, ()) = tokio::join!(
+        boucle(&mut b, fin, REG, |t| traces
+            .borrow_mut()
+            .push(t.to_string())),
+        pilote
+    );
+    let bilan = r.unwrap();
+    assert!(!bilan.complet);
+    assert_eq!(bilan.resume, "3 reçus, 1 réponses non remises");
+    assert_eq!(
+        *traces.borrow(),
+        vec!["réponse jetée : le lien ne la prend pas"]
+    );
+}
+
+/// Lien fermé, à la lecture comme à l'envoi d'une réponse : `Dependance` (C9).
+#[tokio::test(start_paused = true)]
+async fn lien_ferme_a_la_lecture_ou_a_la_reponse_rend_dependance() {
+    let (a, mut b) = paire();
+    drop(a);
+    let r = boucle(&mut b, std::future::pending(), REG, |_| {}).await;
+    assert!(matches!(r, Err(ErreurModule::Dependance(_))), "lecture");
+
+    let (mut a, mut b) = paire();
+    a.envoyer(&[0x02], SEC).await.unwrap();
+    drop(a);
+    let r = boucle(&mut b, std::future::pending(), REG, |_| {}).await;
+    assert!(matches!(r, Err(ErreurModule::Dependance(_))), "réponse");
+}
+
+/// Un lien d'essai qui refuse un sens : le droit absent, vu dans la boucle, est une erreur de configuration.
+struct SansDroit {
+    lecture: bool,
+}
+
+impl PointAcces for SansDroit {
+    fn taille_max(&self) -> usize {
+        448
+    }
+    async fn envoyer(&mut self, _: &[u8], _: Duration) -> Result<(), ErreurTransport> {
+        Err(ErreurTransport::Refus)
+    }
+    async fn recevoir(&mut self, _: Duration) -> Result<Vec<u8>, ErreurTransport> {
+        if self.lecture {
+            Ok(vec![0x02])
+        } else {
+            Err(ErreurTransport::Refus)
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn droit_absent_dans_la_boucle_rend_configuration() {
+    for lecture in [false, true] {
+        let mut lien = SansDroit { lecture };
+        let r = boucle(&mut lien, std::future::pending(), REG, |_| {}).await;
+        assert!(
+            matches!(r, Err(ErreurModule::Configuration(_))),
+            "lecture permise : {lecture}"
+        );
+        let mut s = Session::nouvelle(SansDroit { lecture });
+        assert_eq!(
+            s.demander(Requete::Compter, SEC).await,
+            Err(ErreurRequete::DroitRefuse)
+        );
+    }
+}
+
+/// Réglages hors bornes : refusés au lancement, sans relance (comme `pico-liaison`, D08B-01 et 02).
+#[tokio::test(start_paused = true)]
+async fn reglages_hors_bornes_sont_refuses() {
+    for reglages in [
+        ReglagesRepondeur {
+            ecoute: Duration::ZERO,
+            ..REG
+        },
+        ReglagesRepondeur {
+            echeance_reponse: MANIFESTE.delai_arret,
+            ..REG
+        },
+    ] {
+        let (_etx, erx) = mpsc::channel(1);
+        let banc = Banc::monter(PlanEssai {
+            bus: vec![],
+            espaces: vec![],
+            liens: liens_pont(),
+            modules: vec![
+                module_essai(
+                    "pont",
+                    &PONT,
+                    &[],
+                    pont(Arc::new(tokio::sync::Mutex::new(erx))),
+                ),
+                module_essai(
+                    "repondeur",
+                    &MANIFESTE,
+                    &[(ROLE_LIEN, "pont.b")],
+                    repondeur(reglages),
+                ),
+            ],
+        })
+        .await
+        .unwrap();
+        assert!(
+            banc.attendre("repondeur", EtatModule::Arrete, 10 * SEC)
+                .await
+        );
+        let s = banc.suivi("repondeur").unwrap().sante();
+        assert_eq!(s.lancements, 1);
+        assert!(matches!(
+            s.derniere_erreur,
+            Some(ErreurModule::Configuration(_))
+        ));
+        banc.demonter().await;
+    }
+}
+
+/// D08B-08 : le demandeur lâche son extrémité puis rappelle `ctx.lien` dans le même lancement ; la liaison
+/// prend la nouvelle extrémité et l'échange reprend, sans aucune relance.
+#[tokio::test(start_paused = true)]
+async fn demandeur_reprend_un_lien_dans_le_meme_lancement() {
+    let (banc, mut pilote) = monter_chaine().await;
+    tous_en_marche(&banc, &["liaison-a", "demandeur", "liaison-b", "repondeur"]).await;
+    assert_eq!(pilote.compter().await, Ok(Reponse::Compte(1)));
+    for tour in 2..=4 {
+        pilote.ordres.send(Ordre::Reprendre).await.unwrap();
+        assert_eq!(
+            pilote.compter().await,
+            Ok(Reponse::Compte(tour)),
+            "tour {tour}"
+        );
+    }
+    for i in ["liaison-a", "demandeur", "liaison-b", "repondeur"] {
+        assert_eq!(banc.suivi(i).unwrap().sante().lancements, 1, "{i}");
+    }
+    let c = banc.compteurs("demandeur").unwrap();
+    assert_eq!((c.sessions.courant, c.sessions.refus), (1, 0));
+    assert_eq!((c.file_entree.courant, c.file_entree.refus), (1, 0));
+    let r = banc.demonter().await;
+    for i in ["liaison-a", "demandeur", "liaison-b", "repondeur"] {
+        assert!(ecarts_de_conformite(&r, i).is_empty(), "{i}");
+    }
 }
