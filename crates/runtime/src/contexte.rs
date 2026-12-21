@@ -1,17 +1,416 @@
-//! Contexte remis à un module à chaque lancement.
+//! Contexte remis à un module à chaque lancement : son état, puis ses services (CAN, budgets).
+//!
+//! La frontière de droits est une frontière d'API, pas de sécurité : un module reste du code Rust du
+//! même processus (ADR-0001 D2, D6). Elle tient si le module n'utilise que ce contexte et si le pack
+//! est audité (analyse de menace D-05b, §4).
 
-use crate::superviseur::{passer, Interne};
-use crate::EtatModule;
-use std::sync::Arc;
+use crate::superviseur::{passer, Interne, REFUS_MAX};
+use crate::{
+    AbonnementCan, CompteursAbonnement, Droit, EmetteurCan, ErreurBus, ErreurEmission,
+    ErreurModule, EtatModule, Fabric, Filtre, FinAbonnement, Livraison, Politique,
+};
+use fluxrust_core::{Besoin, Budgets, CanFrame};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed},
+};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-/// Ce qu'un module reçoit. Il n'agit que sur son propre état (aucun droit ici : D-05).
+/// Refus d'un service du contexte. Ne porte aucun texte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErreurService {
+    /// Le rôle n'est pas déclaré au manifeste avec la capacité que ce service exige.
+    DroitRefuse,
+    /// Le rôle est déclaré, mais lié à aucune ressource présente.
+    NonLie,
+    /// Un budget du manifeste est épuisé (ou la capacité demandée est nulle).
+    BudgetEpuise,
+    /// Le service n'est plus disponible : lancement terminé, bus arrêté, orchestre arrêté.
+    Fermee,
+}
+
+impl std::fmt::Display for ErreurService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let texte = match self {
+            Self::DroitRefuse => {
+                "droit refusé : rôle absent du manifeste ou déclaré pour une autre capacité"
+            }
+            Self::NonLie => "rôle déclaré mais lié à aucune ressource présente",
+            Self::BudgetEpuise => "budget du manifeste épuisé",
+            Self::Fermee => "service fermé : lancement terminé, bus ou orchestre arrêté",
+        };
+        f.write_str(texte)
+    }
+}
+
+impl std::error::Error for ErreurService {}
+
+/// `DroitRefuse`, `NonLie` → `Configuration` ; `BudgetEpuise` → `Ressource` ; `Fermee` → `Dependance`.
+/// Le texte est celui du `Display`, rien d'autre.
+impl From<ErreurService> for ErreurModule {
+    fn from(e: ErreurService) -> Self {
+        let texte = e.to_string();
+        match e {
+            ErreurService::DroitRefuse | ErreurService::NonLie => Self::Configuration(texte),
+            ErreurService::BudgetEpuise => Self::Ressource(texte),
+            ErreurService::Fermee => Self::Dependance(texte),
+        }
+    }
+}
+
+/// Un budget : sa limite et ses trois compteurs (MOD-34).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompteurBudget {
+    /// Limite du manifeste (0 = non renseignée : toute demande est refusée).
+    pub limite: u64,
+    pub courant: u64,
+    /// Plus haute valeur de `courant`. Pour `sessions`, une demande refusée ensuite pour
+    /// `file_entree` a pu la porter un instant : le maximum peut dépasser l'usage réel.
+    pub maximum: u64,
+    pub refus: u64,
+}
+
+/// Instantané des compteurs d'un module. Copie ; aucun verrou n'est tenu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompteursModule {
+    /// Somme des capacités des files d'abonnement ouvertes.
+    pub file_entree: CompteurBudget,
+    /// Abonnements ouverts.
+    pub sessions: CompteurBudget,
+    /// Appels de `emettre` non revenus (pas les trames encore dans la file du bus).
+    pub travaux: CompteurBudget,
+    /// Échecs relançables dans la fenêtre, vus au dernier échec : `courant` ne redescend pas quand
+    /// la fenêtre glisse. `refus` = passages en quarantaine.
+    pub relances: CompteurBudget,
+    /// Limite seulement dans ce paquet (compteurs à 0 jusqu'à b2).
+    pub disque_octets: CompteurBudget,
+    /// `DroitRefuse` et `NonLie` rendus, plus les opérations tentées sur une poignée morte.
+    pub refus_droits: u64,
+    /// `Fermee` rendus.
+    pub indisponibles: u64,
+}
+
+/// Trace d'un refus. Aucun champ ne peut porter une trame, une valeur de configuration
+/// ni un texte fourni par le module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvenementRefus {
+    /// Nom du service : `"can_lire"`, `"can_emettre"`.
+    pub service: &'static str,
+    /// Le rôle tel qu'il est écrit au manifeste ; `None` si le rôle demandé n'y figure pas.
+    pub role: Option<&'static str>,
+    pub erreur: ErreurService,
+    pub quand: Instant,
+}
+
+/// Un budget et ses compteurs. Réservation atomique, jamais de lecture puis écriture séparées.
+struct Budget {
+    limite: u64,
+    courant: AtomicU64,
+    maximum: AtomicU64,
+    refus: AtomicU64,
+}
+
+impl Budget {
+    fn nouveau(limite: u64) -> Self {
+        Self {
+            limite,
+            courant: AtomicU64::new(0),
+            maximum: AtomicU64::new(0),
+            refus: AtomicU64::new(0),
+        }
+    }
+
+    /// Réserve `n` sous la limite, ou compte un refus. Boucle de comparaison-échange : `fetch_update`
+    /// existe en 1.85 mais est déprécié sur la chaîne récente (renommé `try_update`, absent en 1.85).
+    fn reserver(&self, n: u64) -> bool {
+        let mut c = self.courant.load(Relaxed);
+        loop {
+            let Some(v) = c.checked_add(n).filter(|v| *v <= self.limite) else {
+                self.refus.fetch_add(1, Relaxed);
+                return false;
+            };
+            match self.courant.compare_exchange_weak(c, v, Relaxed, Relaxed) {
+                Ok(_) => {
+                    self.maximum.fetch_max(v, Relaxed);
+                    return true;
+                }
+                Err(actuel) => c = actuel,
+            }
+        }
+    }
+
+    fn refuser(&self) {
+        self.refus.fetch_add(1, Relaxed);
+    }
+
+    /// Valeur observée (relances) : pas une réservation.
+    fn fixer(&self, n: u64) {
+        self.courant.store(n, Relaxed);
+        self.maximum.fetch_max(n, Relaxed);
+    }
+
+    fn copie(&self) -> CompteurBudget {
+        CompteurBudget {
+            limite: self.limite,
+            courant: self.courant.load(Relaxed),
+            maximum: self.maximum.load(Relaxed),
+            refus: self.refus.load(Relaxed),
+        }
+    }
+}
+
+fn en_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Les budgets réservables par une garde.
+#[derive(Clone, Copy)]
+enum Quel {
+    Sessions,
+    FileEntree,
+    Travaux,
+}
+
+/// Compteurs d'une instance. Un `Arc` par instance, créé par l'orchestre : il survit aux relances.
+pub(crate) struct Compteurs {
+    file_entree: Budget,
+    sessions: Budget,
+    travaux: Budget,
+    relances: Budget,
+    disque_octets: Budget,
+    refus_droits: AtomicU64,
+    indisponibles: AtomicU64,
+}
+
+impl Compteurs {
+    pub(crate) fn nouveau(b: &Budgets) -> Self {
+        Self {
+            file_entree: Budget::nouveau(en_u64(b.file_entree)),
+            sessions: Budget::nouveau(en_u64(b.sessions)),
+            travaux: Budget::nouveau(en_u64(b.travaux)),
+            relances: Budget::nouveau(u64::from(b.relances)),
+            disque_octets: Budget::nouveau(b.disque_octets),
+            refus_droits: AtomicU64::new(0),
+            indisponibles: AtomicU64::new(0),
+        }
+    }
+
+    fn budget(&self, q: Quel) -> &Budget {
+        match q {
+            Quel::Sessions => &self.sessions,
+            Quel::FileEntree => &self.file_entree,
+            Quel::Travaux => &self.travaux,
+        }
+    }
+
+    /// Réserve `n` ; la garde rend la part en tombant. C'est le seul moyen de rendre du budget.
+    fn reserver(self: &Arc<Self>, q: Quel, n: u64) -> Option<Garde> {
+        self.budget(q).reserver(n).then(|| Garde {
+            cpt: self.clone(),
+            quel: q,
+            n,
+        })
+    }
+
+    pub(crate) fn instantane(&self) -> CompteursModule {
+        CompteursModule {
+            file_entree: self.file_entree.copie(),
+            sessions: self.sessions.copie(),
+            travaux: self.travaux.copie(),
+            relances: self.relances.copie(),
+            disque_octets: self.disque_octets.copie(),
+            refus_droits: self.refus_droits.load(Relaxed),
+            indisponibles: self.indisponibles.load(Relaxed),
+        }
+    }
+}
+
+/// Réservation réussie d'un budget ; rendue à `drop`.
+struct Garde {
+    cpt: Arc<Compteurs>,
+    quel: Quel,
+    n: u64,
+}
+
+impl Drop for Garde {
+    fn drop(&mut self) {
+        self.cpt
+            .budget(self.quel)
+            .courant
+            .fetch_sub(self.n, Relaxed);
+    }
+}
+
+/// Filtres au plus par abonnement. shortcut: plafond de sûreté, pas un réglage ; à revoir avec les mesures (D-09).
+const FILTRES_MAX: usize = 32;
+
+/// Capacité au plus d'une file d'abonnement. shortcut: plafond de sûreté, pas un réglage ; à revoir avec les mesures (D-09).
+const CAPACITE_LECTURE_MAX: usize = 1 << 16;
+
+/// Ligne écrite au premier refus d'un contexte. Aucun rôle, aucune ressource : rien du module.
+fn ligne_refus(instance: &str, service: &str, erreur: ErreurService) -> String {
+    format!("[{instance}] refus : {service} : {erreur}")
+}
+
+/// Ce que le contexte sait de ses droits et de ses ressources. Fixé à la construction : aucune
+/// fonction ne modifie `besoins` ou `droits` ensuite, une relance reçoit les mêmes.
+#[derive(Clone)]
+pub(crate) struct Services {
+    besoins: &'static [Besoin],
+    /// `droits[j]` est le droit du besoin de rang `j`.
+    droits: Arc<[Droit]>,
+    fabric: Weak<Fabric>,
+    /// Identité sur les bus, donnée par l'orchestre ; jamais rendue au module.
+    qui: u64,
+    compteurs: Arc<Compteurs>,
+}
+
+impl Services {
+    /// Aucun besoin, aucun droit : pour `superviser` seul.
+    pub(crate) fn aucun(relances: u32) -> Self {
+        let budgets = Budgets {
+            file_entree: 0,
+            sessions: 0,
+            travaux: 0,
+            relances,
+            fenetre_relances: Duration::ZERO,
+            disque_octets: 0,
+        };
+        Self {
+            besoins: &[],
+            droits: Arc::from(Vec::new()),
+            fabric: Weak::new(),
+            qui: 0,
+            compteurs: Arc::new(Compteurs::nouveau(&budgets)),
+        }
+    }
+
+    pub(crate) fn nouveau(
+        besoins: &'static [Besoin],
+        droits: Arc<[Droit]>,
+        fabric: Weak<Fabric>,
+        qui: u64,
+        compteurs: Arc<Compteurs>,
+    ) -> Self {
+        Self {
+            besoins,
+            droits,
+            fabric,
+            qui,
+            compteurs,
+        }
+    }
+
+    /// Échecs relançables dans la fenêtre (appelé par le superviseur).
+    pub(crate) fn noter_relances(&self, n: usize) {
+        self.compteurs.relances.fixer(en_u64(n));
+    }
+
+    /// Un passage en quarantaine (appelé par le superviseur).
+    pub(crate) fn noter_quarantaine(&self) {
+        self.compteurs.relances.refuser();
+    }
+
+    /// Seule recherche d'un droit : par rôle **et** capacité (lire n'implique jamais émettre).
+    /// Rend la ressource liée.
+    fn droit(&self, role: &str, capacite: &str) -> Result<&str, ErreurService> {
+        let j = self
+            .besoins
+            .iter()
+            .position(|b| b.role == role && b.capacite == capacite)
+            .ok_or(ErreurService::DroitRefuse)?;
+        match self.droits.get(j) {
+            // Un droit d'une autre capacité que son besoin : assemblage incohérent, rien n'est accordé.
+            Some(d) if d.capacite == capacite && !d.ressource.is_empty() => Ok(&d.ressource),
+            _ => Err(ErreurService::NonLie),
+        }
+    }
+}
+
+/// Abonnement d'un module à un bus. Rend sa part de budget quand il est lâché.
+pub struct AbonnementModule {
+    // Les champs tombent dans l'ordre : l'abonnement (file fermée) avant les gardes (budget rendu).
+    abonnement: AbonnementCan,
+    vivant: Arc<AtomicBool>,
+    _sessions: Garde,
+    _file: Garde,
+}
+
+impl AbonnementModule {
+    /// Comme `AbonnementCan::suivante`. `Err(Ferme)` si le lancement qui l'a obtenu est terminé.
+    pub async fn suivante(&mut self) -> Result<Livraison, FinAbonnement> {
+        if !self.vivant.load(Acquire) {
+            return Err(FinAbonnement::Ferme);
+        }
+        let r = self.abonnement.suivante().await;
+        // Le lancement a pu finir pendant l'attente : la livraison est jetée.
+        if !self.vivant.load(Acquire) {
+            return Err(FinAbonnement::Ferme);
+        }
+        r
+    }
+
+    /// Comme `suivante`, sans attendre.
+    pub fn suivante_sans_attente(&mut self) -> Result<Option<Livraison>, FinAbonnement> {
+        if !self.vivant.load(Acquire) {
+            return Err(FinAbonnement::Ferme);
+        }
+        let r = self.abonnement.suivante_sans_attente();
+        if !self.vivant.load(Acquire) {
+            return Err(FinAbonnement::Ferme);
+        }
+        r
+    }
+
+    pub fn compteurs(&self) -> CompteursAbonnement {
+        self.abonnement.compteurs()
+    }
+}
+
+/// Poignée d'émission d'un module sur un bus. Aucune méthode de lecture.
+pub struct EmetteurModule {
+    emetteur: EmetteurCan,
+    vivant: Arc<AtomicBool>,
+    compteurs: Arc<Compteurs>,
+}
+
+impl EmetteurModule {
+    /// Comme `EmetteurCan::emettre`, plus deux refus immédiats : `DroitRefuse` si le lancement
+    /// est terminé, `FilePleine` si le budget `travaux` du module est épuisé.
+    ///
+    /// `travaux` borne les appels d'`emettre` non revenus du module (toutes ses poignées). Il est rendu
+    /// au retour, alors que la trame peut rester dans la file commune du bus : avec une échéance nulle,
+    /// un module peut remplir cette file. Il ne borne ni le débit ni la file du bus (menaces M6, A1) ;
+    /// la vraie correction touche `bus.rs` (paquet D-05d).
+    pub async fn emettre(&self, trame: CanFrame, echeance: Duration) -> Result<(), ErreurEmission> {
+        // Aucun `.await` avant l'appel au bus : les deux refus sont immédiats.
+        if !self.vivant.load(Acquire) {
+            self.compteurs.refus_droits.fetch_add(1, Relaxed);
+            return Err(ErreurEmission::DroitRefuse);
+        }
+        // Le refus de budget est déjà compté par la réservation. La garde est rendue au retour
+        // comme à l'abandon du futur.
+        let Some(_garde) = self.compteurs.reserver(Quel::Travaux, 1) else {
+            return Err(ErreurEmission::FilePleine);
+        };
+        self.emetteur.emettre(trame, echeance).await
+    }
+}
+
+/// Ce qu'un module reçoit. Ni constructeur public, ni `Clone`.
 pub struct ModuleContext {
     instance: String,
     generation: u64,
     etat: Arc<watch::Sender<Interne>>,
     arret: watch::Receiver<bool>,
+    services: Services,
+    /// Vrai tant que la tâche du lancement qui a obtenu ce contexte existe (éteint par le superviseur).
+    vivant: Arc<AtomicBool>,
+    /// Vrai une fois la ligne du premier refus écrite.
+    premier_refus: AtomicBool,
 }
 
 impl ModuleContext {
@@ -20,12 +419,17 @@ impl ModuleContext {
         generation: u64,
         etat: Arc<watch::Sender<Interne>>,
         arret: watch::Receiver<bool>,
+        services: Services,
+        vivant: Arc<AtomicBool>,
     ) -> Self {
         Self {
             instance,
             generation,
             etat,
             arret,
+            services,
+            vivant,
+            premier_refus: AtomicBool::new(false),
         }
     }
 
@@ -91,5 +495,1316 @@ impl ModuleContext {
     /// Ligne de diagnostic préfixée du nom d'instance, sur la sortie d'erreur. Jamais de contenu de trame.
     pub fn log(&self, message: &str) {
         eprintln!("[{}] {message}", self.instance);
+    }
+
+    /// Ses propres compteurs, et eux seuls.
+    pub fn compteurs(&self) -> CompteursModule {
+        self.services.compteurs.instantane()
+    }
+
+    /// Abonnement au bus lié au rôle `role` (capacité `can.lire`). Pas d'écho : le module ne relit
+    /// jamais ses émissions. Aucun filtre accordé par l'assemblage (`accordes` vide).
+    ///
+    /// Pas d'échéance propre : l'appel attend au plus une place dans la file de commandes du bus.
+    /// Le module le borne par `ctx.arret()` ou par son battement. Abandonné, il rend son budget.
+    pub async fn can_lire(
+        &self,
+        role: &str,
+        filtres: &[Filtre],
+        politique: Politique,
+        capacite: usize,
+    ) -> Result<AbonnementModule, ErreurService> {
+        match self
+            .ouvrir_lecture(role, filtres, politique, capacite)
+            .await
+        {
+            Ok(a) => Ok(a),
+            Err(e) => Err(self.refuser("can_lire", role, e)),
+        }
+    }
+
+    async fn ouvrir_lecture(
+        &self,
+        role: &str,
+        filtres: &[Filtre],
+        politique: Politique,
+        capacite: usize,
+    ) -> Result<AbonnementModule, ErreurService> {
+        if !self.vivant.load(Acquire) {
+            return Err(ErreurService::Fermee);
+        }
+        let ressource = self.services.droit(role, "can.lire")?;
+        let c = &self.services.compteurs;
+        // shortcut: plafond de sûreté, pas un réglage ; à revoir avec les mesures (D-09).
+        // `FILTRES_MAX` : chaque trame est comparée à chaque filtre dans la tâche du bus partagé.
+        // `CAPACITE_LECTURE_MAX` : `broadcast` alloue sa file d'avance, une capacité énorme avorte le processus.
+        if capacite == 0 || capacite > CAPACITE_LECTURE_MAX || filtres.len() > FILTRES_MAX {
+            c.file_entree.refuser();
+            return Err(ErreurService::BudgetEpuise);
+        }
+        // Gardes locales : si ce futur est abandonné, le budget est rendu.
+        let sessions = c
+            .reserver(Quel::Sessions, 1)
+            .ok_or(ErreurService::BudgetEpuise)?;
+        let file = c
+            .reserver(Quel::FileEntree, en_u64(capacite))
+            .ok_or(ErreurService::BudgetEpuise)?;
+        // L'`Arc` n'est tenu que le temps de l'appel : le contexte ne garde qu'un `Weak`.
+        let fabric = self
+            .services
+            .fabric
+            .upgrade()
+            .ok_or(ErreurService::Fermee)?;
+        let id = fabric.id(ressource).ok_or(ErreurService::NonLie)?;
+        let abonnement = fabric
+            .abonner(
+                id,
+                self.services.qui,
+                &[],
+                filtres,
+                politique,
+                capacite,
+                false,
+            )
+            .await
+            .map_err(|e| match e {
+                ErreurBus::BusInconnu => ErreurService::NonLie,
+                ErreurBus::Capacite => {
+                    c.file_entree.refuser();
+                    ErreurService::BudgetEpuise
+                }
+                _ => ErreurService::Fermee,
+            })?;
+        drop(fabric);
+        Ok(AbonnementModule {
+            abonnement,
+            vivant: self.vivant.clone(),
+            _sessions: sessions,
+            _file: file,
+        })
+    }
+
+    /// Poignée d'émission sur le bus lié au rôle `role` (capacité `can.emettre`). Aucun budget n'est
+    /// pris à l'obtention : le budget `travaux` se prend à chaque `emettre`.
+    pub fn can_emettre(&self, role: &str) -> Result<EmetteurModule, ErreurService> {
+        match self.ouvrir_emission(role) {
+            Ok(e) => Ok(e),
+            Err(e) => Err(self.refuser("can_emettre", role, e)),
+        }
+    }
+
+    fn ouvrir_emission(&self, role: &str) -> Result<EmetteurModule, ErreurService> {
+        if !self.vivant.load(Acquire) {
+            return Err(ErreurService::Fermee);
+        }
+        let ressource = self.services.droit(role, "can.emettre")?;
+        let fabric = self
+            .services
+            .fabric
+            .upgrade()
+            .ok_or(ErreurService::Fermee)?;
+        let id = fabric.id(ressource).ok_or(ErreurService::NonLie)?;
+        let emetteur = fabric
+            .emetteur(id, self.services.qui)
+            .map_err(|e| match e {
+                ErreurBus::BusInconnu => ErreurService::NonLie,
+                _ => ErreurService::Fermee,
+            })?;
+        Ok(EmetteurModule {
+            emetteur,
+            vivant: self.vivant.clone(),
+            compteurs: self.services.compteurs.clone(),
+        })
+    }
+
+    /// Point unique de refus : compteur, événement, et une ligne au premier refus du contexte.
+    /// Le texte `role` du module sert à une comparaison et n'est jamais copié.
+    fn refuser(&self, service: &'static str, role: &str, erreur: ErreurService) -> ErreurService {
+        let c = &self.services.compteurs;
+        match erreur {
+            ErreurService::DroitRefuse | ErreurService::NonLie => {
+                c.refus_droits.fetch_add(1, Relaxed);
+            }
+            ErreurService::Fermee => {
+                c.indisponibles.fetch_add(1, Relaxed);
+            }
+            // Déjà compté dans le `refus` du budget.
+            ErreurService::BudgetEpuise => {}
+        }
+        let evenement = EvenementRefus {
+            service,
+            role: self
+                .services
+                .besoins
+                .iter()
+                .find(|b| b.role == role)
+                .map(|b| b.role),
+            erreur,
+            quand: Instant::now(),
+        };
+        // Pas de réveil des observateurs. Un contexte d'un lancement mort compte ses refus mais ne
+        // les trace pas : il ne chasse pas de la trace un refus utile (attaque A6).
+        if self.vivant.load(Acquire) {
+            self.etat.send_if_modified(|i| {
+                if i.refus.len() == REFUS_MAX {
+                    i.refus.remove(0);
+                }
+                i.refus.push(evenement);
+                false
+            });
+        }
+        if !self.premier_refus.swap(true, Relaxed) {
+            eprintln!("{}", ligne_refus(&self.instance, service, erreur));
+        }
+        erreur
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::superviseur::{superviser_avec, Reglages};
+    use crate::{
+        point_entree, superviser, Bilan, ConfigBus, Horloge, Inscription, Liaison, ModuleALancer,
+        NoeudVirtuel, Orchestre, PointEntree, ReglagesVirtuels, ReseauVirtuel, Ressources, API,
+    };
+    use fluxrust_core::{CanDriver, DriverError, Manifeste, Sens, TrameBus, Version};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::mpsc;
+    use tokio::time::{sleep, timeout};
+
+    const MS: Duration = Duration::from_millis(1);
+    const SEC: Duration = Duration::from_secs(1);
+
+    const LIT: &[Besoin] = &[Besoin {
+        capacite: "can.lire",
+        role: "entree",
+    }];
+    const EMET: &[Besoin] = &[Besoin {
+        capacite: "can.emettre",
+        role: "sortie",
+    }];
+    const LIT_EMET: &[Besoin] = &[
+        Besoin {
+            capacite: "can.lire",
+            role: "entree",
+        },
+        Besoin {
+            capacite: "can.emettre",
+            role: "sortie",
+        },
+    ];
+
+    fn budgets(file_entree: usize, sessions: usize, travaux: usize) -> Budgets {
+        Budgets {
+            file_entree,
+            sessions,
+            travaux,
+            relances: 3,
+            fenetre_relances: Duration::from_secs(60),
+            disque_octets: 0,
+        }
+    }
+
+    fn cfg(nom: &str) -> ConfigBus {
+        ConfigBus {
+            nom: nom.to_string(),
+            backend_id: "x".to_string(),
+            fd_autorise: false,
+            capacite_emission: 8,
+            delai_frein: Duration::ZERO,
+            attente_reconnexion: 10 * MS,
+            seuil_degrade: 3,
+        }
+    }
+
+    fn trame(id: u32) -> CanFrame {
+        CanFrame::new(id, false, &[id as u8]).unwrap()
+    }
+
+    fn bilan() -> Bilan {
+        Bilan {
+            complet: true,
+            resume: String::new(),
+        }
+    }
+
+    /// Une fabrique avec un bus virtuel par nom, et un nœud pair par bus (celui du test).
+    async fn banc(noms: &[&str]) -> (Arc<Fabric>, Vec<NoeudVirtuel>) {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let mut pairs = Vec::new();
+        for nom in noms {
+            let r = ReseauVirtuel::new(nom, 1, ReglagesVirtuels::neutres(64, true)).unwrap();
+            f.ajouter_bus(cfg(nom), r.noeud()).await.unwrap();
+            pairs.push(r.noeud());
+        }
+        (Arc::new(f), pairs)
+    }
+
+    /// Pilote dont `send` dure `delai` ; `recv` ne rend jamais rien.
+    struct Lent {
+        delai: Duration,
+    }
+
+    impl CanDriver for Lent {
+        async fn open(&mut self, _: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+        async fn send(&mut self, _: CanFrame) -> Result<(), DriverError> {
+            sleep(self.delai).await;
+            Ok(())
+        }
+        async fn recv(&mut self) -> Result<CanFrame, DriverError> {
+            std::future::pending().await
+        }
+        async fn close(&mut self) {}
+    }
+
+    /// Pilote dont la tâche panique aussitôt.
+    struct Paniquant;
+
+    impl CanDriver for Paniquant {
+        async fn open(&mut self, _: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+        async fn send(&mut self, _: CanFrame) -> Result<(), DriverError> {
+            Ok(())
+        }
+        async fn recv(&mut self) -> Result<CanFrame, DriverError> {
+            panic!("pilote d'essai paniquant")
+        }
+        async fn close(&mut self) {}
+    }
+
+    async fn banc_lent(delai: Duration) -> Arc<Fabric> {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        f.ajouter_bus(cfg("l"), Lent { delai }).await.unwrap();
+        Arc::new(f)
+    }
+
+    /// `res[j]` : ressource liée au besoin de rang `j`.
+    fn services(
+        f: &Arc<Fabric>,
+        qui: u64,
+        besoins: &'static [Besoin],
+        res: &[&str],
+        b: &Budgets,
+    ) -> Services {
+        let droits: Vec<Droit> = besoins
+            .iter()
+            .zip(res)
+            .map(|(b, r)| Droit {
+                capacite: b.capacite,
+                ressource: r.to_string(),
+            })
+            .collect();
+        Services::nouveau(
+            besoins,
+            Arc::from(droits),
+            Arc::downgrade(f),
+            qui,
+            Arc::new(Compteurs::nouveau(b)),
+        )
+    }
+
+    /// Un contexte construit à la main, sans superviseur : le témoin est à la main du test.
+    struct Hote {
+        ctx: ModuleContext,
+        vivant: Arc<AtomicBool>,
+        etat: Arc<watch::Sender<Interne>>,
+        _lecture: watch::Receiver<Interne>,
+        _arret: watch::Sender<bool>,
+    }
+
+    impl Hote {
+        fn refus(&self) -> Vec<EvenementRefus> {
+            self.etat.borrow().refus.clone()
+        }
+        fn cpt(&self) -> CompteursModule {
+            self.ctx.compteurs()
+        }
+    }
+
+    fn hote(s: Services) -> Hote {
+        let (etat, lecture) = watch::channel(Interne {
+            sante: crate::Sante {
+                etat: EtatModule::EnMarche,
+                lancements: 1,
+                derniere_erreur: None,
+                bilan: None,
+                raison: None,
+                historique: Vec::new(),
+            },
+            generation: 1,
+            dernier_battement: Instant::now(),
+            fini: false,
+            refus: Vec::new(),
+        });
+        let etat = Arc::new(etat);
+        let (arret, arret_rx) = watch::channel(false);
+        let vivant = Arc::new(AtomicBool::new(true));
+        let ctx = ModuleContext::nouveau(
+            "essai".to_string(),
+            1,
+            etat.clone(),
+            arret_rx,
+            s,
+            vivant.clone(),
+        );
+        Hote {
+            ctx,
+            vivant,
+            etat,
+            _lecture: lecture,
+            _arret: arret,
+        }
+    }
+
+    async fn lire(h: &Hote, cap: usize) -> AbonnementModule {
+        h.ctx
+            .can_lire("entree", &[], Politique::Telemetrie, cap)
+            .await
+            .ok()
+            .unwrap()
+    }
+
+    async fn recevoir(a: &mut AbonnementModule) -> TrameBus {
+        match timeout(SEC, a.suivante()).await {
+            Ok(Ok(Livraison::Trame(t))) => t,
+            autre => panic!("trame attendue, reçu {autre:?}"),
+        }
+    }
+
+    async fn rien(a: &mut AbonnementModule) {
+        sleep(10 * MS).await;
+        assert!(matches!(a.suivante_sans_attente(), Ok(None)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_lire_declare_et_lie_rend_un_abonnement() {
+        let (f, mut pairs) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 2, 2)));
+        let mut abo = lire(&h, 8).await;
+        let c = h.cpt();
+        assert_eq!((c.sessions.courant, c.file_entree.courant), (1, 8));
+        assert_eq!((c.sessions.limite, c.file_entree.limite), (2, 16));
+        pairs[0].send(trame(5)).await.unwrap();
+        let t = recevoir(&mut abo).await;
+        assert_eq!((t.trame.id(), t.sens), (5, Sens::Recue));
+        assert_eq!(abo.compteurs().livrees, 1);
+    }
+
+    #[test]
+    fn ligne_refus_ne_contient_que_instance_service_et_erreur() {
+        assert_eq!(
+            ligne_refus("m", "can_lire", ErreurService::DroitRefuse),
+            format!("[m] refus : can_lire : {}", ErreurService::DroitRefuse)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn droit_d_une_autre_capacite_que_le_besoin_rend_non_lie() {
+        let (f, _p) = banc(&["a"]).await;
+        let mut s = services(&f, 1, LIT, &["a"], &budgets(16, 2, 2));
+        s.droits = Arc::from(vec![Droit {
+            capacite: "can.emettre",
+            ressource: "a".to_string(),
+        }]);
+        let h = hote(s);
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::NonLie));
+        assert_eq!(h.cpt().sessions.courant, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trop_de_filtres_est_refuse_sans_toucher_le_bus() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 4, 2)));
+        let filtre = Filtre {
+            id: 1,
+            masque: 1,
+            etendu: None,
+        };
+        let r = h
+            .ctx
+            .can_lire(
+                "entree",
+                &vec![filtre; FILTRES_MAX + 1],
+                Politique::Telemetrie,
+                4,
+            )
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        let c = h.cpt();
+        assert_eq!((c.file_entree.refus, c.sessions.courant), (1, 0));
+        assert_eq!(f.instantane(f.id("a").unwrap()).unwrap().abonnements, 0);
+        let r = h
+            .ctx
+            .can_lire(
+                "entree",
+                &vec![filtre; FILTRES_MAX],
+                Politique::Telemetrie,
+                4,
+            )
+            .await;
+        assert!(r.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacite_de_lecture_au_dessus_du_plafond_est_refusee_sans_allouer() {
+        let (f, _p) = banc(&["a"]).await;
+        // Budget énorme : seul le plafond de sûreté refuse. Le refus précède toute allocation.
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(1 << 36, 4, 2)));
+        let r = h
+            .ctx
+            .can_lire(
+                "entree",
+                &[],
+                Politique::Telemetrie,
+                CAPACITE_LECTURE_MAX + 1,
+            )
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 1 << 36)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        let c = h.cpt();
+        assert_eq!(
+            (
+                c.file_entree.refus,
+                c.file_entree.courant,
+                c.sessions.courant
+            ),
+            (2, 0, 0)
+        );
+        assert!(h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, CAPACITE_LECTURE_MAX)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contexte_mort_compte_ses_refus_sans_les_tracer() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 2, 2)));
+        assert!(h.ctx.can_emettre("inconnu").is_err());
+        assert_eq!(h.refus().len(), 1);
+        h.vivant.store(false, Relaxed);
+        for _ in 0..(2 * REFUS_MAX) {
+            assert!(h.ctx.can_emettre("inconnu").is_err());
+        }
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::Fermee));
+        let ev = h.refus();
+        assert_eq!((ev.len(), ev[0].erreur), (1, ErreurService::DroitRefuse));
+        let c = h.cpt();
+        assert_eq!(
+            (c.refus_droits, c.indisponibles),
+            (1, 2 * REFUS_MAX as u64 + 1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn temoin_eteint_pendant_l_attente_jette_la_livraison() {
+        let (f, mut pairs) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 2, 2)));
+        let mut abo = lire(&h, 4).await;
+        let attente = tokio::spawn(async move { abo.suivante().await });
+        sleep(MS).await;
+        h.vivant.store(false, Relaxed);
+        pairs[0].send(trame(1)).await.unwrap();
+        let r = timeout(SEC, attente).await.unwrap().unwrap();
+        assert_eq!(r.err(), Some(FinAbonnement::Ferme));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_lire_role_non_declare_est_refuse() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 2, 2)));
+        let r = h
+            .ctx
+            .can_lire("inconnu", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::DroitRefuse));
+        assert_eq!(h.cpt().refus_droits, 1);
+        let ev = h.refus();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (ev[0].service, ev[0].role, ev[0].erreur),
+            ("can_lire", None, ErreurService::DroitRefuse)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_lire_avec_un_role_d_emission_est_refuse() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, EMET, &["a"], &budgets(16, 2, 2)));
+        let r = h
+            .ctx
+            .can_lire("sortie", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::DroitRefuse));
+        assert_eq!(h.refus()[0].role, Some("sortie"));
+        assert_eq!(h.cpt().sessions.courant, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_emettre_avec_un_role_de_lecture_est_refuse() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 2, 2)));
+        assert_eq!(
+            h.ctx.can_emettre("entree").err(),
+            Some(ErreurService::DroitRefuse)
+        );
+        let ev = h.refus();
+        assert_eq!((ev[0].service, ev[0].role), ("can_emettre", Some("entree")));
+        assert_eq!(h.cpt().refus_droits, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn role_lie_a_un_bus_absent_rend_non_lie() {
+        let (f, _p) = banc(&["a"]).await;
+        for absent in ["absent", ""] {
+            let h = hote(services(
+                &f,
+                1,
+                LIT_EMET,
+                &[absent, absent],
+                &budgets(16, 2, 2),
+            ));
+            let r = h
+                .ctx
+                .can_lire("entree", &[], Politique::Telemetrie, 4)
+                .await;
+            assert_eq!(r.err(), Some(ErreurService::NonLie));
+            assert_eq!(
+                h.ctx.can_emettre("sortie").err(),
+                Some(ErreurService::NonLie)
+            );
+            let c = h.cpt();
+            assert_eq!((c.refus_droits, c.indisponibles), (2, 0));
+            // La garde prise avant la recherche du bus a été rendue.
+            assert_eq!((c.sessions.courant, c.file_entree.courant), (0, 0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn superviser_seul_ne_donne_aucun_droit() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let entree = point_entree(move |ctx| {
+            let tx = tx.clone();
+            async move {
+                let a = ctx.can_lire("entree", &[], Politique::Telemetrie, 4).await;
+                let b = ctx.can_emettre("sortie");
+                tx.send((a.err(), b.err())).await.ok();
+                Ok(bilan())
+            }
+        });
+        let reglages = Reglages {
+            instance: "seul".to_string(),
+            delai_arret: SEC,
+            battement_max: None,
+            relances: 1,
+            fenetre_relances: SEC,
+        };
+        let (_s, fin) = superviser(reglages, entree);
+        let _ = fin.await;
+        assert_eq!(
+            rx.recv().await,
+            Some((
+                Some(ErreurService::DroitRefuse),
+                Some(ErreurService::DroitRefuse)
+            ))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abonnement_ne_recoit_que_son_bus() {
+        let (f, mut pairs) = banc(&["a", "b"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 2, 2)));
+        let mut abo = lire(&h, 8).await;
+        pairs[1].send(trame(9)).await.unwrap();
+        rien(&mut abo).await;
+        for id in [1, 2, 3] {
+            pairs[0].send(trame(id)).await.unwrap();
+        }
+        for id in [1, 2, 3] {
+            assert_eq!(recevoir(&mut abo).await.trame.id(), id);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_ne_relit_pas_ses_emissions_et_voit_celles_des_autres() {
+        let (f, _p) = banc(&["a"]).await;
+        let b = budgets(16, 2, 2);
+        let h1 = hote(services(&f, 1, LIT_EMET, &["a", "a"], &b));
+        let h2 = hote(services(&f, 2, LIT_EMET, &["a", "a"], &b));
+        let mut a1 = h1
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await
+            .ok()
+            .unwrap();
+        let mut a2 = h2
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await
+            .ok()
+            .unwrap();
+        let e1 = h1.ctx.can_emettre("sortie").ok().unwrap();
+        let e2 = h2.ctx.can_emettre("sortie").ok().unwrap();
+        e1.emettre(trame(1), SEC).await.unwrap();
+        let t = recevoir(&mut a2).await;
+        assert_eq!((t.trame.id(), t.sens), (1, Sens::Emise));
+        rien(&mut a1).await;
+        e2.emettre(trame(2), SEC).await.unwrap();
+        let t = recevoir(&mut a1).await;
+        assert_eq!((t.trame.id(), t.sens), (2, Sens::Emise));
+        rien(&mut a2).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacite_au_dela_du_budget_est_refusee() {
+        let (f, mut pairs) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 4, 2)));
+        let mut premier = lire(&h, 10).await;
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 10)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        let c = h.cpt();
+        assert_eq!(c.file_entree.refus, 1);
+        assert_eq!((c.file_entree.courant, c.sessions.courant), (10, 1));
+        // Un refus de budget n'est ni un refus de droit ni une indisponibilité.
+        assert_eq!((c.refus_droits, c.indisponibles), (0, 0));
+        pairs[0].send(trame(4)).await.unwrap();
+        assert_eq!(recevoir(&mut premier).await.trame.id(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacite_nulle_est_refusee() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 4, 2)));
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 0)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        let c = h.cpt();
+        assert_eq!((c.file_entree.refus, c.sessions.courant), (1, 0));
+        // Une file de capacité nulle vaut aussi pour un budget de file nul.
+        let h = hote(services(&f, 2, LIT, &["a"], &budgets(0, 4, 2)));
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 1)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        assert_eq!(h.cpt().file_entree.refus, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abonnements_au_dela_du_budget_de_sessions_sont_refuses() {
+        let (f, mut pairs) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 2, 2)));
+        let mut a1 = lire(&h, 4).await;
+        let mut a2 = lire(&h, 4).await;
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        let c = h.cpt();
+        assert_eq!((c.sessions.courant, c.sessions.refus), (2, 1));
+        assert_eq!(c.file_entree.courant, 8);
+        assert_eq!(f.instantane(f.id("a").unwrap()).unwrap().abonnements, 2);
+        pairs[0].send(trame(6)).await.unwrap();
+        assert_eq!(recevoir(&mut a1).await.trame.id(), 6);
+        assert_eq!(recevoir(&mut a2).await.trame.id(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lacher_un_abonnement_rend_son_budget() {
+        let (f, mut pairs) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 1, 2)));
+        let id = f.id("a").unwrap();
+        let abo = lire(&h, 4).await;
+        assert_eq!(h.cpt().sessions.courant, 1);
+        drop(abo);
+        let c = h.cpt();
+        assert_eq!((c.sessions.courant, c.sessions.maximum), (0, 1));
+        assert_eq!((c.file_entree.courant, c.file_entree.maximum), (0, 4));
+        // Le bus retire l'abonnement à la trame suivante.
+        pairs[0].send(trame(1)).await.unwrap();
+        sleep(MS).await;
+        assert_eq!(f.instantane(id).unwrap().abonnements, 0);
+        let _autre = lire(&h, 4).await;
+        assert_eq!(f.instantane(id).unwrap().abonnements, 1);
+        assert_eq!(h.cpt().sessions.maximum, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emissions_en_cours_au_dela_du_budget_sont_refusees() {
+        let f = banc_lent(5 * SEC).await;
+        let h = hote(services(&f, 1, EMET, &["l"], &budgets(8, 2, 2)));
+        let e = Arc::new(h.ctx.can_emettre("sortie").ok().unwrap());
+        let taches: Vec<_> = (1..=2)
+            .map(|id| {
+                let e = e.clone();
+                tokio::spawn(async move { e.emettre(trame(id), 30 * SEC).await })
+            })
+            .collect();
+        sleep(MS).await;
+        assert_eq!(h.cpt().travaux.courant, 2);
+        let avant = Instant::now();
+        let r = e.emettre(trame(3), 30 * SEC).await;
+        assert_eq!(r, Err(ErreurEmission::FilePleine));
+        assert_eq!(Instant::now(), avant, "refus immédiat");
+        let c = h.cpt();
+        assert_eq!((c.travaux.refus, c.travaux.maximum), (1, 2));
+        // Le bus n'a rien vu du refus.
+        assert_eq!(f.instantane(f.id("l").unwrap()).unwrap().rejetees, 0);
+        for t in taches {
+            assert_eq!(t.await.unwrap(), Ok(()));
+        }
+        assert_eq!(h.cpt().travaux.courant, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emission_abandonnee_rend_son_budget() {
+        let f = banc_lent(5 * SEC).await;
+        let h = hote(services(&f, 1, EMET, &["l"], &budgets(8, 2, 1)));
+        let e = h.ctx.can_emettre("sortie").ok().unwrap();
+        tokio::select! {
+            biased;
+            _ = sleep(MS) => {}
+            _ = e.emettre(trame(1), 30 * SEC) => panic!("l'émission ne devait pas finir"),
+        }
+        assert_eq!(h.cpt().travaux.courant, 0);
+        // Le budget rendu sert à nouveau.
+        assert_eq!(e.emettre(trame(2), 30 * SEC).await, Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn can_lire_abandonne_rend_son_budget() {
+        let f = banc_lent(10 * SEC).await;
+        let h = hote(services(&f, 1, LIT_EMET, &["l", "l"], &budgets(100, 20, 2)));
+        let e = Arc::new(h.ctx.can_emettre("sortie").ok().unwrap());
+        let em = e.clone();
+        let _occupe = tokio::spawn(async move { em.emettre(trame(1), 60 * SEC).await });
+        // Le bus est dans `send` : il ne sert plus ses commandes, la file de commandes se remplit.
+        sleep(MS).await;
+        let mut gardes = Vec::new();
+        for _ in 0..8 {
+            gardes.push(lire(&h, 4).await);
+        }
+        tokio::select! {
+            biased;
+            _ = sleep(MS) => {}
+            _ = h.ctx.can_lire("entree", &[], Politique::Telemetrie, 4) => panic!("la commande ne devait pas passer"),
+        }
+        let c = h.cpt();
+        assert_eq!((c.sessions.courant, c.file_entree.courant), (8, 32));
+        assert_eq!(c.refus_droits + c.indisponibles + c.sessions.refus, 0);
+        assert!(h.refus().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn budget_d_un_module_n_entame_pas_celui_d_un_autre() {
+        let (f, _p) = banc(&["a"]).await;
+        let b = budgets(16, 2, 2);
+        let ha = hote(services(&f, 1, LIT, &["a"], &b));
+        let hb = hote(services(&f, 2, LIT, &["a"], &b));
+        let _a1 = lire(&ha, 4).await;
+        let _a2 = lire(&ha, 4).await;
+        let r = ha
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        let _b1 = lire(&hb, 4).await;
+        let c = hb.cpt();
+        assert_eq!((c.sessions.refus, c.sessions.courant), (0, 1));
+    }
+
+    fn manifeste(id: &'static str, besoins: &'static [Besoin], b: Budgets) -> &'static Manifeste {
+        Box::leak(Box::new(Manifeste {
+            id,
+            version: Version::new(1, 0, 0),
+            api: API,
+            besoins,
+            dependances: &[],
+            fournit: &[],
+            budgets: b,
+            delai_arret: SEC,
+            battement_max: None,
+        }))
+    }
+
+    fn a_lancer(
+        instance: &str,
+        m: &'static Manifeste,
+        liaisons: Vec<Liaison>,
+        entree: PointEntree,
+    ) -> ModuleALancer {
+        ModuleALancer {
+            inscription: Inscription {
+                instance: instance.to_string(),
+                manifeste: m,
+                liaisons,
+            },
+            entree,
+        }
+    }
+
+    fn lie(role: &'static str, bus: &str) -> Vec<Liaison> {
+        vec![Liaison {
+            role,
+            ressource: bus.to_string(),
+        }]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compteurs_ne_montrent_que_le_module() {
+        let (f, _p) = banc(&["a"]).await;
+        let m = manifeste("m", LIT, budgets(16, 4, 2));
+        let (tx_a, mut rx_a) = mpsc::channel(1);
+        let (tx_b, mut rx_b) = mpsc::channel(1);
+        // `a` : deux vrais abonnements et trois refus ; `b` : un seul abonnement.
+        let entree = |tx: mpsc::Sender<CompteursModule>, abonnements: usize, refus: usize| {
+            point_entree(move |ctx| {
+                let tx = tx.clone();
+                async move {
+                    let mut abos = Vec::new();
+                    for _ in 0..abonnements {
+                        let abo = ctx.can_lire("entree", &[], Politique::Telemetrie, 4).await;
+                        abos.push(abo.ok().unwrap());
+                    }
+                    for _ in 0..refus {
+                        let r = ctx.can_lire("x", &[], Politique::Telemetrie, 4).await;
+                        assert!(r.is_err());
+                    }
+                    tx.send(ctx.compteurs()).await.ok();
+                    ctx.arret().await;
+                    Ok(bilan())
+                }
+            })
+        };
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: Some(f.clone()),
+                espaces: vec![],
+            },
+            vec![
+                a_lancer("a", m, lie("entree", "a"), entree(tx_a, 2, 3)),
+                a_lancer("b", m, lie("entree", "a"), entree(tx_b, 1, 0)),
+            ],
+        )
+        .unwrap();
+        let vu_a = rx_a.recv().await.unwrap();
+        let vu_b = rx_b.recv().await.unwrap();
+        assert_eq!(vu_a.refus_droits, 3);
+        assert_eq!((vu_a.sessions.courant, vu_a.file_entree.courant), (2, 8));
+        assert_eq!(vu_b.refus_droits, 0);
+        assert_eq!((vu_b.sessions.courant, vu_b.file_entree.courant), (1, 4));
+        assert_eq!(vu_a, o.compteurs("a").unwrap());
+        assert_eq!(vu_b, o.compteurs("b").unwrap());
+        assert_eq!(vu_a.relances.limite, 3);
+        assert_eq!(o.compteurs("absent"), None);
+        o.arreter().await;
+    }
+
+    /// Lance un module qui sort son contexte et rend aussitôt la main ; arrête l'orchestre.
+    async fn contexte_fui() -> (Arc<Fabric>, ModuleContext) {
+        let (f, _p) = banc(&["a"]).await;
+        let m = manifeste("m", LIT, budgets(16, 2, 2));
+        let (tx, mut rx) = mpsc::channel(1);
+        let entree = point_entree(move |ctx| {
+            let tx = tx.clone();
+            async move {
+                tx.send(ctx).await.ok();
+                Ok(bilan())
+            }
+        });
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: Some(f.clone()),
+                espaces: vec![],
+            },
+            vec![a_lancer("i", m, lie("entree", "a"), entree)],
+        )
+        .unwrap();
+        let ctx = rx.recv().await.unwrap();
+        o.arreter().await;
+        (f, ctx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contexte_fui_apres_l_arret_rend_fermee() {
+        let (_f, ctx) = contexte_fui().await;
+        let r = ctx.can_lire("entree", &[], Politique::Telemetrie, 4).await;
+        assert_eq!(r.err(), Some(ErreurService::Fermee));
+        assert_eq!(ctx.compteurs().indisponibles, 1);
+        assert_eq!(ctx.compteurs().sessions.courant, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn apres_l_arret_de_l_orchestre_la_fabric_est_rendue() {
+        let (f, _ctx) = contexte_fui().await;
+        assert_eq!(Arc::strong_count(&f), 1);
+        let Ok(fabric) = Arc::try_unwrap(f) else {
+            panic!("la fabrique est encore partagée");
+        };
+        timeout(SEC, fabric.arreter()).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fabric_lachee_rend_fermee_et_rend_le_budget() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT_EMET, &["a", "a"], &budgets(16, 2, 2)));
+        let Ok(fabric) = Arc::try_unwrap(f) else {
+            panic!("la fabrique est encore partagée");
+        };
+        fabric.arreter().await;
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::Fermee));
+        assert_eq!(
+            h.ctx.can_emettre("sortie").err(),
+            Some(ErreurService::Fermee)
+        );
+        let c = h.cpt();
+        assert_eq!(
+            (c.indisponibles, c.sessions.courant, c.file_entree.courant),
+            (2, 0, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_arrete_rend_fermee() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        f.ajouter_bus(cfg("p"), Paniquant).await.unwrap();
+        let r = ReseauVirtuel::new("b", 1, ReglagesVirtuels::neutres(64, true)).unwrap();
+        f.ajouter_bus(cfg("b"), r.noeud()).await.unwrap();
+        let f = Arc::new(f);
+        sleep(MS).await;
+        let hp = hote(services(&f, 1, LIT_EMET, &["p", "p"], &budgets(16, 2, 2)));
+        let rp = hp
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(rp.err(), Some(ErreurService::Fermee));
+        assert_eq!(
+            hp.ctx.can_emettre("sortie").err(),
+            Some(ErreurService::Fermee)
+        );
+        let c = hp.cpt();
+        assert_eq!((c.indisponibles, c.sessions.courant), (2, 0));
+        // L'autre bus sert.
+        let hb = hote(services(&f, 2, LIT_EMET, &["b", "b"], &budgets(16, 2, 2)));
+        let _abo = lire(&hb, 4).await;
+        assert!(hb.ctx.can_emettre("sortie").is_ok());
+    }
+
+    #[test]
+    fn erreur_de_service_se_convertit_en_erreur_de_module() {
+        use ErreurService::*;
+        let tous = [DroitRefuse, NonLie, BudgetEpuise, Fermee];
+        let textes: Vec<String> = tous.iter().map(|e| e.to_string()).collect();
+        for (i, t) in textes.iter().enumerate() {
+            assert!(!t.is_empty());
+            assert!(textes[..i].iter().all(|autre| autre != t));
+        }
+        assert_eq!(
+            ErreurModule::from(DroitRefuse),
+            ErreurModule::Configuration(textes[0].clone())
+        );
+        assert_eq!(
+            ErreurModule::from(NonLie),
+            ErreurModule::Configuration(textes[1].clone())
+        );
+        assert_eq!(
+            ErreurModule::from(BudgetEpuise),
+            ErreurModule::Ressource(textes[2].clone())
+        );
+        assert_eq!(
+            ErreurModule::from(Fermee),
+            ErreurModule::Dependance(textes[3].clone())
+        );
+        let relancable: Vec<bool> = tous
+            .iter()
+            .map(|e| ErreurModule::from(*e).relancable())
+            .collect();
+        assert_eq!(relancable, [false, false, true, true]);
+    }
+
+    #[test]
+    fn poignees_sont_send() {
+        fn send<T: Send>() {}
+        fn sync<T: Sync>() {}
+        send::<AbonnementModule>();
+        send::<EmetteurModule>();
+        send::<ModuleContext>();
+        send::<Arc<Fabric>>();
+        sync::<Fabric>();
+    }
+
+    /// Module qui refuse `n` demandes (la première avec un rôle de 10 000 caractères), puis rend la main.
+    async fn refus_apres(n: usize) -> (Vec<EvenementRefus>, CompteursModule) {
+        let services = Services::aucun(3);
+        let cpt = services.compteurs.clone();
+        let entree = point_entree(move |ctx| async move {
+            let long = "x".repeat(10_000);
+            let r = ctx.can_lire(&long, &[], Politique::Telemetrie, 4).await;
+            assert!(r.is_err());
+            for _ in 1..n {
+                assert!(ctx.can_emettre("sortie").is_err());
+            }
+            Ok(bilan())
+        });
+        let reglages = Reglages {
+            instance: "refus".to_string(),
+            delai_arret: SEC,
+            battement_max: None,
+            relances: 3,
+            fenetre_relances: SEC,
+        };
+        let (suivi, fin) = superviser_avec(reglages, entree, services);
+        let _ = fin.await;
+        (suivi.refus(), cpt.instantane())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refus_est_compte_et_trace_sans_contenu() {
+        let (ev, c) = refus_apres(1).await;
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (ev[0].service, ev[0].role, ev[0].erreur),
+            ("can_lire", None, ErreurService::DroitRefuse)
+        );
+        assert!(!format!("{ev:?}").contains("xxxxxxxx"));
+        assert_eq!(c.refus_droits, 1);
+        let (ev, c) = refus_apres(40).await;
+        assert_eq!(ev.len(), REFUS_MAX);
+        assert_eq!(c.refus_droits, 40);
+        // Le plus ancien est sorti : la trace commence au deuxième refus, qui est un can_emettre.
+        assert_eq!(ev[0].service, "can_emettre");
+    }
+
+    type Poignees = Option<(AbonnementModule, EmetteurModule)>;
+
+    /// Premier lancement : sort ses poignées puis échoue (relançable). Suivants : arrêt coopératif ;
+    /// ils sortent leurs poignées si `toujours`, sinon `None`.
+    fn entree_poignees(
+        tx: mpsc::Sender<Poignees>,
+        lancements: Arc<AtomicUsize>,
+        toujours: bool,
+    ) -> PointEntree {
+        point_entree(move |ctx| {
+            let tx = tx.clone();
+            let n = lancements.fetch_add(1, Relaxed);
+            async move {
+                if n == 0 || toujours {
+                    let a = ctx
+                        .can_lire("entree", &[], Politique::Telemetrie, 4)
+                        .await
+                        .ok()
+                        .unwrap();
+                    let e = ctx.can_emettre("sortie").ok().unwrap();
+                    tx.send(Some((a, e))).await.ok();
+                } else {
+                    tx.send(None).await.ok();
+                }
+                if n == 0 {
+                    return Err(ErreurModule::Transitoire("premier lancement".into()));
+                }
+                ctx.arret().await;
+                Ok(bilan())
+            }
+        })
+    }
+
+    fn reglages_relances() -> Reglages {
+        Reglages {
+            instance: "poignees".to_string(),
+            delai_arret: SEC,
+            battement_max: None,
+            relances: 3,
+            fenetre_relances: Duration::from_secs(60),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poignees_d_un_lancement_fini_sont_mortes() {
+        let (f, mut pairs) = banc(&["a"]).await;
+        let s = services(&f, 1, LIT_EMET, &["a", "a"], &budgets(16, 4, 2));
+        let cpt = s.compteurs.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        let entree = entree_poignees(tx, Arc::new(AtomicUsize::new(0)), true);
+        let (suivi, fin) = superviser_avec(reglages_relances(), entree, s);
+        let (mut a1, e1) = rx.recv().await.unwrap().unwrap();
+        let (mut a2, e2) = rx.recv().await.unwrap().unwrap();
+        // Le premier lancement est fini : ses poignées sont mortes.
+        assert_eq!(
+            e1.emettre(trame(1), SEC).await,
+            Err(ErreurEmission::DroitRefuse)
+        );
+        assert_eq!(cpt.instantane().refus_droits, 1);
+        assert!(
+            timeout(100 * MS, pairs[0].recv()).await.is_err(),
+            "rien n'est parti"
+        );
+        assert_eq!(
+            timeout(SEC, a1.suivante()).await.unwrap().err(),
+            Some(FinAbonnement::Ferme)
+        );
+        assert_eq!(a1.suivante_sans_attente().err(), Some(FinAbonnement::Ferme));
+        // Une poignée morte garde sa part de budget jusqu'à ce qu'on la lâche.
+        assert_eq!(cpt.instantane().sessions.courant, 2);
+        drop((a1, e1));
+        assert_eq!(cpt.instantane().sessions.courant, 1);
+        // Celles du lancement courant marchent.
+        assert_eq!(e2.emettre(trame(2), SEC).await, Ok(()));
+        assert_eq!(pairs[0].recv().await.unwrap().id(), 2);
+        pairs[0].send(trame(3)).await.unwrap();
+        assert_eq!(recevoir(&mut a2).await.trame.id(), 3);
+        suivi.demander_arret();
+        let _ = fin.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poignee_gardee_garde_son_budget() {
+        let (f, _p) = banc(&["a"]).await;
+        let s = services(&f, 1, LIT_EMET, &["a", "a"], &budgets(16, 4, 2));
+        let cpt = s.compteurs.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        let entree = entree_poignees(tx, Arc::new(AtomicUsize::new(0)), false);
+        let (suivi, fin) = superviser_avec(reglages_relances(), entree, s);
+        let gardees = rx.recv().await.unwrap().unwrap();
+        assert!(rx.recv().await.unwrap().is_none(), "second lancement");
+        let c = cpt.instantane();
+        assert_eq!((c.sessions.courant, c.file_entree.courant), (1, 4));
+        drop(gardees);
+        let c = cpt.instantane();
+        assert_eq!((c.sessions.courant, c.file_entree.courant), (0, 0));
+        suivi.demander_arret();
+        let _ = fin.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poignees_marchent_pendant_le_delai_d_arret() {
+        let (f, mut pairs) = banc(&["a"]).await;
+        let s = services(&f, 1, EMET, &["a"], &budgets(16, 4, 2));
+        let (pret_tx, mut pret_rx) = mpsc::channel(1);
+        let (res_tx, mut res_rx) = mpsc::channel(1);
+        let entree = point_entree(move |ctx| {
+            let (pret_tx, res_tx) = (pret_tx.clone(), res_tx.clone());
+            async move {
+                let e = ctx.can_emettre("sortie").ok().unwrap();
+                pret_tx.send(()).await.ok();
+                ctx.arret().await;
+                res_tx.send(e.emettre(trame(7), SEC).await).await.ok();
+                Ok(bilan())
+            }
+        });
+        let (suivi, fin) = superviser_avec(reglages_relances(), entree, s);
+        pret_rx.recv().await.unwrap();
+        suivi.demander_arret();
+        assert_eq!(res_rx.recv().await, Some(Ok(())));
+        assert_eq!(pairs[0].recv().await.unwrap().id(), 7);
+        let sante = fin.await.unwrap();
+        assert_eq!(sante.bilan.map(|b| b.complet), Some(true));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Issue {
+        Ok,
+        Err,
+        Panique,
+        Arret,
+        Battement,
+    }
+
+    /// Une poignée sortie du module est morte dès que le lancement est fini, quelle que soit l'issue.
+    async fn poignee_apres(issue: Issue) {
+        let (f, _p) = banc(&["a"]).await;
+        let s = services(&f, 1, EMET, &["a"], &budgets(16, 4, 2));
+        let (tx, mut rx) = mpsc::channel(1);
+        let entree = point_entree(move |ctx| {
+            let tx = tx.clone();
+            async move {
+                let e = ctx.can_emettre("sortie").ok().unwrap();
+                tx.send(e).await.ok();
+                match issue {
+                    Issue::Ok => Ok(bilan()),
+                    Issue::Err => Err(ErreurModule::Permanente("essai".into())),
+                    Issue::Panique => panic!("panique d'essai"),
+                    Issue::Arret | Issue::Battement => {
+                        std::future::pending::<Result<Bilan, ErreurModule>>().await
+                    }
+                }
+            }
+        });
+        let reglages = Reglages {
+            instance: "issue".to_string(),
+            delai_arret: SEC,
+            battement_max: matches!(issue, Issue::Battement).then_some(SEC),
+            relances: 0,
+            fenetre_relances: Duration::from_secs(60),
+        };
+        let (suivi, fin) = superviser_avec(reglages, entree, s);
+        let e = rx.recv().await.unwrap();
+        if matches!(issue, Issue::Arret) {
+            suivi.demander_arret();
+            sleep(SEC / 2).await;
+            // Pendant `delai_arret` le module finit son travail : la poignée marche encore.
+            assert_eq!(e.emettre(trame(1), SEC).await, Ok(()));
+        }
+        let _ = fin.await;
+        assert_eq!(
+            e.emettre(trame(2), SEC).await,
+            Err(ErreurEmission::DroitRefuse)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn temoin_eteint_dans_les_cinq_issues() {
+        for issue in [
+            Issue::Ok,
+            Issue::Err,
+            Issue::Panique,
+            Issue::Arret,
+            Issue::Battement,
+        ] {
+            poignee_apres(issue).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn temoin_eteint_ferme_aussi_les_services_du_contexte() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT_EMET, &["a", "a"], &budgets(16, 4, 2)));
+        h.vivant.store(false, Relaxed);
+        let r = h
+            .ctx
+            .can_lire("entree", &[], Politique::Telemetrie, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::Fermee));
+        assert_eq!(
+            h.ctx.can_emettre("sortie").err(),
+            Some(ErreurService::Fermee)
+        );
+        assert_eq!(h.cpt().indisponibles, 2);
     }
 }

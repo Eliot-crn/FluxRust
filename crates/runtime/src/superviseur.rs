@@ -1,7 +1,11 @@
 //! Superviseur d'un module : huit états, relances avec attente, arrêt sous délai, quarantaine.
 
-use crate::{transition_legale, Bilan, ErreurModule, EtatModule, ModuleContext, PointEntree};
+use crate::contexte::Services;
+use crate::{
+    transition_legale, Bilan, ErreurModule, EtatModule, EvenementRefus, ModuleContext, PointEntree,
+};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Release};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -57,6 +61,9 @@ pub struct Sante {
 /// Taille de l'historique gardé par module (constante de structure, pas une cible de performance).
 pub const HISTORIQUE_MAX: usize = 32;
 
+/// Taille de la trace des refus par module (constante de structure, pas une cible).
+pub const REFUS_MAX: usize = 32;
+
 /// État partagé par `watch` entre superviseur, contextes et observateurs.
 pub(crate) struct Interne {
     pub(crate) sante: Sante,
@@ -65,6 +72,8 @@ pub(crate) struct Interne {
     pub(crate) dernier_battement: Instant,
     /// Vrai quand la supervision est terminée.
     pub(crate) fini: bool,
+    /// Les `REFUS_MAX` derniers refus de services, jamais vidés par une relance.
+    pub(crate) refus: Vec<EvenementRefus>,
 }
 
 /// Seul point de changement d'état : refuse une transition illégale (rend `false`).
@@ -101,6 +110,11 @@ impl Suivi {
 
     pub fn etat(&self) -> EtatModule {
         self.lecture.borrow().sante.etat
+    }
+
+    /// Les `REFUS_MAX` derniers refus du module, du plus ancien au plus récent.
+    pub fn refus(&self) -> Vec<EvenementRefus> {
+        self.lecture.borrow().refus.clone()
     }
 
     pub fn demander_arret(&self) {
@@ -153,7 +167,19 @@ enum Fin {
 ///
 /// Limite : `abort()` n'agit qu'à un point d'attente ; un module qui boucle sans `.await`
 /// ou bloque un thread n'est ni interrompu ni détecté par le battement.
+///
+/// Sans orchestre, le contexte n'a aucun droit : tout service CAN est refusé.
 pub fn superviser(reglages: Reglages, entree: PointEntree) -> (Suivi, JoinHandle<Sante>) {
+    let services = Services::aucun(reglages.relances);
+    superviser_avec(reglages, entree, services)
+}
+
+/// Comme `superviser`, avec les services (droits, bus, compteurs) donnés par l'orchestre.
+pub(crate) fn superviser_avec(
+    reglages: Reglages,
+    entree: PointEntree,
+    services: Services,
+) -> (Suivi, JoinHandle<Sante>) {
     let (etat, lecture) = watch::channel(Interne {
         sante: Sante {
             etat: EtatModule::Arrete,
@@ -166,6 +192,7 @@ pub fn superviser(reglages: Reglages, entree: PointEntree) -> (Suivi, JoinHandle
         generation: 0,
         dernier_battement: Instant::now(),
         fini: false,
+        refus: Vec::new(),
     });
     let etat = Arc::new(etat);
     let (arret, _) = watch::channel(false);
@@ -175,7 +202,7 @@ pub fn superviser(reglages: Reglages, entree: PointEntree) -> (Suivi, JoinHandle
         lecture,
         arret: arret.clone(),
     };
-    let fin = tokio::spawn(boucle(reglages, entree, etat, arret));
+    let fin = tokio::spawn(boucle(reglages, entree, etat, arret, services));
     (suivi, fin)
 }
 
@@ -188,6 +215,7 @@ async fn boucle(
     entree: PointEntree,
     etat: Arc<watch::Sender<Interne>>,
     arret: Arc<watch::Sender<bool>>,
+    services: Services,
 ) -> Sante {
     let mut arret_rx = arret.subscribe();
     let lecture = etat.subscribe();
@@ -206,11 +234,16 @@ async fn boucle(
             i.generation = generation;
             i.dernier_battement = debut;
         });
+        // Éteint dès que la tâche du lancement n'existe plus, avant tout changement d'état qui suit :
+        // une poignée gardée par une sous-tâche meurt avec son lancement (menace M4).
+        let vivant = Arc::new(AtomicBool::new(true));
         let ctx = ModuleContext::nouveau(
             r.instance.clone(),
             generation,
             etat.clone(),
             arret.subscribe(),
+            services.clone(),
+            vivant.clone(),
         );
         let entree_tache = entree.clone();
         let mut tache = tokio::spawn(async move { entree_tache(ctx).await });
@@ -233,6 +266,9 @@ async fn boucle(
                 }
             }
         };
+        if matches!(fin, Fin::Tache(_)) {
+            vivant.store(false, Release);
+        }
         let erreur = match fin {
             Fin::Tache(Ok(Ok(bilan))) => {
                 finir(&etat, "fin normale", Some(bilan));
@@ -268,12 +304,15 @@ async fn boucle(
                         bilan_incomplet("arrêt forcé".to_string())
                     }
                 };
+                // Pendant `delai_arret` les poignées marchent : le module finit son travail.
+                vivant.store(false, Release);
                 finir(&etat, "arrêt demandé", Some(bilan));
                 break 'vie;
             }
             Fin::BattementManque => {
                 tache.abort();
                 let _ = (&mut tache).await;
+                vivant.store(false, Release);
                 ErreurModule::Transitoire("battement manqué".to_string())
             }
         };
@@ -296,7 +335,9 @@ async fn boucle(
         {
             echecs.pop_front();
         }
+        services.noter_relances(echecs.len());
         if echecs.len() > r.relances as usize {
+            services.noter_quarantaine();
             etat.send_modify(|i| {
                 passer(i, EtatModule::Quarantaine, "trop d'échecs dans la fenêtre");
                 i.sante.raison = Some("quarantaine : trop d'échecs dans la fenêtre".to_string());
