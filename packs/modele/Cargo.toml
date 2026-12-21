@@ -1,0 +1,16 @@
+[package]
+name = "fluxrust-pack-modele"
+description = "Modèle de pack FluxRust : à copier pour écrire un module."
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fluxrust-core.workspace = true
+fluxrust-runtime.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+# test-util : horloge simulée pour les essais sur le banc.
+tokio = { workspace = true, features = ["test-util"] }
