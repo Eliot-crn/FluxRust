@@ -326,7 +326,14 @@ async fn boucle(
                 res = &mut tache => break Fin::Tache(res),
                 _ = arret_rx.wait_for(|d| *d) => break Fin::Arret,
                 _ = tokio::time::sleep_until(echeance_demarrage.unwrap_or(debut)), if !demarre && echeance_demarrage.is_some() => {
-                    if lecture.borrow().sante.etat == EtatModule::Demarrage {
+                    // Constat et passage en `EnEchec` dans la même prise : un `pret()` arrivé ensuite
+                    // (section sans point d'attente, autre thread) est refusé (D05B3-01).
+                    let note = delai_depasse().to_string();
+                    let trop_long = etat.send_if_modified(|i| {
+                        i.sante.etat == EtatModule::Demarrage
+                            && passer(i, EtatModule::EnEchec, &note)
+                    });
+                    if trop_long {
                         break Fin::DemarrageTropLong;
                     }
                     // Prêt à temps : la minuterie ne sert plus pour ce lancement.
@@ -394,13 +401,14 @@ async fn boucle(
                 tache.abort();
                 let _ = (&mut tache).await;
                 vivant.store(false, Release);
-                ErreurModule::Permanente("délai de démarrage dépassé".to_string())
+                delai_depasse()
             }
         };
 
         // 3. Échec.
         eprintln!("[{}] {erreur}", r.instance);
         etat.send_modify(|i| {
+            // Déjà `EnEchec` si le délai de démarrage est dépassé : sans effet alors.
             passer(i, EtatModule::EnEchec, &erreur.to_string());
             i.sante.derniere_erreur = Some(erreur.clone());
         });
@@ -448,6 +456,10 @@ async fn boucle(
     }
     let sante = lecture.borrow().sante.clone();
     sante
+}
+
+fn delai_depasse() -> ErreurModule {
+    ErreurModule::Permanente("délai de démarrage dépassé".to_string())
 }
 
 fn bilan_incomplet(resume: String) -> Bilan {

@@ -2301,6 +2301,7 @@ mod tests {
         Panique,
         Arret,
         Battement,
+        Demarrage,
     }
 
     /// Une poignée sortie du module est morte dès que le lancement est fini, quelle que soit l'issue.
@@ -2317,7 +2318,7 @@ mod tests {
                     Issue::Ok => Ok(bilan()),
                     Issue::Err => Err(ErreurModule::Permanente("essai".into())),
                     Issue::Panique => panic!("panique d'essai"),
-                    Issue::Arret | Issue::Battement => {
+                    Issue::Arret | Issue::Battement | Issue::Demarrage => {
                         std::future::pending::<Result<Bilan, ErreurModule>>().await
                     }
                 }
@@ -2326,7 +2327,7 @@ mod tests {
         let reglages = Reglages {
             instance: "issue".to_string(),
             delai_arret: SEC,
-            delai_demarrage: None,
+            delai_demarrage: matches!(issue, Issue::Demarrage).then_some(SEC),
             battement_max: matches!(issue, Issue::Battement).then_some(SEC),
             relances: 0,
             fenetre_relances: Duration::from_secs(60),
@@ -2354,6 +2355,7 @@ mod tests {
             Issue::Panique,
             Issue::Arret,
             Issue::Battement,
+            Issue::Demarrage,
         ] {
             poignee_apres(issue).await;
         }
