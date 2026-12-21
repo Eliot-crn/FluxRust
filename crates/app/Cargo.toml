@@ -9,3 +9,8 @@ tokio.workspace = true
 fluxrust-core.workspace = true
 fluxrust-runtime.workspace = true
 journal = { path = "../journal" }
+fluxrust-pack-pico-liaison = { path = "../../packs/pico-liaison" }
+fluxrust-pack-pico-requete = { path = "../../packs/pico-requete" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

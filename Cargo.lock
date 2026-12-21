@@ -76,6 +76,8 @@ name = "fluxrust"
 version = "0.1.0"
 dependencies = [
  "fluxrust-core",
+ "fluxrust-pack-pico-liaison",
+ "fluxrust-pack-pico-requete",
  "fluxrust-runtime",
  "journal",
  "tokio",
