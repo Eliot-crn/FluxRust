@@ -41,11 +41,13 @@ async fn main() -> ExitCode {
             liaisons: vec![],
         },
         entree: adapter(module_exemple),
+        config: vec![],
     }];
     let orchestre = match Orchestre::demarrer(
         Ressources {
             fabric: None,
             espaces: vec![],
+            liens: vec![],
         },
         modules,
     ) {
