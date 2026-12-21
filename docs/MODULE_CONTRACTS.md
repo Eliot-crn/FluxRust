@@ -426,9 +426,9 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 ## Précisions de la phase D (D-06a, liens de messages, relu par Fable, 21/12/2026)
 
 - `PointAcces` et `ErreurTransport` sont dans `fluxrust-core` (ADR-0003 D1), comme `CanDriver` ; les packs les importent de `fluxrust_core`. `Lien`, `lien_memoire`, `lien_virtuel` sont dans le runtime (`liens.rs`).
-- File pleine à l'envoi (choix provisoire, soumis au propriétaire) : `envoyer` attend une place au plus `echeance`, puis rend `Echeance` et compte `files_pleines` ; une échéance nulle réussit si une place est libre. `Refus` reste réservé aux droits (MOD-30, D-05b) et n'est jamais rendu aujourd'hui.
+- File pleine à l'envoi (Q-30, décidé par le propriétaire) : `envoyer` attend une place au plus `echeance`, puis rend `Echeance` et compte `files_pleines` ; une échéance nulle réussit si une place est libre. `Refus` reste réservé aux droits (MOD-30, D-05b) et n'est jamais rendu aujourd'hui.
 - `Ferme` en réception n'arrive qu'une fois la file vidée ; à l'envoi, aussitôt.
 - Un message vide est permis et occupe une place ; `taille_max` 0 est permis (seul le vide passe).
 - Annulation : un `recevoir` abandonné ne perd aucun message (le colis retenu est rendu à l'appel suivant, une seule fois, après le seul reste de latence) ; un `envoyer` abandonné n'a rien envoyé et ne touche aucun compteur.
 - Le lien virtuel ne simule que la latence fixe et la perte au pour-mille (graine, nom et côté de l'extrémité) ; ni gigue, ni duplication, ni réordonnancement, ni altération, ni coupure. Il ne prouve rien sur du matériel. Il retient jusqu'à `capacite + 1` messages par sens : mémoire au pire `(capacite + 1) × taille_max` par sens (`capacite × taille_max` en mémoire).
-- Restent à décider avant D-05b : comment le module qui `fournit` un lien obtient son extrémité, et le partage d'un lien entre plusieurs consommateurs (MOD-03).
+- Décidé pour D-05b : le fournisseur obtient son extrémité par `ctx.lien_fourni(nom)` (Q-31) ; un lien consommé par plusieurs modules donne une paire point à point par consommateur (Q-32).

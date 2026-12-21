@@ -45,6 +45,9 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | Q-27 | Échéance de `pret()` (D-05b, MOD §13) | Délai de démarrage ajouté au manifeste (ADR + changement de contrat) : passé ce délai sans `pret()`, le module est arrêté et ses dépendants écartés avec une raison lisible. | DECIDED (phase D, 21/12/2026) |
 | Q-28 | Cascade quand un prérequis tombe en marche (D-05b, MOD §13) | Les dépendants passent `Degrade` et reviennent `EnMarche` quand le prérequis revient ; aucun arrêt en chaîne. | DECIDED (phase D, 21/12/2026) |
 | Q-29 | Validation du niveau 3 de D-05b | Le propriétaire relit l'analyse de menace et le cahier avant le lancement du code, puis donne son accord avant la fusion. | DECIDED (phase D, 21/12/2026) |
+| Q-30 | File pleine à l'envoi sur un lien (D-06a, MOD-29, MOD-31) | `envoyer` attend une place au plus `echeance`, puis rend `Echeance` et compte `files_pleines` ; échéance nulle = refus immédiat. `Refus` reste réservé aux droits. | DECIDED (phase D, 21/12/2026) |
+| Q-31 | Extrémité du module fournisseur d'un lien (D-05b) | Service symétrique `ctx.lien_fourni(nom)` : le fournisseur obtient son extrémité par le nom déclaré dans `fournit` ; refus si le nom n'est pas déclaré. | DECIDED (phase D, 21/12/2026) |
+| Q-32 | Lien consommé par plusieurs modules (D-05b, MOD-03) | Une paire point à point par consommateur ; le fournisseur reçoit une extrémité par consommateur. Pannes et budgets restent séparés. | DECIDED (phase D, 21/12/2026) |
 
 ## Contradictions relevées en phase A
 
