@@ -400,3 +400,18 @@ Scénarios du plan §8.3 :
 - Horloges : trames et trous de lecture suivent l'horloge du bus ; début et fin de session, choix du fichier du jour au démarrage et fin d'un trou `panique_ecriture` restent à l'heure système, les deux peuvent s'écarter.
 - D07B1-05 : le trou `Perte(n)` est daté à la lecture, donc après les trames qui le suivent dans la file ; à minuit, il peut tomber dans le fichier du lendemain (déclencheur de l'écart JRN-28).
 - D07B1-06 : si la tâche d'écriture panique sur le lot qui porte la marque de débordement, le trou `panique_ecriture` a un nombre exact et le « nombre inconnu » disparaît ; la session reste `echouee`.
+
+## Précisions de la phase D (D-05c, relance d'un bus après panique, relu par Fable, 21/12/2026)
+
+- Entrée : `Fabric::ajouter_bus_relancable(config, ReglagesRelance, fabrique)`, fabrique `Fn() -> D + Send + Sync + 'static`, appelée à l'inscription puis à chaque relance, dans la tâche relancée (sa panique compte comme un échec). Erreurs : celles de `ajouter_bus`, plus `Config("fenetre_relances")` pour une fenêtre nulle. Un bus inscrit par `ajouter_bus` n'est jamais relancé (FAB-04 n'est tenu que par la nouvelle entrée).
+- Attente de MOD-36 : 100 ms doublées à chaque échec, plafond 30 s, remise à 100 ms après plus de 60 s de marche. Un arrêt demandé interrompt l'attente et un `open` de relance ; une `Fabric` lâchée met fin au gardien.
+- Limite : `ReglagesRelance { relances, fenetre_relances }`, échecs comptés sur une fenêtre glissante, sans valeur par défaut. Au-delà : quarantaine, le bus reste `Arrete` jusqu'au redémarrage du processus (Q-36) ; `Instantane.relances` et `Instantane.quarantaine`. `EtatBus` ne gagne pas d'état.
+- Transitions (FAB-03) : panique `Actif` → `Arrete` ; relance réussie `Arrete` → `Actif` ; ouverture refusée ou fabrique qui panique : un échec compté, sans transition. Un pilote absent assez longtemps mène donc en quarantaine, alors qu'une coupure en marche (FAB-17) est réessayée sans fin.
+- Poignées : `AbonnementCan` refermé (`Ferme`) après les trames déjà en file, pour toujours (le rattacher cacherait une perte de nombre inconnu en strict, FAB-11). `EmetteurCan` rattaché : `BusArrete` entre la panique et la relance, puis il refonctionne. `abonner` et `emetteur` rendent `Err(Arrete)` pendant ce temps.
+- Rien de ce qui était en file ne part après la relance : émissions en file ou en cours → `BusArrete`, sans compteur ; abonnements en file → poignée `Ferme`.
+- Séquence (FAB-16) : elle continue, jamais remise à 1 ; un saut n'est pas une perte. Les trames reçues par le backend pendant la panne sont perdues sans être comptées.
+- L'instance précédente du pilote est lâchée sans `close` : le pilote libère ses ressources à son `Drop` (écrit dans le commentaire de `CanDriver`).
+- `open` et `close` restent non bornés (§14, Q-36 : après les mesures). Un `open` de relance qui ne rend jamais la main laisse le bus `Arrete`, sans échec compté, jusqu'à l'arrêt.
+- `Instantane.abonnements` est juste après la relance, et un `abonner` abandonné avant le dépôt de sa commande n'est plus compté (garde, correction du constat relevé en D-05b). D05C-03 : en multi-thread, il peut rester à +1 si un `abonner` dépose sa commande juste après le vidage de la file par la tâche qui meurt ; jamais négatif.
+- D05C-04 : selon les réglages, la quarantaine peut être inatteignable, car la fenêtre glisse pendant que l'attente double (exemple : `relances = 10`, fenêtre de 60 s, panique permanente : relance sans fin). Aucune inscription ne le contrôle : à l'appelant de choisir ses valeurs.
+- Constantes de MOD-36 recopiées dans `bus.rs` (`shortcut:`), à réunir avec `superviseur.rs` après D-05b.
