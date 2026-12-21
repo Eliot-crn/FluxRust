@@ -1,0 +1,247 @@
+# D-09b — profils, latences et valeurs proposés
+
+- **Statut : Proposé, en attente de la validation du propriétaire.**
+- Date : 21/12/2026. Tâche D-09b, niveau d'audit 0. Documentation seule.
+- Sources, et elles seules : [`reports/mesures/2026-12-21-d09a-campagne-calme.md`](reports/mesures/2026-12-21-d09a-campagne-calme.md) (le rapport) et [`reports/mesures/2026-12-21-d09a-campagne-calme-sortie-brute.txt`](reports/mesures/2026-12-21-d09a-campagne-calme-sortie-brute.txt) (la sortie brute ; commit `9b88efb`, charge d'environ 1,4). La première campagne (`2026-12-21-d09a-premiere-courbe.md`, machine chargée) n'a fourni aucune valeur. Exigences : Q-05 à Q-09, Q-41, Q-43 (`SDK_REQUIREMENTS.md`) ; `DEMONSTRATOR_AND_BENCHMARKS.md` §4, §5, §7.
+- **Aucune valeur de ce document n'est dans le code. Aucune n'est une cible tant que le propriétaire ne l'a pas validée.** Seul le propriétaire change un statut.
+- Les numéros de ligne cités (« l98 ») sont ceux de la sortie brute.
+
+## 1. Ce qu'il faut décider
+
+Quinze questions. Pour chacune : l'énoncé, les options, la recommandation de l'architecte et la ligne qui la fonde. Les chiffres sont ceux des sections suivantes.
+
+| N° | Question | Options | Recommandation | Fondée sur |
+|---|---|---|---|---|
+| QP-01 | Le profil stress est-il le dernier palier **tenu** : au moins 90 % du débit offert, aucune perte, dans les deux passes et les trois répétitions ? Mesuré : 32 000 trames par seconde (64 000 échoue en passe 2 : 38 078 en minimum). | A : oui. B : un autre critère (lequel). | A. | VAL-01 |
+| QP-02 | Léger, nominal, lourd sont-ils le seizième, le quart et la moitié du stress, soit 2 000, 8 000 et 16 000 trames par seconde, tous des paliers mesurés ? | A : oui. B : d'autres parts, parmi les paliers mesurés (1 000, 4 000). C : des parts hors paliers (nouvelle mesure). | A : chaque profil est un point lu, pas interpolé. | VAL-02 à VAL-04 |
+| QP-03 | Les latences à tenir sont-elles les pires valeurs constatées (p99 de 72 890 ns au léger, 31 140 ns au stress), ou ces valeurs avec une marge que vous donnez ? Quelle étape du circuit compte d'abord ? | A : pires valeurs constatées. B : avec une marge. C : pas de latence à tenir avant l'endurance. | A pour la voie d'émission ; aucune latence au-delà du stress ; pas de latence de réception (QP-15). | VAL-09 à VAL-20 |
+| QP-04 | Le frein du niveau strict reste-t-il nul tant que l'éventail d'abonnés n'est pas mesuré (Q-35) ? | A : oui. B : lancer d'abord la campagne « éventail d'abonnés ». | A. Aucune mesure derrière. | VAL-25 |
+| QP-05 | La capacité de file de 64 trames (plus petite capacité sans perte mesurée en boucle fermée ; 16 perd 60 trames dans une répétition sur six) est-elle un conseil du guide ou une valeur du code ? | A : conseil du guide. B : valeur d'une bibliothèque (ADR). | A. | VAL-22 |
+| QP-06 | Le débit d'écriture mesuré (39 318 trames par seconde en strict, 44 386 en télémétrie, ouverture de la base comprise) est-il accepté comme limite du journal sur ce poste ? Le délai d'arrêt part-il du plancher de 26,4 ms ? | A : oui aux deux. B : exiger plus (chantier d'optimisation). C : mesurer d'abord l'arrêt sur signal. | A, avec C à planifier : la clôture mesurée est une fin par `Ferme`, pas par signal. | VAL-27 à VAL-31 |
+| QP-07 | Quelle durée de rétention voulez-vous ? Le quota en découle par la table du §7.2 (de 424 Mo à 6,8 Go par heure selon le profil). Quel seuil d'espace libre ? | durée libre ; seuil : après une mesure de disque plein. | Aucune : c'est votre choix (Q-09, Q-41). | VAL-32 à VAL-35 |
+| QP-08 | Les repères de durée d'un échange Pico (p99 de 56 µs à 1,4 ms selon la requête), sans valeur imposée aux packs ? | A : repères seulement. B : valeurs dans les manifestes des packs d'exemple. | A : Pico est un exemple. | VAL-36 à VAL-41 |
+| QP-09 | `derniere_session` (D07A1-04) : laisser ou corriger ? À 1 000 sessions : 0,67 ms, contre 6,51 ms pour un lot de 256 trames. À 10 000 sessions : 6,63 ms (×9,9). | A : laisser. B : corriger, paquet du journal, niveau 2. | A, par la règle du §10.1 ; B si des fichiers du jour de plusieurs milliers de sessions sont attendus. | §10.1 |
+| QP-10 | Parcours du registre (D02-05) : la pile de 2 Mio déborde entre 8 000 et 16 000 inscriptions en ordre inverse (SIGABRT). | A : laisser. B : parcours itératif, niveau 3. C : plafonner les inscriptions. | B : aucune valeur à choisir. | §10.2 |
+| QP-11 | Les plafonds de sûreté actuels (65 536, 32 filtres, 60 s, bornes de `open` et `close`) restent-ils, faute de mesure contraire ? | A : oui. B : les mesurer d'abord. | A. | VAL-23, VAL-42 |
+| QP-12 | Quelles campagnes lancer ensuite : éventail d'abonnés, isolation multi-bus, isolation des pannes, échelle, capacité, endurance ? | A : l'ordre du §7 de `DEMONSTRATOR_AND_BENCHMARKS.md`, en phase E. B : un autre ordre. | A. | VAL-24, VAL-25, VAL-26, VAL-43 |
+| QP-13 | Où vont les valeurs validées ? | A : dans `app` (assemblage) et dans le guide. B : valeurs de bibliothèque (ADR). | A (Q-15 ; A4 de D-07b3). | §13 |
+| QP-14 | Des mesures sur ce seul poste, en mémoire, avec une charge de 1,4 pour 8 processeurs logiques, suffisent-elles pour poser des seuils à tenir ? | A : oui, pour ce poste. B : non, les valeurs restent des repères. | B tant qu'aucune endurance n'a tourné. | §2 |
+| QP-15 | **D09A-10.** Faut-il corriger `NoeudVirtuel::recv` (`crates/runtime/src/virtuel.rs:388-393`), qui attend la minuterie de tokio même à latence nulle, pour rendre M1 en réception exploitable ? | A : laisser ; la réception reste « Non proposé ». B : corriger dans un paquet du runtime (ne pas dormir quand l'échéance de la trame est déjà passée), vérifier que les essais en horloge en pause (FAB-20) passent encore, puis refaire M1 en réception. | B, puis relancer la mesure : sans elle, aucun profil de réception. À décider ; rien n'est codé ici. | VAL-05 à VAL-08 |
+
+## 2. Portée et limites
+
+- Ces valeurs ne valent que pour **ce poste** (Q-05 : AMD Ryzen 5 3500U, 8 processeurs logiques, Linux 7.3.4, `rustc 1.100.1`), **le commit `9b88efb`**, des **bus et des liens en mémoire** (aucun pilote, aucun port), **un seul bus, un seul abonné, un seul émetteur**, des trames de 8 octets, sans filtre. Conditions complètes : §1 du rapport. Elles ne se transportent pas.
+- La machine était **plus calme, pas isolée** : charge de 1,4 à 1,7 pour 8 processeurs, processus présents non relevés, gouverneur et mémoire non relevés.
+- Deux passes de trois répétitions par point (une seule répétition pour 1 000 000 de trames, M4, M5). Aucun intervalle de confiance.
+- Étapes du circuit (plan §16.2) : **accepté** (`acceptees`, l'émission a rendu la main), **livré** (`livrees`, l'abonné a lu la trame), **commité** (`commitees`, le journal l'a écrite et validée). La latence de M1 va de l'envoi réel à la lecture par l'abonné ; elle est sous-estimée au-delà du décrochage (§7 du rapport).
+- Conditions réutilisées dans les tables : **C1** = ce poste, ce commit, bus en mémoire, deux passes de trois répétitions. **C2** = C1 + M1 : un émetteur, un abonné de télémétrie de capacité 1 024, `capacite_emission` 16, `delai_frein` nul, trame de 8 octets. **C3** = C1 + M2 : `delai_frein` de 10 s, `enregistrer_bus`, émission en boucle fermée, SQLite `synchronous = FULL`, btrfs sur NVMe. **C4** = C1 + M3 : chaîne Pico sous `pico_requete::MANIFESTE`, un bus.
+- « Débit » est un nombre de trames par seconde du logiciel, pas une charge de bus (aucun arbitrage ni débit binaire).
+
+## 3. Règles de lecture
+
+Ce sont des règles de lecture écrites ici ; le propriétaire peut en vouloir d'autres (QP-01, QP-03).
+
+- **A5. Profils = paliers mesurés.** Stress : le dernier palier tenu de `m1_bus_emission_par_paliers`. Lourd, nominal, léger : les paliers mesurés au moitié, au quart et au seizième du stress. Les paliers doublent, donc chaque profil est un point lu.
+- **A6. « Tenu ».** Un palier est tenu si, dans les deux passes et les trois répétitions, le débit obtenu vaut au moins 90 % de l'offert et aucune trame n'est perdue (`perdues=0`).
+- **A7. Latences.** p50, p95, p99 d'un profil = la plus haute valeur constatée à son palier, répétitions et passes confondues. Aucune marge.
+- **A8. Mesure trop dispersée.** Si, pour un point, les médianes des deux passes diffèrent de plus du double, la ligne devient « Non proposé : mesure instable ». Appliquée au débit obtenu et aux trois centiles de chaque point utilisé.
+- **Écart au cahier, appliqué au plus près.** (1) La sortie brute n'a pas de « seize paliers » : la courbe d'émission s'arrête au premier palier dont la médiane passe sous 90 % (passe 1 : 128 000, huit paliers ; passe 2 : 64 000, sept paliers). A6 est donc appliquée palier par palier, à toutes les répétitions des deux passes ; le palier de 128 000 n'existe qu'en passe 1 et échoue. (2) M1 en réception ne donne aucune ligne : D09A-01. (3) M2 ne varie la capacité de l'abonnement que d'un niveau à l'autre (1 024 en strict, 65 536 en télémétrie).
+
+## 4. Profils de trafic (Q-06)
+
+Voie d'émission, `m1_bus_emission_par_paliers`, 15 paliers de 1 000 à 128 000 offertes (l63 à l116 en passe 1, l423 à l470 en passe 2). Aucune perte sur toute la courbe. Palier par palier, A6 :
+
+| Offert (trames/s) | Passe 1, min / médiane / max obtenu | Passe 2, min / médiane / max obtenu | Seuil 90 % | Tenu |
+|---|---|---|---|---|
+| 16 000 | 15 977 / 15 979 / 15 986 | 15 977 / 15 981 / 15 984 | 14 400 | oui |
+| 32 000 | 31 941 / 31 962 / 31 964 | 31 935 / 31 970 / 31 983 | 28 800 | oui |
+| 64 000 | 59 031 / 61 038 / 63 584 | 38 078 / 53 927 / 59 675 | 57 600 | **non** (passe 2) |
+| 128 000 | 38 528 / 39 874 / 65 494 | non atteint | 115 200 | non |
+
+Les paliers de 1 000 à 8 000 sont tenus de la même façon (minimum au moins égal à 99,7 % de l'offert).
+
+| ID | Sujet | Valeur proposée | Unité | Statut | Mesure | Chiffre mesuré | Règle de dérivation | Vaut pour | Emplacement futur | Question |
+|---|---|---|---|---|---|---|---|---|---|---|
+| VAL-01 | Profil stress, voie d'émission | 32 000 | trames/s offertes | Proposé | campagne calme, M1 émission, palier 32 000, `obtenu_par_s`, passes 1 et 2 | min 31 935 (l462), médianes 31 962 et 31 970, `perdues=0` | A5, A6 : dernier palier tenu ; 64 000 échoue en passe 2 (min 38 078 < 57 600) | C2 | guide ; table de profils dans `app` (paquet d'application) | QP-01 |
+| VAL-02 | Profil lourd, voie d'émission | 16 000 | trames/s offertes | Proposé | idem, palier 16 000 | min 15 977 (l451), `perdues=0` | A5 : 32 000 ÷ 2, palier mesuré | C2 | idem | QP-02 |
+| VAL-03 | Profil nominal, voie d'émission | 8 000 | trames/s offertes | Proposé | idem, palier 8 000 | min 7 985 (l88), `perdues=0` | A5 : 32 000 ÷ 4, palier mesuré | C2 | idem | QP-02 |
+| VAL-04 | Profil léger, voie d'émission | 2 000 | trames/s offertes | Proposé | idem, palier 2 000 | min 1 997 (l70), `perdues=0` | A5 : 32 000 ÷ 16, palier mesuré | C2 | idem | QP-02 |
+| VAL-05 | Profil stress, voie de réception | Non proposé | trames/s | Non proposé : mesure instable ou faussée (D09A-01) | M1 réception | p50 de 1,09 ms dès 1 000 offertes (l121 et suivantes) | Aucune : la minuterie du backend virtuel (`virtuel.rs:388-393`) fixe la latence et le dernier palier (512 000), pas le bus | C2 | — | QP-15 |
+| VAL-06 | Profil lourd, voie de réception | Non proposé | trames/s | Non proposé : mesure instable ou faussée (D09A-01) | idem | idem | idem | C2 | — | QP-15 |
+| VAL-07 | Profil nominal, voie de réception | Non proposé | trames/s | Non proposé : mesure instable ou faussée (D09A-01) | idem | idem | idem | C2 | — | QP-15 |
+| VAL-08 | Profil léger, voie de réception | Non proposé | trames/s | Non proposé : mesure instable ou faussée (D09A-01) | idem | idem | idem | C2 | — | QP-15 |
+
+Mesure à faire : refaire M1 en réception après la décision sur D09A-10 (famille 1 de `DEMONSTRATOR_AND_BENCHMARKS.md` §3).
+
+## 5. Latences (Q-07)
+
+Voie d'émission, de l'envoi réel à la lecture par l'abonné (étape « livré »). A7 : la plus haute valeur sur les six répétitions (3 par passe). A8 : rapport des médianes des deux passes, au plus 1,74 (p95 du léger) ; tous les points des profils sont stables. Le p50 du léger est plus haut que celui du stress : la latence baisse quand le débit monte, effet constaté et non expliqué (§5 du rapport).
+
+| ID | Sujet | Valeur proposée | Unité | Statut | Mesure | Chiffre mesuré | Règle de dérivation | Vaut pour | Emplacement futur | Question |
+|---|---|---|---|---|---|---|---|---|---|---|
+| VAL-09 | Léger (2 000), p50 | 26 730 | ns | Proposé | M1 émission, palier 2 000, `lat_p50_ns` | max des 6 : 26 730 (l70) ; médianes 23 240 et 24 251 | A7 ; A8 : 1,04 | C2 | guide | QP-03 |
+| VAL-10 | Léger (2 000), p95 | 69 231 | ns | Proposé | idem, `lat_p95_ns` | 69 231 (l70) ; médianes 54 141 et 31 061 | A7 ; A8 : 1,74 | C2 | guide | QP-03 |
+| VAL-11 | Léger (2 000), p99 | 72 890 | ns | Proposé | idem, `lat_p99_ns` | 72 890 (l72) ; médianes 70 250 et 50 211 | A7 ; A8 : 1,40 | C2 | guide | QP-03 |
+| VAL-12 | Nominal (8 000), p50 | 22 280 | ns | Proposé | palier 8 000, `lat_p50_ns` | 22 280 (l444) ; médianes 20 300 et 21 570 | A7 ; A8 : 1,06 | C2 | guide | QP-03 |
+| VAL-13 | Nominal (8 000), p95 | 30 010 | ns | Proposé | idem, `lat_p95_ns` | 30 010 (l84) ; médianes 28 380 et 28 710 | A7 ; A8 : 1,01 | C2 | guide | QP-03 |
+| VAL-14 | Nominal (8 000), p99 | 36 400 | ns | Proposé | idem, `lat_p99_ns` | 36 400 (l84) ; médianes 32 780 et 33 930 | A7 ; A8 : 1,04 | C2 | guide | QP-03 |
+| VAL-15 | Lourd (16 000), p50 | 19 810 | ns | Proposé | palier 16 000, `lat_p50_ns` | 19 810 (l93) ; médianes 19 170 et 19 270 | A7 ; A8 : 1,01 | C2 | guide | QP-03 |
+| VAL-16 | Lourd (16 000), p95 | 24 120 | ns | Proposé | idem, `lat_p95_ns` | 24 120 (l93) ; médianes 23 690 et 23 001 | A7 ; A8 : 1,03 | C2 | guide | QP-03 |
+| VAL-17 | Lourd (16 000), p99 | 30 421 | ns | Proposé | idem, `lat_p99_ns` | 30 421 (l93) ; médianes 29 410 et 28 040 | A7 ; A8 : 1,05 | C2 | guide | QP-03 |
+| VAL-18 | Stress (32 000), p50 | 19 891 | ns | Proposé | palier 32 000, `lat_p50_ns` | 19 891 (l460) ; médianes 18 940 et 19 501 | A7 ; A8 : 1,03 | C2 | guide | QP-03 |
+| VAL-19 | Stress (32 000), p95 | 24 440 | ns | Proposé | idem, `lat_p95_ns` | 24 440 (l460) ; médianes 22 411 et 23 900 | A7 ; A8 : 1,07 | C2 | guide | QP-03 |
+| VAL-20 | Stress (32 000), p99 | 31 140 | ns | Proposé | idem, `lat_p99_ns` | 31 140 (l460) ; médianes 28 090 et 29 270 | A7 ; A8 : 1,04 | C2 | guide | QP-03 |
+| VAL-21 | Latence au-delà du stress | Non proposé | ns | Non proposé : mesure manquante | M1 émission, paliers 64 000 et 128 000 | décrochage : l'envoi prend du retard, le retard n'entre pas dans la latence | Limite de la méthode (§7 du rapport) : au-delà du décrochage la latence est sous-estimée. Mesure à faire : famille 8 (montée en capacité), avec un instant d'offre distinct de l'instant d'envoi | C2 | — | — |
+
+Latence de réception : voir VAL-05 à VAL-08, rien à proposer.
+
+## 6. Bus
+
+| ID | Sujet | Valeur proposée | Unité | Statut | Mesure | Chiffre mesuré | Règle de dérivation | Vaut pour | Emplacement futur | Question |
+|---|---|---|---|---|---|---|---|---|---|---|
+| VAL-22 | Capacité de file d'un abonné de télémétrie | 64 | trames | Proposé | `m1_bus_capacite_de_file`, `perdues` | capacité 64 : 6 répétitions à 0 perte (l26 à l30, l386 à l390) ; capacité 16 : 60 perdues en passe 2 (l379), 0 dans les cinq autres | Plus petite capacité mesurée sans perte, toutes répétitions | C2 en boucle fermée, 1 s par répétition, abonné qui lit en parallèle ; six répétitions sans perte ne prouvent pas l'absence de perte | guide (conseil) ; `CAPACITE_ABONNEMENT` de `crates/app/src/main.rs` (256 aujourd'hui) | QP-05 |
+| VAL-23 | Plafond de capacité de lecture (65 536, Q-37) | Non proposé | trames | Non proposé : aucune valeur nouvelle à régler ; le plafond actuel reste | `m1_bus_capacite_de_file`, point 65 536 | le point a tourné dans les deux passes, `perdues=0` (l54 à l58, l414 à l418) ; crête `VmHWM` 14 528 512 (l59) et 14 434 304 (l419) octets après M1 capacité, contre 4 128 768 (l15) et 4 030 464 (l375) au départ | Constat : la crête monte d'environ 10,4 Mo sur l'ensemble des points de capacité ; elle n'isole pas le point 65 536 | C2 | — | QP-11 |
+| VAL-24 | `capacite_emission` d'un bus | Non proposé | trames | Non proposé : mesure manquante | aucune : D-09a ne la fait pas varier (16 fixe, `m0_environnement`) | `capacite_emission=16` (l14) | Famille 1, mesure à ajouter | — | `ConfigBus` | QP-12 |
+| VAL-25 | `delai_frein` (niveau strict) | Non proposé | ms | Non proposé : mesure manquante | aucune : pas d'abonné strict lent (famille 3) | — | Rappel Q-35 : frein nul recommandé sur un bus partagé | — | `ConfigBus` | QP-04 |
+| VAL-26 | `seuil_degrade`, `attente_reconnexion`, relances et quarantaine | Non proposé | divers | Non proposé : mesure manquante | aucune (famille 7, isolation des pannes) | — | — | — | `ConfigBus`, manifestes | QP-12 |
+
+## 7. Journal (Q-09, Q-41)
+
+Niveau strict et niveau télémétrie, `m2_enregistreur_debit_et_taille`, 38 points (l193 à l230 en passe 1, l546 à l583 en passe 2, l211 et l564 pour 1 000 000 de trames en strict). Aucune perte, aucun trou, aucune émission refusée, session `close`, `wal_present=false` après clôture. A8 : rapport des médianes des deux passes, au plus 1,29.
+
+### 7.1 Valeurs
+
+| ID | Sujet | Valeur proposée | Unité | Statut | Mesure | Chiffre mesuré | Règle de dérivation | Vaut pour | Emplacement futur | Question |
+|---|---|---|---|---|---|---|---|---|---|---|
+| VAL-27 | Débit soutenu d'écriture, strict | 39 318 | trames commitées/s | Proposé | M2, `ecrites_par_s`, strict | plus bas : 39 318 (l193, N = 10 000, passe 1) ; plus bas à N ≥ 100 000 : 52 437 | Plus bas débit constaté, toutes répétitions | C3 ; inclut l'ouverture de la base et de la session (D09A-06), qui pèse surtout à N = 10 000 | guide ; `ReglagesEnregistreur` | QP-06 |
+| VAL-28 | Débit soutenu d'écriture, télémétrie | 44 386 | trames commitées/s | Proposé | idem, télémétrie | plus bas : 44 386 (l218, N = 10 000, passe 1) ; à N ≥ 100 000 : 52 776 | idem | C3 ; idem | guide | QP-06 |
+| VAL-29 | Profil le plus haut que le journal suit | stress (32 000) | trames/s | Proposé | M1 et M2 | 32 000 < 39 318, soit 81 % du plus bas débit soutenu | Le plus haut profil dont le débit est sous le débit soutenu d'écriture ; aucune valeur nouvelle | C3 ; le journal a été mesuré seul, pas pendant qu'un bus émet à ce débit | guide | QP-06 |
+| VAL-30 | Capacité de file de l'enregistreur (JRN-08) | Non proposé | trames | Non proposé : mesure manquante | M2 ne l'a pas fait varier : 1 024 (strict) et 65 536 (télémétrie) | `perdues=0` partout aux deux capacités | Une capacité par niveau : pas de courbe. Mesure à faire : famille 5 avec une capacité qui varie | C3 | `ReglagesCapture` | QP-06 |
+| VAL-31 | Délai d'arrêt de la capture (JRN-24), plancher | 26 355 663 (26,4 ms) | ns | Proposé | M2, `cloture_ns` | plus haute : 26 355 663 (l228, télémétrie, N = 100 000, 0 octet utile) ; strict : 22 937 549 (l207) | Pire durée de clôture constatée, donnée comme **plancher** | C3 ; fin par `Ferme`, pas par arrêt sur signal | guide ; `DELAI_ARRET_CAPTURE` de `crates/app/src/main.rs` (2 s aujourd'hui) | QP-06 |
+| VAL-32 | Octets par trame sur disque, charge utile de 0 octet | 50,34 | octets/trame | Proposé | M2, `taille_db_octets` ÷ `commitees` | 5 033 984 ÷ 100 000 (l205) ; l'outil écrit 50 (quotient entier) | Valeur constatée, N = 100 000 | C3 ; base fermée, sans `-wal` | guide | QP-07 |
+| VAL-33 | Octets par trame sur disque, charge utile de 8 octets | 58,96 | octets/trame | Proposé | idem | 57,75 à N = 10 000 (577 536, l193), 58,37 à 100 000 (5 836 800, l199), 58,96 à 1 000 000 (58 961 920, l211) ; l'outil écrit 57 et 58 | Valeur constatée au plus grand N ; l'écart entre les N est l'amortissement des pages | C3 | guide | QP-07 |
+| VAL-34 | Quota disque et rétention (JRN-30, JRN-31, Q-41) | Non proposé | octets, jours | Non proposé : durée à choisir par le propriétaire | M2 et profils | table du §7.2 | Le quota est le produit d'une durée par les octets par heure ; la durée n'est pas une mesure | C3 | `ReglagesEnregistreur` | QP-07 |
+| VAL-35 | Seuil d'espace libre (JRN-31) | Non proposé | octets | Non proposé : mesure manquante | aucune : pas de mesure de disque plein | — | Mesure à faire : disque plein injecté (`JOURNAL_STORAGE_SPEC.md`, essais JRN-11, JRN-14, JRN-31, JRN-32) | — | `ReglagesEnregistreur` | QP-07 |
+
+### 7.2 Table octets par heure et par jour (calcul, pas une valeur)
+
+Calcul : débit du profil (VAL-01 à VAL-04) × 58,96 octets (VAL-33) × 3 600 s (ou 86 400 s). Octets décimaux, base seule (aucun `-wal` en régime d'arrêt propre), un seul flux de trames de 8 octets. Au moment de la mesure le dossier d'essai avait 194 Go libres.
+
+| Profil | Trames/s | Octets/s | Octets/heure | Octets/jour |
+|---|---|---|---|---|
+| Léger | 2 000 | 117 924 | 424 525 824 (0,42 Go) | 10 188 619 776 (10,19 Go) |
+| Nominal | 8 000 | 471 695 | 1 698 103 296 (1,70 Go) | 40 754 479 104 (40,75 Go) |
+| Lourd | 16 000 | 943 391 | 3 396 206 592 (3,40 Go) | 81 508 958 208 (81,51 Go) |
+| Stress | 32 000 | 1 886 781 | 6 792 413 184 (6,79 Go) | 163 017 916 416 (163,02 Go) |
+
+## 8. Liens et transactions
+
+### 8.1 Valeurs
+
+`m3_chaine_pico`, un échange par requête (1 000 échanges ; 200 pour l'écho de 447 octets, donc un p99 sur 200 échantillons). Aucun échec, aucune réponse fausse. A8 : rapport des médianes du p99 entre les passes, au plus 1,31.
+
+| ID | Sujet | Valeur proposée | Unité | Statut | Mesure | Chiffre mesuré | Règle de dérivation | Vaut pour | Emplacement futur | Question |
+|---|---|---|---|---|---|---|---|---|---|---|
+| VAL-36 | Durée d'un échange `echo_0`, p99 | 56 210 | ns | Proposé | `m3_chaine_pico`, `echange_p99_ns` | plus haut : 56 210 (l235) ; médianes 55 830 et 46 481 | Pire p99 constaté par requête (A7) ; A8 : 1,20 | C4 | guide (repère) | QP-08 |
+| VAL-37 | Durée d'un échange `echo_6`, p99 | 57 311 | ns | Proposé | idem | 57 311 (l254) ; médianes 56 600 et 43 290 | idem ; A8 : 1,31 | C4 | guide (repère) | QP-08 |
+| VAL-38 | Durée d'un échange `echo_447`, p99 | 1 380 140 | ns | Proposé | idem | 1 380 140 (l273) ; médianes 1 230 269 et 1 348 860 | idem ; A8 : 1,10 | C4 ; 128 trames par échange | guide (repère) | QP-08 |
+| VAL-39 | Durée d'un échange `compter`, p99 | 65 880 | ns | Proposé | idem | 65 880 (l298) ; médianes 63 421 et 58 160 | idem ; A8 : 1,09 | C4 ; 3 trames par échange | guide (repère) | QP-08 |
+| VAL-40 | Échéance de requête conseillée à un appelant | Non proposé | ms | Non proposé : une échéance est un choix d'usage | idem | pire maximum constaté : 99 300 ns (`echo_0`, l235), 90 850 (`echo_6`, l613), 1 444 551 (`echo_447`, l626), 86 170 (`compter`, l304) | Repère donné, pas une valeur | C4 | `ECHEANCE_REQUETE` de `crates/app/src/main.rs` (5 s) | QP-08 |
+| VAL-41 | Budgets `file_entree`, `sessions`, `travaux` des packs | Non proposé | — | Non proposé : maximum égal à la limite, ou compteur non relevé | `m3_chaine_pico_module` | `file_entree_maximum` 65 pour `liaison-a` et `liaison-b` (limite 65 du manifeste, l236 et l237) et 1 pour `demandeur` et `repondeur` (limite 1) ; `travaux_maximum` 1 (limite 1) et 0 (limite 1) ; `sessions` : non imprimé par l'outil | Le maximum atteint la limite que le code impose : rien à proposer. Mesure à faire : imprimer le maximum de `sessions` | C4 | manifestes des packs | QP-08 |
+
+### 8.2 Repères du lien seul (aucune valeur à régler)
+
+Médianes de `m3_lien_memoire`, 8 octets (§4.4 du rapport). Aller simple, capacité 1 : 369 596 (passe 1) et 608 255 (passe 2) messages par seconde ; capacité 16 : 1 110 457 et 1 171 237. Aller-retour : durée médiane d'un échange de 11 à 12 µs ou de 21 à 27 µs selon la répétition, deux valeurs non expliquées. Dispersion grande : ces chiffres sont des repères, pas des valeurs.
+
+## 9. Plafonds de sûreté
+
+| ID | Sujet | Valeur proposée | Unité | Statut | Mesure | Chiffre mesuré | Règle de dérivation | Vaut pour | Emplacement futur | Question |
+|---|---|---|---|---|---|---|---|---|---|---|
+| VAL-42 | Plafonds `delai_arret` et `battement_max` (60 s, Q-40), `delai_demarrage` (Q-46), bornes de `open` et `close` (Q-36) | Non proposé | s | Non proposé : mesure manquante | aucune (§9 du rapport : non mesurés) | — | Les plafonds actuels restent (QP-11) | — | — | QP-11 |
+| VAL-43 | Coût de copie de `CanFrame` (Q-18) | Non proposé | ns | Non proposé : mesure manquante | aucune ; seule la taille est relevée : `taille_canframe_octets=76` (l14) | — | Mesure à faire : famille 6 | — | — | QP-12 |
+
+## 10. Constats repris
+
+### 10.1 D07A1-04 : `derniere_session` (règle A12)
+
+- Durée d'un lot d'écriture : 256 ÷ 39 318 trames par seconde (VAL-27) = 6,511 ms.
+- `derniere_session` à `S` = 1 000 sessions : 671 415 ns (passe 1, l352) et 667 784 ns (passe 2, l705), soit 10,3 % du lot. À 10 000 sessions : 6 628 158 ns (l353) et 6 549 667 ns (l706), soit 1,02 et 1,01 fois le lot. Rapport 10 000 à 1 000 : 9,87 et 9,81 (proportionnalité approchée).
+- **Recommandation : laisser** (A12, `S` = 1 000 : en dessous du lot). Le seuil du lot est franchi entre 1 000 et 10 000 sessions et le point exact n'est pas mesuré. Un fichier du jour reçoit une session par lancement de capture : en dessous de quelques milliers de lancements par jour, le coût reste sous un lot. Si ce nombre est attendu plus haut, l'option B (une requête qui ne lit que la dernière ligne, paquet du journal de niveau 2) devient la bonne. Question : QP-09.
+
+### 10.2 D02-05 : parcours récursif du registre (règle A13)
+
+- M5b (l727 à l735) : 8 000 inscriptions en ordre inverse réussies en 846 290 204 ns (l734) ; 16 000 tentées sans `reussie`, puis `stack overflow`, SIGABRT (pile de 2 Mio, code 101).
+- **Recommandation : parcours itératif** (aucune valeur à choisir), dans un paquet du registre, niveau 3. Un plafond d'inscriptions est l'autre option, non recommandée : une valeur de plus à justifier. La pile du fil principal d'`app` (8 Mio) n'est pas mesurée. Question : QP-10.
+- Pour mémoire, M5a : `verifier` à 1 000 modules : de 12,2 à 13,5 ms en médiane (l'ordre d'inscription change peu).
+
+### 10.3 D09A-10
+
+Voir QP-15. Aucun code n'est écrit ici.
+
+## 11. Ce qui n'est pas proposé
+
+| ID | Raison | Mesure qui manque (famille de `DEMONSTRATOR_AND_BENCHMARKS.md` §3) |
+|---|---|---|
+| VAL-05 à VAL-08 | Mesure faussée par la minuterie du backend virtuel (D09A-01, D09A-10) | M1 en réception refaite après la décision de QP-15 (famille 1) |
+| VAL-21 | Latence sous-estimée au-delà du décrochage | Montée en capacité avec instant d'offre (famille 8) |
+| VAL-23 | Aucune valeur à régler ; plafond conservé | — (mesure de la mémoire isolée du point 65 536 : famille 8) |
+| VAL-24 | Capacité d'émission non variée | Famille 1, balayage de `capacite_emission` |
+| VAL-25 | Pas d'abonné strict lent | Famille 3, éventail d'abonnés |
+| VAL-26 | Pas de mesure de panne | Famille 7, isolation des pannes |
+| VAL-30 | Une capacité par niveau | Famille 5, capacité de file qui varie |
+| VAL-34 | Durée choisie par le propriétaire | Aucune : choix |
+| VAL-35 | Aucune mesure de disque plein | Famille 5, disque plein injecté |
+| VAL-40 | Choix d'usage | Aucune : repère donné |
+| VAL-41 | Maximum égal à la limite ; `sessions` non relevé | Imprimer le maximum de `sessions` (famille 4) |
+| VAL-42 | Non mesurés | Plafonds de durée : famille 7 |
+| VAL-43 | Non mesuré | Famille 6 |
+
+## 12. Fiches d'exigence
+
+Gabarit du §5 de `DEMONSTRATOR_AND_BENCHMARKS.md`. Les valeurs de chaque fiche restent `OPEN`.
+
+### EXG-D09B-01 : bus, débit et latence par profil
+
+| Champ | Valeur |
+|---|---|
+| ID et capacité | EXG-D09B-01 : bus virtuel, voie d'émission, profils de trafic |
+| Charge | un bus classique, un émetteur, un abonné de télémétrie (capacité 1 024), trames de 8 octets, 2 000 / 8 000 / 16 000 / 32 000 trames par seconde, 1 s par répétition |
+| Métrique | trames livrées ; latence p50 / p95 / p99 de l'envoi à la lecture par l'abonné (VAL-09 à VAL-20) |
+| Cible | à faire valider par le propriétaire (QP-01 à QP-03) ; rien de validé |
+| Mesure | `m1_bus_emission_par_paliers`, deux passes de trois répétitions, graine 1 |
+| Preuve | campagne calme, commit `9b88efb`, `rustc 1.100.1`, Linux 7.3.4, charge de 1,4 |
+| Comportement en échec | au-delà du stress, le débit obtenu décroche sans perte comptée (64 000 : médiane 53 927 en passe 2) |
+| Priorité | Fondation |
+| Statut | OPEN (valeurs) |
+
+### EXG-D09B-02 : journal, débit d'écriture
+
+| Champ | Valeur |
+|---|---|
+| ID et capacité | EXG-D09B-02 : enregistreur du journal, débit d'écriture et arrêt |
+| Charge | un bus, `enregistrer_bus`, N de 10 000 à 1 000 000 trames, 0 ou 8 octets utiles, émission en boucle fermée |
+| Métrique | trames commitées par seconde (VAL-27, VAL-28), durée de clôture (VAL-31), octets par trame (VAL-32, VAL-33), pertes et trous |
+| Cible | à faire valider par le propriétaire (QP-06, QP-07) ; rien de validé |
+| Mesure | `m2_enregistreur_debit_et_taille` |
+| Preuve | idem fiche 01 ; btrfs sur NVMe |
+| Comportement en échec | non mesuré (disque plein, arrêt sur signal) |
+| Priorité | Fondation |
+| Statut | OPEN (valeurs) |
+
+### EXG-D09B-03 : transaction Pico
+
+| Champ | Valeur |
+|---|---|
+| ID et capacité | EXG-D09B-03 : échange demandeur-répondeur de `pico-requete` sur un bus |
+| Charge | un bus, deux liaisons, 1 000 échanges (200 pour l'écho de 447 octets) |
+| Métrique | durée d'un échange p99 par requête (VAL-36 à VAL-39) ; repères du maximum (VAL-40) |
+| Cible | repères seulement (QP-08) ; rien de validé |
+| Mesure | `m3_chaine_pico` |
+| Preuve | idem fiche 01 |
+| Comportement en échec | non mesuré ; aucun échec ni réponse fausse constaté |
+| Priorité | Plus tard (protocole d'exemple) |
+| Statut | OPEN (valeurs) |
+
+## 13. Après la validation
+
+Recommandation (QP-13) : les valeurs validées vont dans l'assemblage (`crates/app`, bloc « valeurs de démonstration » de `main.rs` : `CAPACITE_RESEAU`, `CAPACITE_EMISSION`, `CAPACITE_ABONNEMENT`, `DELAI_ARRET_CAPTURE`, `ECHEANCE_EMISSION`, `ECHEANCE_REQUETE`) et dans le guide, pas dans `core`, `runtime`, `journal` ni les packs. Une valeur de bibliothèque change un contrat : ADR. Ce paquet ne remplace aucune valeur de démonstration. L'application au code est un autre paquet, écrit après les réponses du propriétaire, niveau d'audit 1 pour `app` ; D07A1-04 (journal, niveau 2) et D02-05 (registre, niveau 3), D09A-10 (runtime) sont des paquets à part.
