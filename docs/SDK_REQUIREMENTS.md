@@ -71,6 +71,7 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 
 | ID | Contradiction | Décision | Statut |
 |---|---|---|---|
+| Q-51 | D-07b2 : `AbonnementCan::fin_constatee`, méthode publique ajoutée hors cahier au tour de corrections (constat D07B2-01) | Décision du coordinateur, sous Q-50 : acceptée comme API publique du runtime, couverte par l'ADR-0007 D6 (fin lue sans consommer ; l'enregistreur l'appelle une fois, au signal d'arrêt). `AbonnementModule` ne l'expose pas. La version d'API reste 0.1.0. | DECIDED (coordinateur, phase D, 22/12/2026) |
 | C-01 | SocketCAN / `vcan` | Virtuel pur : bus virtuel en mémoire seulement dans le dépôt, sans root ni noyau. SocketCAN reste dans le banc externe. Pas de job CI `vcan`. | DECIDED |
 | C-02 | Langue | Français pour docs, ADR, commentaires, messages. Le plan reste en anglais. | DECIDED |
 | C-03 | Ports DoIP | Sans objet : aucun protocole réel (Q-14), donc aucun port. Tout port futur demande l'accord du propriétaire. | DECIDED |

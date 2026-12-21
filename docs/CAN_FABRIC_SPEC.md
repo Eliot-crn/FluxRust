@@ -49,7 +49,7 @@ pub enum EtatEmission { EnFile, AccepteeBackend, LivreePairVirtuel, Echec }
 `NomBus` est une chaîne `[A-Za-z0-9_-]+`, même règle que `Dossier::fichier` (J:84-93) ; c'est le nom des
 capacités `can.lire:<bus>`, `can.emettre:<bus>` (ADR-0001 D5) et de la colonne `flux` du journal.
 
-Identifiants introduits ici, à confirmer à l'implémentation : `FinAbonnement` (`Debordement`, `Ferme`),
+Identifiants introduits ici, à confirmer à l'implémentation : `FinAbonnement` (`Debordement`, `Ferme`, `Panne` : ADR-0007),
 `ErreurEmission` (`FilePleine`, `Echeance`, `BusDeconnecte`, `TrameInvalide`, `DroitRefuse`), `Instantane`.
 
 ## 3. Bus logiques et registre
@@ -85,7 +85,7 @@ Essai : parcours de chaque ligne du tableau avec le backend virtuel ; une transi
 
 **FAB-04 : un travailleur par bus.**
 Doit : chaque bus a son propre travailleur (tâche tokio). Une panique du travailleur est rattrapée à la frontière
-de tâche (domaine 2, ADR-0001 D1) : le bus passe à `Arrete`, ses abonnements reçoivent `FinAbonnement::Ferme`, les
+de tâche (domaine 2, ADR-0001 D1) : le bus passe à `Arrete`, ses abonnements reçoivent `FinAbonnement::Panne` (ADR-0007 ; `Ferme` est réservé à l'arrêt demandé et au registre lâché), les
 autres bus ne sont pas touchés. Le frein ou le blocage d'un bus (FAB-09) n'atteint pas un autre bus. Limite :
 un backend qui bloque un thread du runtime sans `.await` n'est pas contenu (ADR-0001 D2 point 4). Après panique, le
 runtime relance le travailleur avec la politique d'attente de MOD-36 (`MODULE_CONTRACTS.md`) ; limite et quarantaine : B-13.
@@ -135,6 +135,7 @@ Comportement par politique, en cas de contrainte (tableau de référence) :
 | Abonné lent | n'affecte que lui ; les autres abonnés reçoivent tout | échec de cet abonnement ; avec frein, ralentit tout le bus (FAB-09) |
 | Bus déconnecté | l'abonnement reste ouvert, aucune trame n'arrive ; état lisible par instantané (FAB-21) | idem ; rien n'est une perte connue : aucun trou n'est inventé |
 | Arrêt du bus ou du runtime | trames déjà en file livrées, puis `Err(FinAbonnement::Ferme)` | idem |
+| Panique du travailleur du bus | trames déjà en file livrées, puis `Err(FinAbonnement::Panne)` (ADR-0007) | idem |
 
 ## 5. Frein strict
 **FAB-09 : règle du frein (Q-19).**
@@ -395,7 +396,7 @@ Scénarios du plan §8.3 :
 ## Précisions de la phase D (D-07b1, enregistreur sur le bus, relu par Fable, 21/12/2026)
 
 - `AbonnementCan::suivante_sans_attente` : mêmes compteurs que `suivante` ; en strict, la file est rendue en entier avant `Debordement`.
-- Côté enregistreur, au débordement : une perte comptée (`observees = commitees + perdues`, bilan non `complet()`) et un trou de nombre NULL (FAB-11) ; ce compte est un minimum connu. `Debordement` fait échouer la capture aux deux niveaux. `Ferme` donne une fin normale et ne distingue pas un arrêt demandé d'une panique de la tâche du bus.
+- Côté enregistreur, au débordement : une perte comptée (`observees = commitees + perdues`, bilan non `complet()`) et un trou de nombre NULL (FAB-11) ; ce compte est un minimum connu. `Debordement` fait échouer la capture aux deux niveaux. `Ferme` (arrêt demandé, registre lâché) donne une fin normale ; une panique de la tâche du bus donne `Panne` (précisions D-07b2).
 - Le sens et la séquence ne sont pas écrits (FAB-26). Un bus `Deconnecte` pendant la capture n'invente aucun trou.
 - Horloges : trames et trous de lecture suivent l'horloge du bus ; début et fin de session, choix du fichier du jour au démarrage et fin d'un trou `panique_ecriture` restent à l'heure système, les deux peuvent s'écarter.
 - D07B1-05 : le trou `Perte(n)` est daté à la lecture, donc après les trames qui le suivent dans la file ; à minuit, il peut tomber dans le fichier du lendemain (déclencheur de l'écart JRN-28).
@@ -407,8 +408,8 @@ Scénarios du plan §8.3 :
 - Attente de MOD-36 : 100 ms doublées à chaque échec, plafond 30 s, remise à 100 ms après plus de 60 s de marche. Un arrêt demandé interrompt l'attente et un `open` de relance ; une `Fabric` lâchée met fin au gardien.
 - Limite : `ReglagesRelance { relances, fenetre_relances }`, échecs comptés sur une fenêtre glissante, sans valeur par défaut. Au-delà : quarantaine, le bus reste `Arrete` jusqu'au redémarrage du processus (Q-36) ; `Instantane.relances` et `Instantane.quarantaine`. `EtatBus` ne gagne pas d'état.
 - Transitions (FAB-03) : panique `Actif` → `Arrete` ; relance réussie `Arrete` → `Actif` ; ouverture refusée ou fabrique qui panique : un échec compté, sans transition. Un pilote absent assez longtemps mène donc en quarantaine, alors qu'une coupure en marche (FAB-17) est réessayée sans fin.
-- Poignées : `AbonnementCan` refermé (`Ferme`) après les trames déjà en file, pour toujours (le rattacher cacherait une perte de nombre inconnu en strict, FAB-11). `EmetteurCan` rattaché : `BusArrete` entre la panique et la relance, puis il refonctionne. `abonner` et `emetteur` rendent `Err(Arrete)` pendant ce temps.
-- Rien de ce qui était en file ne part après la relance : émissions en file ou en cours → `BusArrete`, sans compteur ; abonnements en file → poignée `Ferme`.
+- Poignées : `AbonnementCan` refermé (`Panne`, ADR-0007) après les trames déjà en file, pour toujours (le rattacher cacherait une perte de nombre inconnu en strict, FAB-11). `EmetteurCan` rattaché : `BusArrete` entre la panique et la relance, puis il refonctionne. `abonner` et `emetteur` rendent `Err(Arrete)` pendant ce temps.
+- Rien de ce qui était en file ne part après la relance : émissions en file ou en cours → `BusArrete`, sans compteur ; abonnements en file → poignée `Panne`.
 - Séquence (FAB-16) : elle continue, jamais remise à 1 ; un saut n'est pas une perte. Les trames reçues par le backend pendant la panne sont perdues sans être comptées.
 - L'instance précédente du pilote est lâchée sans `close` : le pilote libère ses ressources à son `Drop` (écrit dans le commentaire de `CanDriver`).
 - `open` et `close` restent non bornés (§14, Q-36 : après les mesures). Un `open` de relance qui ne rend jamais la main laisse le bus `Arrete`, sans échec compté, jusqu'à l'arrêt.
@@ -427,7 +428,26 @@ Scénarios du plan §8.3 :
 
 - La part de budget `travaux` d'une émission de module vit avec la demande jusqu'à sa sortie de la file du bus : le bus porte un jeton opaque, lâché avant toute réponse. `EmetteurCan::emettre` ne change pas.
 - Un abonnement lâché est retiré à la trame suivante, ou par une purge à la réception d'une commande. La purge est amortie : elle tourne quand la liste atteint le double de sa taille après la purge précédente, au moins 16 ; la liste ne dépasse jamais `max(2 × abonnements gardés, 16)`. Elle ne retire que des abonnés partis. `Instantane.abonnements` peut donc compter des abonnements déjà lâchés jusqu'à la purge ou la trame suivante.
-- `Instantane.reveils_en_panique` : gestes de la tâche du bus (réveiller ou lâcher un abonné ou un appelant) dont la panique a été attrapée. Tout canal vers un module tenu par la tâche est dans une `Enveloppe` qui le lâche sous garde. Un `Waker` de module qui panique ne fait plus tomber le bus : l'abonné fautif est retiré (il lit `Ferme` : troisième cas de fermeture de la file d'un abonné vivant, avec le débordement et la fin de la tâche), l'appelant fautif est tenu pour servi, les autres ne voient rien.
+- `Instantane.reveils_en_panique` : gestes de la tâche du bus (réveiller ou lâcher un abonné ou un appelant) dont la panique a été attrapée. Tout canal vers un module tenu par la tâche est dans une `Enveloppe` qui le lâche sous garde. Un `Waker` de module qui panique ne fait plus tomber le bus : l'abonné fautif est retiré (il lit `Ferme`, par une raison propre, `RAISON_REVEIL` ; pour lui seul, les trames passées après son retrait ne sont pas livrées : troisième cas de fermeture de la file d'un abonné vivant, avec le débordement et la fin de la tâche), l'appelant fautif est tenu pour servi, les autres ne voient rien.
 - File de commandes d'abonnement : 8 places par génération de la tâche. Au-delà, une tâche relais attend la place puis dépose elle-même la commande ; l'appelant n'attend qu'une `oneshot` remplie par le relais. Aucun `Waker` d'appelant n'est réveillé par la tâche du bus (P1), et aucune place ne passe par le futur de l'appelant : un appel oublié (`std::mem::forget`) laisse un abonnement ouvert compté sur le seul budget `sessions` de son module, il ne vole aucune place (V1). Un appel abandonné avant d'avoir sa place arrête son relais. Si la tâche tombe pendant l'attente, l'appel rend `Arrete` ; la génération relancée a ses 8 places propres. `abonner` s'appelle dans le runtime tokio.
 - Limites, non fermées (audit des packs) : un réveil qui bloque ou boucle (MOD-22) ; `panic = abort` ; un réveil piégé appelé hors de la tâche du bus (horloge de tokio à l'échéance d'un `emettre`, `tokio::time::sleep`, tâche relais) ; un réveil ou une charge de panique qui panique deux fois (même classe que `std::process::abort`).
 - Sous une rafale d'abonnements, la tâche sert les commandes avant le pilote : coût amorti, pas nul. Aucun budget de rythme d'abonnement (à revoir en D-09).
+
+## Précisions de la phase D (D-07b2, panne ou arrêt d'un abonnement, relu par Fable et Opus, 22/12/2026)
+
+- `FinAbonnement` a trois variantes (ADR-0007). Ce que lit l'abonné, toujours après les trames restées en file, et à chaque appel suivant :
+
+  | Fin | Abonné déjà servi | Abonné dont la commande était encore en file |
+  |---|---|---|
+  | Arrêt demandé (`Fabric::arreter`) ou registre lâché | `Ferme` | `Ferme` |
+  | Panique dans la boucle de la tâche, bus relançable ou non | `Panne` | `Panne` |
+  | Panique dans `close()` après un arrêt demandé | `Ferme` | `Ferme` |
+  | Débordement strict, puis panique | `Debordement` | sans objet |
+  | Réveil du fautif en panique, bus en marche (D-05d) | `Ferme` pour le fautif seul ; les autres ne voient rien | sans objet |
+
+- Mécanisme : un drapeau par génération de la tâche, levé à la sortie de la boucle par l'arrêt, avant `close()`. Une file d'abonné vivant n'est fermée que par un débordement, par le retrait du fautif (raison propre) ou par la fin de la tâche. Toute cause future de fermeture doit avoir sa propre raison, sinon elle est lue `Panne`. Une panique survenue après la demande d'arrêt mais avant que la boucle la voie donne `Panne` (sens sûr, N2) ; une extinction du runtime tokio aussi.
+- `Panne` est définitive pour la poignée et ne dit pas si le bus reviendra (relance ou quarantaine) : il faut s'abonner de nouveau. `AbonnementModule` la rend telle quelle ; « lancement terminé » reste `Ferme`.
+- `AbonnementCan::fin_constatee() -> Option<FinAbonnement>` (ADR-0007 D6, Q-51) : `None` tant que le canal est ouvert, sinon la fin que `suivante` rendrait une fois la file vidée. Rien n'est consommé. `AbonnementModule` ne l'expose pas.
+- Enregistreur (`enregistrer_bus`) : `Panne` donne un trou `relance` de nombre NULL à son rang, une perte comptée (ce « 1 » n'est pas un minimum connu), session `echouee`, `Err(ErreurCapture::Perte)` aux deux niveaux ; le superviseur le relance. Au signal d'arrêt, une fin déjà survenue (panne ou débordement cachés par plus d'un lot en file) est constatée sans lire la file : les trames encore en file ne sont ni lues ni comptées, le trou de nombre inconnu les couvre.
+- Pendant le drain d'arrêt, l'enregistreur ne lit plus mais garde son abonnement jusqu'à son retour : un abonné strict dont la file se remplit fait attendre le bus une fois (`delai_frein`), puis est retiré par `Debordement`, sans effet sur la capture (D07B2-06).
+- Rejeu : `rejouer_bus` émet par un `EmetteurCan`, avec une échéance par émission. `BusArrete` arrête le rejeu (`interrompu`), même s'il est passager (relance en cours). Toute autre erreur est comptée dans `BilanRejeu::non_emises`, sans nouvel essai (une `Echeance` après remise a pu partir, FAB-13). `Ok` ne prouve pas la remise à un pair (FAB-14). Ne pas rejouer sur le bus qu'on enregistre (FAB-25). Le détail par erreur se lit sur `Instantane` (`rejetees`, `echeances`, `emissions_coupees`, `invalides`).

@@ -91,9 +91,9 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
   `facteur` doit être > 0 (1.0 = temps réel) ; `ecart_max` plafonne la pause entre deux trames, après division par `facteur`.
 - `pub struct BilanRejeu` (`lib.rs:1602`) : `rejouees: u64`, `fichiers_lus: u64`, `trous: u64`, `perdues_connues: u64`,
   `trous_de_nombre_inconnu: u64`, `fichiers_v0: u64`, `fichiers_abimes: Vec<PathBuf>`, `fichiers_en_wal: Vec<PathBuf>`,
-  `jours_manquants: u64`, `interrompu: bool`.
+  `jours_manquants: u64`, `interrompu: bool`, et depuis D-07b2 `non_emises: u64` (D6quater).
 - `pub fn complet(&self) -> bool` (`lib.rs:1626`) : aucun trou, aucun fichier v0, abîmé ou en WAL, aucun jour manquant, rejeu non interrompu.
-  `interrompu` est vrai quand plus personne n'écoute `tx`.
+  `interrompu` est vrai quand plus personne n'écoute `tx`, ou quand le bus est arrêté (`rejouer_bus`, D6quater). Depuis D-07b2, `complet()` exige aussi `non_emises == 0`.
 - `pub enum ErreurRejeu { Facteur, Fichiers(ErreurJournal), Interne(String) }` (`lib.rs:1638`) : seuls les défauts qui empêchent de rejouer
   (facteur nul, négatif ou non numérique ; aucun fichier du jour ou dossier illisible ; défaut de la tâche de lecture).
 - `pub const ECART_MAX: Duration` (`lib.rs:22`), 10 s : valeur de référence publique pour `ReglagesRejeu::ecart_max`, qui reste libre.
@@ -101,11 +101,23 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 
 ### D6ter. Enregistreur sur le bus logiciel (D-07b1)
 - `journal` dépend désormais de `fluxrust-runtime` (aucun cycle : le runtime ne dépend pas de `journal`).
-- `pub async fn enregistrer_bus(chemin: PathBuf, flux: &'static str, reglages: ReglagesCapture, horloge: Horloge, abonnement: AbonnementCan) -> Result<BilanCapture, ErreurCapture>` : expose deux types du runtime (`AbonnementCan`, `Horloge`).
-- Heure écrite = `TrameBus.horodatage_us` (JRN-27, FAB-25). `Livraison::Perte(n)` = trou `abonne_lent` de nombre exact `n`, daté à la lecture par l'horloge de la `Fabric`. `FinAbonnement::Debordement` = trou `abonne_lent` de nombre inconnu (NULL), une perte comptée (minimum connu), session `echouee`, `Err(ErreurCapture::Perte)` quel que soit le niveau. `FinAbonnement::Ferme` = fin normale.
+- `pub async fn enregistrer_bus(chemin: PathBuf, flux: &'static str, reglages: ReglagesCapture, horloge: Horloge, abonnement: AbonnementCan) -> Result<BilanCapture, ErreurCapture>` : expose deux types du runtime (`AbonnementCan`, `Horloge`). Signature remplacée par D6quater (deux paramètres de plus).
+- Heure écrite = `TrameBus.horodatage_us` (JRN-27, FAB-25). `Livraison::Perte(n)` = trou `abonne_lent` de nombre exact `n`, daté à la lecture par l'horloge de la `Fabric`. `FinAbonnement::Debordement` = trou `abonne_lent` de nombre inconnu (NULL), une perte comptée (minimum connu), session `echouee`, `Err(ErreurCapture::Perte)` quel que soit le niveau. `FinAbonnement::Ferme` = fin normale (arrêt demandé). `FinAbonnement::Panne` : D6quater.
 - L'ancienne entrée `enregistrer` (flux `broadcast`) est conservée, signature et comportement inchangés ; les deux entrées partagent une seule boucle privée (`capturer`). Son retrait éventuel est une suppression d'API publique, à décider plus tard (D-07b3 ou D-08d).
 - `AbonnementCan` gagne `suivante_sans_attente`, aux mêmes compteurs que `suivante`.
 - Le format du fichier et `VERSION_SCHEMA` (1) ne changent pas.
+
+### D6quater. Arrêt sur signal, panne du bus, rejeu sur le bus (D-07b2)
+- `pub async fn enregistrer_bus(chemin: PathBuf, flux: &'static str, reglages: ReglagesCapture, horloge: Horloge, abonnement: AbonnementCan, arret: impl Future<Output = ()>, delai_arret: Duration) -> Result<BilanCapture, ErreurCapture>`.
+  `arret` : la capture s'arrête quand ce futur se termine (JRN-23) ; `std::future::pending()` = jamais ; pas de borne `Send` (le futur rendu est `Send` si celui de l'appelant l'est).
+  `delai_arret` : temps laissé pour écrire ce qui a déjà été lu (JRN-24), sans valeur par défaut. Passé ce délai, le reste est compté perdu (trou `arret_delai`) ; strict : `Err(Perte)`, télémétrie : `Ok` non complet.
+- `FinAbonnement::Panne` (ADR-0007) = trou `relance` de nombre inconnu (NULL), une perte comptée (pas un minimum connu), session `echouee`, `Err(ErreurCapture::Perte)` quel que soit le niveau. Au signal, une fin déjà survenue est lue par `AbonnementCan::fin_constatee` (ADR-0007 D6), sans vider la file.
+- Échec de la sortie du WAL à l'arrêt : au bilan (`fin_incomplete`), résultat `Ok` (JRN-25).
+- `pub async fn rejouer_bus(chemin: PathBuf, flux: &'static str, reglages: ReglagesRejeu, emetteur: EmetteurCan, echeance: Duration) -> Result<BilanRejeu, ErreurRejeu>` : comme `rejouer`, mais émet sur le bus logiciel ; `echeance` est celle de chaque émission. Expose un type de plus du runtime (`EmetteurCan`).
+  `BusArrete` arrête le rejeu (`interrompu`) ; toute autre erreur d'émission est comptée et le rejeu continue, sans nouvel essai. L'écart entre deux trames ne dépend plus du nombre de trames rejouées ; il est calculé sans débordement sur des heures extrêmes.
+- `BilanRejeu` gagne `non_emises: u64` (toujours 0 pour `rejouer`) ; `complet()` exige `non_emises == 0`.
+- `enregistrer` et `rejouer` : signatures inchangées ; `enregistrer` ne s'arrête pas sur signal. `ReglagesCapture`, `ReglagesRejeu`, `BilanCapture`, `ErreurCapture`, `Cause`, `ErreurRejeu` inchangés.
+- Le format du fichier et `VERSION_SCHEMA` (1) ne changent pas ; aucun texte de cause nouveau.
 
 ## 3. Alternatives rejetées
 
