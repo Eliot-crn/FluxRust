@@ -1,9 +1,12 @@
 //! Aide pour les modules d'enregistrement, de rejeu et de handshake.
 //! Tout est local : un fichier SQLite, aucun serveur, aucun réseau.
 
-use fluxrust_core::{suivant, CanFrame, DriverError};
+use fluxrust_core::{
+    nom_valide, suivant, Besoin, Budgets, CanFrame, DriverError, Manifeste, Version,
+};
 use fluxrust_runtime::{
-    AbonnementCan, EmetteurCan, ErreurEmission, FinAbonnement, Horloge, Livraison,
+    point_entree, AbonnementCan, AbonnementModule, Bilan, EmetteurCan, EmetteurModule,
+    ErreurEmission, ErreurModule, FinAbonnement, Horloge, Livraison, PointEntree, Politique, API,
 };
 use rusqlite::ffi::ErrorCode;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -1405,6 +1408,8 @@ enum Source {
     Flux(broadcast::Receiver<CanFrame>),
     /// Abonnement du bus logiciel : trame datée par son enveloppe ; pertes datées par l'horloge du bus.
     Bus(AbonnementCan, Horloge),
+    /// Abonnement d'un module (`ctx.can_lire`) : mêmes règles que `Bus`.
+    Module(AbonnementModule, Horloge),
 }
 
 impl Source {
@@ -1422,6 +1427,11 @@ impl Source {
                 Ok(None) => Recu::Vide,
                 Err(f) => fin_du_bus(f, horloge),
             },
+            Self::Module(abo, horloge) => match abo.suivante_sans_attente() {
+                Ok(Some(l)) => recu_du_bus(l, horloge),
+                Ok(None) => Recu::Vide,
+                Err(f) => fin_du_bus(f, horloge),
+            },
         }
     }
 
@@ -1430,6 +1440,9 @@ impl Source {
         match self {
             Self::Flux(_) => None,
             Self::Bus(abo, horloge) => abo.fin_constatee().map(|f| fin_du_bus(f, horloge)),
+            // shortcut: `AbonnementModule` n'expose pas `fin_constatee` (runtime hors périmètre) ; une panne
+            // cachée par un lot plein n'est pas vue au signal, la session est close normalement. À revoir si le runtime l'expose.
+            Self::Module(..) => None,
         }
     }
 
@@ -1443,6 +1456,10 @@ impl Source {
                 Err(broadcast::error::RecvError::Closed) => Recu::Ferme,
             },
             Self::Bus(abo, horloge) => match abo.suivante().await {
+                Ok(l) => recu_du_bus(l, horloge),
+                Err(f) => fin_du_bus(f, horloge),
+            },
+            Self::Module(abo, horloge) => match abo.suivante().await {
                 Ok(l) => recu_du_bus(l, horloge),
                 Err(f) => fin_du_bus(f, horloge),
             },
@@ -1550,6 +1567,7 @@ pub async fn enregistrer(
         Source::Flux(rx),
         std::future::pending(),
         Duration::ZERO,
+        || {},
     )
     .await
 }
@@ -1609,11 +1627,13 @@ pub async fn enregistrer_bus(
         Source::Bus(abonnement, horloge),
         arret,
         delai_arret,
+        || {},
     )
     .await
 }
 
-/// Boucle de capture commune à `enregistrer` et `enregistrer_bus`.
+/// Boucle de capture commune à `enregistrer`, `enregistrer_bus` et `module_enregistreur`.
+/// `ouverte` : appelée une fois, juste après l'ouverture réussie du fichier et de la session, avant la boucle.
 async fn capturer(
     chemin: PathBuf,
     flux: &'static str,
@@ -1621,6 +1641,7 @@ async fn capturer(
     mut source: Source,
     arret: impl std::future::Future<Output = ()>,
     delai_arret: Duration,
+    ouverte: impl FnOnce(),
 ) -> Result<BilanCapture, ErreurCapture> {
     if reglages.tentatives == 0 {
         return Err(ErreurCapture::Reglage("tentatives : au moins 1"));
@@ -1631,6 +1652,7 @@ async fn capturer(
     let demarre = tokio::task::spawn_blocking(move || demarrer(&base, flux, reglages))
         .await
         .map_err(|e| ErreurCapture::Ouverture(ErreurJournal::Base(e.to_string())))??;
+    ouverte();
     let mut connu = demarre.suivi.clone();
     let delai_depasse = demarre.delai_depasse.clone();
     let mut ecrivain = Some(demarre);
@@ -2067,9 +2089,29 @@ enum Cible {
     Flux(broadcast::Sender<CanFrame>),
     /// Émetteur du bus logiciel et échéance de chaque émission.
     Bus(EmetteurCan, Duration),
+    /// Émetteur d'un module (`ctx.can_emettre`) et échéance de chaque émission.
+    Module(EmetteurModule, Duration),
 }
 
-/// Boucle commune à `rejouer` et `rejouer_bus`.
+/// Range le résultat d'une émission ; rend faux si le rejeu doit s'arrêter (`BusArrete`, et `DroitRefuse`
+/// (rendu par la poignée d'un module) : sa poignée ne servira plus).
+fn compter_emission(
+    r: Result<(), ErreurEmission>,
+    rejouees: &mut u64,
+    non_emises: &mut u64,
+) -> bool {
+    match r {
+        Ok(()) => *rejouees += 1,
+        Err(ErreurEmission::BusArrete | ErreurEmission::DroitRefuse) => {
+            *non_emises += 1;
+            return false;
+        }
+        Err(_) => *non_emises += 1,
+    }
+    true
+}
+
+/// Boucle commune à `rejouer`, `rejouer_bus` et `module_rejeu`.
 async fn rejouer_vers(
     chemin: PathBuf,
     flux: &'static str,
@@ -2117,15 +2159,20 @@ async fn rejouer_vers(
                 }
                 rejouees += 1;
             }
-            Cible::Bus(emetteur, echeance) => match emetteur.emettre(e.trame, *echeance).await {
-                Ok(()) => rejouees += 1,
-                Err(ErreurEmission::BusArrete) => {
-                    non_emises += 1;
+            Cible::Bus(emetteur, echeance) => {
+                let r = emetteur.emettre(e.trame, *echeance).await;
+                if !compter_emission(r, &mut rejouees, &mut non_emises) {
                     interrompu = true;
                     break;
                 }
-                Err(_) => non_emises += 1,
-            },
+            }
+            Cible::Module(emetteur, echeance) => {
+                let r = emetteur.emettre(e.trame, *echeance).await;
+                if !compter_emission(r, &mut rejouees, &mut non_emises) {
+                    interrompu = true;
+                    break;
+                }
+            }
         }
     }
     // Fermer la file avant d'attendre la lecture : sinon elle reste bloquée sur `blocking_send`.
@@ -2190,6 +2237,230 @@ pub async fn handshake(
     })
     .await
     .map_err(|_| ErreurHandshake::Delai)
+}
+
+/// Rôle du bus dans les deux manifestes du journal.
+pub const ROLE_BUS: &str = "bus";
+/// Rôle de l'espace de stockage dans les deux manifestes du journal.
+pub const ROLE_ESPACE: &str = "espace";
+
+const BESOINS_ENREGISTREUR: &[Besoin] = &[
+    Besoin {
+        capacite: "can.lire",
+        role: ROLE_BUS,
+    },
+    Besoin {
+        capacite: "stockage.ecrire",
+        role: ROLE_ESPACE,
+    },
+];
+
+const BESOINS_REJEU: &[Besoin] = &[
+    Besoin {
+        capacite: "can.emettre",
+        role: ROLE_BUS,
+    },
+    Besoin {
+        capacite: "stockage.lire",
+        role: ROLE_ESPACE,
+    },
+];
+
+/// Manifeste de l'enregistreur : `can.lire` sur `ROLE_BUS`, `stockage.ecrire` sur `ROLE_ESPACE` (Q-23).
+/// `id` = "journal-enregistreur". Aucune dépendance, aucun lien fourni, `battement_max: None`.
+/// Budgets attendus : `sessions` au moins 2 (un abonnement, un espace), `file_entree` au moins la capacité
+/// demandée, `disque_octets` non nul (exigé par le registre ; non suivi, voir `module_enregistreur`).
+/// À poser dans un `static` de l'assemblage ; un seul `static` pour toutes les instances.
+pub const fn manifeste_enregistreur(
+    budgets: Budgets,
+    delai_arret: Duration,
+    delai_demarrage: Duration,
+) -> Manifeste {
+    Manifeste {
+        id: "journal-enregistreur",
+        version: Version::new(0, 1, 0),
+        api: API,
+        besoins: BESOINS_ENREGISTREUR,
+        dependances: &[],
+        fournit: &[],
+        budgets,
+        delai_arret,
+        delai_demarrage,
+        battement_max: None,
+    }
+}
+
+/// Manifeste du rejeu : `can.emettre` sur `ROLE_BUS`, `stockage.lire` sur `ROLE_ESPACE` (Q-23).
+/// `id` = "journal-rejeu". Budgets attendus : `sessions` au moins 1, `travaux` au moins 1.
+pub const fn manifeste_rejeu(
+    budgets: Budgets,
+    delai_arret: Duration,
+    delai_demarrage: Duration,
+) -> Manifeste {
+    Manifeste {
+        id: "journal-rejeu",
+        version: Version::new(0, 1, 0),
+        api: API,
+        besoins: BESOINS_REJEU,
+        dependances: &[],
+        fournit: &[],
+        budgets,
+        delai_arret,
+        delai_demarrage,
+        battement_max: None,
+    }
+}
+
+/// Réglages du module enregistreur. Aucune valeur par défaut.
+#[derive(Debug, Clone, Copy)]
+pub struct ReglagesEnregistreur {
+    /// Nom de la base dans l'espace : `<dossier de l'espace>/<fichier>-AAAA-MM-JJ.db`. Règle de `nom_valide`.
+    pub fichier: &'static str,
+    pub flux: &'static str,
+    pub capture: ReglagesCapture,
+    /// Capacité de la file de l'abonnement ; prise sur le budget `file_entree`.
+    pub capacite: usize,
+    /// Horloge de la `Fabric` qui porte le bus lié : elle date les pertes.
+    pub horloge: Horloge,
+    /// Temps laissé à l'écriture après la demande d'arrêt (JRN-24). À choisir plus court que le
+    /// `delai_arret` du manifeste, sinon le superviseur coupe la capture avant sa clôture.
+    pub delai_arret: Duration,
+}
+
+/// Réglages du module de rejeu. Aucune valeur par défaut.
+#[derive(Debug, Clone, Copy)]
+pub struct ReglagesModuleRejeu {
+    pub fichier: &'static str,
+    pub flux: &'static str,
+    pub rejeu: ReglagesRejeu,
+    /// Échéance de chaque émission.
+    pub echeance: Duration,
+}
+
+/// Point d'entrée de l'enregistreur, à inscrire avec `manifeste_enregistreur`.
+///
+/// Droits de Q-23 : `can.lire` sur `ROLE_BUS`, `stockage.ecrire` sur `ROLE_ESPACE`. Les ressources
+/// viennent du seul contexte. L'arrêt passe par `ctx.arret()` (JRN-23, JRN-24). Le module n'est prêt
+/// qu'après l'ouverture du fichier et de la session (JRN-42) ; l'abonnement est pris avant, donc les
+/// trames arrivées pendant l'ouverture attendent dans sa file. Après une `Panne` du bus, la capture
+/// échoue (`Transitoire`) et la relance refait l'abonnement (Q-36) ; elle écrit alors le trou `relance`.
+/// Le budget disque n'est pas déclaré (`declarer_occupation` jamais appelé : quota après les mesures,
+/// Q-41 ; `disque_octets.courant` reste 0). Un enregistreur n'émet pas : il voit les émissions de tous
+/// les modules. Une `capacite` au-dessus du budget `file_entree` rend `BudgetEpuise`, relancé jusqu'à
+/// la quarantaine (erreur d'assemblage). Limite : `AbonnementModule` n'a pas de `fin_constatee`, une
+/// panne du bus cachée par un lot plein n'est pas vue à l'arrêt. Aucune trame ni aucun chemin dans un
+/// `Bilan`, une erreur ou une trace.
+pub fn module_enregistreur(reglages: ReglagesEnregistreur) -> PointEntree {
+    point_entree(move |ctx| async move {
+        if !nom_valide(reglages.fichier) {
+            return Err(ErreurModule::Configuration(
+                "nom de fichier invalide".to_string(),
+            ));
+        }
+        // Tenue jusqu'à la fin de la capture : la poignée porte la session.
+        let stockage = ctx.stockage(ROLE_ESPACE)?;
+        if !stockage.ecriture() {
+            return Err(ErreurModule::Configuration(
+                "espace du journal sans droit d'écrire".to_string(),
+            ));
+        }
+        let politique = match reglages.capture.niveau {
+            Niveau::Strict => Politique::Strict,
+            Niveau::Telemetrie => Politique::Telemetrie,
+        };
+        // `can_lire` n'a pas d'échéance propre : l'arrêt la borne.
+        let abonnement = tokio::select! {
+            biased;
+            () = ctx.arret() => {
+                return Ok(Bilan {
+                    complet: true,
+                    resume: "arrêté avant l'ouverture".to_string(),
+                });
+            }
+            r = ctx.can_lire(ROLE_BUS, &[], politique, reglages.capacite) => r?,
+        };
+        let chemin = stockage.dossier().join(format!("{}.db", reglages.fichier));
+        let r = capturer(
+            chemin,
+            reglages.flux,
+            reglages.capture,
+            Source::Module(abonnement, reglages.horloge),
+            ctx.arret(),
+            reglages.delai_arret,
+            || ctx.pret(),
+        )
+        .await;
+        match r {
+            Ok(b) => Ok(Bilan {
+                complet: b.complet(),
+                resume: format!(
+                    "{} observées, {} écrites, {} perdues, {} trous",
+                    b.compteurs.observees, b.compteurs.commitees, b.compteurs.perdues, b.trous
+                ),
+            }),
+            Err(ErreurCapture::Reglage(m)) => Err(ErreurModule::Configuration(m.to_string())),
+            Err(ErreurCapture::Ouverture(_)) => Err(ErreurModule::Ressource(
+                "ouverture de la capture impossible".to_string(),
+            )),
+            Err(ErreurCapture::Perte { cause, .. }) => {
+                Err(ErreurModule::Transitoire(cause.texte().to_string()))
+            }
+        }
+    })
+}
+
+/// Point d'entrée du rejeu, à inscrire avec `manifeste_rejeu`, sur un bus qui n'est pas celui enregistré.
+///
+/// Ne jamais le lier au bus enregistré (FAB-25, Q-23) : rien ne le contrôle. Un `Ok` incomplet est une
+/// fin définitive (une erreur ferait recommencer le rejeu). Après une `Echeance`, la trame suivante peut
+/// être refusée `FilePleine` si `travaux` vaut 1 (Q-44). Aucun fichier : `Permanente`, sans relance.
+pub fn module_rejeu(reglages: ReglagesModuleRejeu) -> PointEntree {
+    point_entree(move |ctx| async move {
+        if !nom_valide(reglages.fichier) {
+            return Err(ErreurModule::Configuration(
+                "nom de fichier invalide".to_string(),
+            ));
+        }
+        // Tenue jusqu'à la fin du rejeu : la poignée porte la session.
+        let stockage = ctx.stockage(ROLE_ESPACE)?;
+        let emetteur = ctx.can_emettre(ROLE_BUS)?;
+        ctx.pret();
+        let chemin = stockage.dossier().join(format!("{}.db", reglages.fichier));
+        let r = tokio::select! {
+            biased;
+            // Le futur du rejeu est lâché : lecture seule, rien à nettoyer.
+            () = ctx.arret() => {
+                return Ok(Bilan {
+                    complet: false,
+                    resume: "rejeu interrompu par l'arrêt".to_string(),
+                });
+            }
+            r = rejouer_vers(
+                chemin,
+                reglages.flux,
+                reglages.rejeu,
+                Cible::Module(emetteur, reglages.echeance),
+            ) => r,
+        };
+        match r {
+            Ok(b) => Ok(Bilan {
+                complet: b.complet(),
+                resume: format!(
+                    "{} rejouées, {} non émises, {} trous",
+                    b.rejouees, b.non_emises, b.trous
+                ),
+            }),
+            Err(ErreurRejeu::Facteur) => Err(ErreurModule::Configuration(
+                "facteur de rejeu : doit être > 0".to_string(),
+            )),
+            Err(ErreurRejeu::Fichiers(_)) => Err(ErreurModule::Permanente(
+                "aucun fichier à rejouer".to_string(),
+            )),
+            Err(ErreurRejeu::Interne(_)) => Err(ErreurModule::Transitoire(
+                "défaut interne du rejeu".to_string(),
+            )),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -5272,5 +5543,846 @@ mod tests {
             .unwrap();
         assert_eq!(bilan.rejouees, 2);
         effacer(&chemin);
+    }
+
+    // ---- Modules du journal (D-07b3) ----
+
+    use fluxrust_runtime::{
+        verifier, Assemblage, Espace, EtatLancement, EtatModule, Inscription, Liaison,
+        ModuleALancer, Orchestre, ReglagesRelance, Ressources,
+    };
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    /// Données d'essai, pas des cibles. `delai_demarrage` et `delai_arret` sont larges : le temps est simulé.
+    const B_MOD: Budgets = Budgets {
+        file_entree: 64,
+        sessions: 2,
+        travaux: 4,
+        relances: 3,
+        fenetre_relances: UNE_HEURE,
+        disque_octets: 1 << 20,
+    };
+    const CAPACITE_MOD: usize = 16;
+    static M_ENREG: Manifeste = manifeste_enregistreur(B_MOD, Duration::from_secs(60), UNE_HEURE);
+    static M_REJEU: Manifeste = manifeste_rejeu(B_MOD, Duration::from_secs(60), UNE_HEURE);
+
+    /// Le manifeste sans le besoin de capacité `capacite`.
+    fn sans(m: &Manifeste, capacite: &str) -> &'static Manifeste {
+        let besoins: Vec<Besoin> = m
+            .besoins
+            .iter()
+            .filter(|b| b.capacite != capacite)
+            .copied()
+            .collect();
+        Box::leak(Box::new(Manifeste {
+            besoins: Box::leak(besoins.into_boxed_slice()),
+            ..*m
+        }))
+    }
+
+    /// Un module d'essai : manifeste à besoins donnés, budgets de `B_MOD`.
+    fn man_essai(id: &'static str, besoins: &'static [Besoin]) -> &'static Manifeste {
+        Box::leak(Box::new(Manifeste {
+            id,
+            besoins,
+            ..manifeste_rejeu(B_MOD, Duration::from_secs(60), UNE_HEURE)
+        }))
+    }
+
+    struct Montage {
+        fabric: Arc<Fabric>,
+        horloge: Horloge,
+        pairs: Vec<NoeudVirtuel>,
+        _reseaux: Vec<ReseauVirtuel>,
+        dossier: PathBuf,
+    }
+
+    impl Montage {
+        fn chemin(&self) -> PathBuf {
+            self.dossier.join("enregistreur.db")
+        }
+        fn id(&self, bus: &str) -> IdBus {
+            self.fabric.id(bus).unwrap()
+        }
+    }
+
+    fn config_mod(nom: &str) -> ConfigBus {
+        ConfigBus {
+            nom: nom.to_string(),
+            backend_id: "x".to_string(),
+            fd_autorise: false,
+            capacite_emission: 4,
+            delai_frein: Duration::ZERO,
+            attente_reconnexion: 10 * MS,
+            seuil_degrade: 3,
+        }
+    }
+
+    /// Un dossier d'espace neuf et un réseau virtuel par nom de bus. `fragile` : le premier bus est
+    /// relançable et son backend panique sur `POISON`.
+    async fn montage(nom: &str, bus: &[&str], fragile: bool) -> Montage {
+        let dossier =
+            std::env::temp_dir().join(format!("journal-mod-{}-{nom}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dossier);
+        std::fs::create_dir_all(&dossier).unwrap();
+        let horloge = Horloge::avec_epoque(maintenant_us());
+        let mut fabric = Fabric::new(horloge);
+        let (mut pairs, mut reseaux) = (Vec::new(), Vec::new());
+        for (i, nom) in bus.iter().enumerate() {
+            let reseau = ReseauVirtuel::new(nom, 1, ReglagesVirtuels::neutres(16, false)).unwrap();
+            if fragile && i == 0 {
+                let r = reseau.clone();
+                fabric
+                    .ajouter_bus_relancable(
+                        config_mod(nom),
+                        ReglagesRelance {
+                            relances: 5,
+                            fenetre_relances: UNE_HEURE,
+                        },
+                        move || Fragile(r.noeud()),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                fabric
+                    .ajouter_bus(config_mod(nom), reseau.noeud())
+                    .await
+                    .unwrap();
+            }
+            pairs.push(reseau.noeud());
+            reseaux.push(reseau);
+        }
+        Montage {
+            fabric: Arc::new(fabric),
+            horloge,
+            pairs,
+            _reseaux: reseaux,
+            dossier,
+        }
+    }
+
+    fn fin_montage(m: Montage) {
+        let _ = std::fs::remove_dir_all(&m.dossier);
+    }
+
+    fn reglages_enreg(m: &Montage) -> ReglagesEnregistreur {
+        ReglagesEnregistreur {
+            fichier: "enregistreur",
+            flux: "bus",
+            capture: telemetrie(),
+            capacite: CAPACITE_MOD,
+            horloge: m.horloge,
+            delai_arret: Duration::from_secs(30),
+        }
+    }
+
+    fn reglages_mod_rejeu(fichier: &'static str) -> ReglagesModuleRejeu {
+        ReglagesModuleRejeu {
+            fichier,
+            flux: "bus",
+            rejeu: reglages_rejeu(1.0),
+            echeance: Duration::from_secs(1),
+        }
+    }
+
+    /// Une instance : `ROLE_BUS` lié à `bus`, `ROLE_ESPACE` à l'espace `journal`, selon ses besoins.
+    fn a_lancer(
+        instance: &str,
+        manifeste: &'static Manifeste,
+        bus: &str,
+        entree: PointEntree,
+    ) -> ModuleALancer {
+        ModuleALancer {
+            inscription: Inscription {
+                instance: instance.to_string(),
+                manifeste,
+                liaisons: liaisons_de(manifeste, bus),
+            },
+            entree,
+            config: vec![],
+        }
+    }
+
+    fn liaisons_de(manifeste: &Manifeste, bus: &str) -> Vec<Liaison> {
+        manifeste
+            .besoins
+            .iter()
+            .map(|b| Liaison {
+                role: b.role,
+                ressource: if b.role == ROLE_BUS { bus } else { "journal" }.to_string(),
+            })
+            .collect()
+    }
+
+    fn lancer(m: &Montage, modules: Vec<ModuleALancer>) -> Orchestre {
+        Orchestre::demarrer(
+            Ressources {
+                fabric: Some(m.fabric.clone()),
+                espaces: vec![Espace {
+                    nom: "journal".to_string(),
+                    dossier: m.dossier.clone(),
+                }],
+                liens: vec![],
+            },
+            modules,
+        )
+        .unwrap()
+    }
+
+    /// Poignée d'un module, une fois lancé (le lancement est asynchrone).
+    async fn suivi_de(o: &Orchestre, instance: &str) -> fluxrust_runtime::Suivi {
+        loop {
+            if let Some(s) = o.suivi(instance) {
+                return s;
+            }
+            sleep(MS).await;
+        }
+    }
+
+    async fn en_marche(o: &Orchestre, instance: &str) {
+        assert!(
+            suivi_de(o, instance)
+                .await
+                .attendre(EtatModule::EnMarche)
+                .await
+        );
+    }
+
+    fn etat_de<'a>(etats: &'a [EtatLancement], instance: &str) -> &'a EtatLancement {
+        etats.iter().find(|e| e.instance == instance).unwrap()
+    }
+
+    fn bilan_de(etats: &[EtatLancement], instance: &str) -> Bilan {
+        etat_de(etats, instance)
+            .sante
+            .as_ref()
+            .unwrap()
+            .bilan
+            .clone()
+            .unwrap()
+    }
+
+    fn pas_de_wal(chemin: &Path) {
+        assert!(!du_jour(chemin).with_extension("db-wal").exists());
+    }
+
+    async fn emettre_ids(pair: &mut NoeudVirtuel, ids: &[u32]) {
+        for id in ids {
+            pair.send(trame_id(*id)).await.unwrap();
+            sleep(10 * MS).await;
+        }
+    }
+
+    fn ids_de(chemin: &Path) -> Vec<u32> {
+        relu(chemin).iter().map(|e| e.trame.id()).collect()
+    }
+
+    #[test]
+    fn manifestes_du_journal_sont_acceptes() {
+        let inscription = |instance: &str, m: &'static Manifeste, bus: &str| Inscription {
+            instance: instance.to_string(),
+            manifeste: m,
+            liaisons: liaisons_de(m, bus),
+        };
+        let assemblage = |inscriptions| Assemblage {
+            bus: vec!["capture".to_string(), "rejeu".to_string()],
+            espaces: vec!["journal".to_string()],
+            inscriptions,
+        };
+        assert!(verifier(&assemblage(vec![
+            inscription("enreg", &M_ENREG, "capture"),
+            inscription("rejeu", &M_REJEU, "rejeu"),
+        ]))
+        .is_ok());
+        assert_eq!(
+            verifier(&assemblage(vec![
+                inscription("enreg-a", &M_ENREG, "capture"),
+                inscription("enreg-b", &M_ENREG, "capture"),
+            ]))
+            .err(),
+            Some(fluxrust_runtime::ErreurRegistre::RessourceExclusive {
+                ressource: "journal".to_string()
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_ecrit_les_trames_du_bus() {
+        let mut m = montage("trames", &["capture"], false).await;
+        let mut temoin = m
+            .fabric
+            .abonner(
+                m.id("capture"),
+                0,
+                &[],
+                &[],
+                Politique::Telemetrie,
+                16,
+                false,
+            )
+            .await
+            .unwrap();
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                &M_ENREG,
+                "capture",
+                module_enregistreur(reglages_enreg(&m)),
+            )],
+        );
+        en_marche(&o, "enreg").await;
+        emettre_ids(&mut m.pairs[0], &[1, 2, 3]).await;
+        let vues = releves(&mut temoin, 3);
+        let etats = o.arreter().await;
+        assert_eq!(
+            etat_de(&etats, "enreg").sante.as_ref().unwrap().etat,
+            EtatModule::Arrete
+        );
+        let bilan = bilan_de(&etats, "enreg");
+        assert!(bilan.complet, "{bilan:?}");
+        assert_eq!(bilan.resume, "3 observées, 3 écrites, 0 perdues, 0 trous");
+        let lues = relu(&m.chemin());
+        assert_eq!(
+            lues.iter()
+                .map(|e| (e.trame.id(), e.horodatage_us))
+                .collect::<Vec<_>>(),
+            vues.iter()
+                .map(|t| (t.trame.id(), t.horodatage_us))
+                .collect::<Vec<_>>()
+        );
+        let sessions = sessions_de(&du_jour(&m.chemin()), "bus");
+        assert_eq!(sessions[0].etat, EtatSession::Close);
+        pas_de_wal(&m.chemin());
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_voit_les_emissions_d_un_module() {
+        let m = montage("emissions", &["capture"], false).await;
+        let go = Arc::new(Notify::new());
+        let go_module = go.clone();
+        let besoins: &'static [Besoin] = Box::leak(Box::new([Besoin {
+            capacite: "can.emettre",
+            role: ROLE_BUS,
+        }]));
+        let emetteur = point_entree(move |ctx| {
+            let go = go_module.clone();
+            async move {
+                let e = ctx.can_emettre(ROLE_BUS)?;
+                ctx.pret();
+                go.notified().await;
+                for id in [7, 8] {
+                    e.emettre(trame_id(id), Duration::from_secs(1))
+                        .await
+                        .unwrap();
+                }
+                ctx.arret().await;
+                Ok(Bilan {
+                    complet: true,
+                    resume: String::new(),
+                })
+            }
+        });
+        let o = lancer(
+            &m,
+            vec![
+                a_lancer(
+                    "enreg",
+                    &M_ENREG,
+                    "capture",
+                    module_enregistreur(reglages_enreg(&m)),
+                ),
+                a_lancer(
+                    "emet",
+                    man_essai("essai-emet", besoins),
+                    "capture",
+                    emetteur,
+                ),
+            ],
+        );
+        en_marche(&o, "enreg").await;
+        en_marche(&o, "emet").await;
+        go.notify_one();
+        sleep(100 * MS).await;
+        o.arreter().await;
+        assert_eq!(ids_de(&m.chemin()), vec![7, 8]);
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_s_arrete_sur_demande() {
+        let m = montage("arret", &["capture"], false).await;
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                &M_ENREG,
+                "capture",
+                module_enregistreur(reglages_enreg(&m)),
+            )],
+        );
+        en_marche(&o, "enreg").await;
+        let etats = o.arreter().await;
+        let sante = etat_de(&etats, "enreg").sante.as_ref().unwrap();
+        assert_eq!(sante.etat, EtatModule::Arrete);
+        assert_eq!(sante.lancements, 1);
+        assert!(sante.bilan.as_ref().unwrap().complet);
+        // Le bus reste ouvert : l'arrêt ne l'a pas attendu (JRN-23).
+        assert_eq!(
+            m.fabric.etat(m.id("capture")),
+            Some(fluxrust_runtime::EtatBus::Actif)
+        );
+        assert_eq!(
+            sessions_de(&du_jour(&m.chemin()), "bus")[0].etat,
+            EtatSession::Close
+        );
+        pas_de_wal(&m.chemin());
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_est_pret_apres_l_ouverture() {
+        let m = montage("pret", &["capture"], false).await;
+        // Dossier de l'espace inexistant : l'ouverture échoue.
+        std::fs::remove_dir_all(&m.dossier).unwrap();
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                &M_ENREG,
+                "capture",
+                module_enregistreur(reglages_enreg(&m)),
+            )],
+        );
+        let suivi = suivi_de(&o, "enreg").await;
+        suivi
+            .attendre_un(&[EtatModule::Relance, EtatModule::Quarantaine])
+            .await;
+        let sante = suivi.sante();
+        assert!(sante
+            .historique
+            .iter()
+            .all(|t| t.vers != EtatModule::EnMarche));
+        let Some(ErreurModule::Ressource(_)) = sante.derniere_erreur else {
+            panic!("erreur relançable attendue : {:?}", sante.derniere_erreur);
+        };
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_prend_et_rend_ses_budgets() {
+        let m = montage("budgets", &["capture"], false).await;
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                &M_ENREG,
+                "capture",
+                module_enregistreur(reglages_enreg(&m)),
+            )],
+        );
+        en_marche(&o, "enreg").await;
+        let c = o.compteurs("enreg").unwrap();
+        assert_eq!(c.sessions.courant, 2);
+        assert_eq!(c.file_entree.courant, CAPACITE_MOD as u64);
+        assert_eq!((c.sessions.refus, c.file_entree.refus), (0, 0));
+        let suivi = suivi_de(&o, "enreg").await;
+        suivi.demander_arret();
+        suivi.attendre_la_fin().await;
+        let c = o.compteurs("enreg").unwrap();
+        assert_eq!((c.sessions.courant, c.file_entree.courant), (0, 0));
+        o.arreter().await;
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_sans_droit_de_stockage_est_refuse() {
+        let m = montage("sans-stockage", &["capture"], false).await;
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                sans(&M_ENREG, "stockage.ecrire"),
+                "capture",
+                module_enregistreur(reglages_enreg(&m)),
+            )],
+        );
+        let suivi = suivi_de(&o, "enreg").await;
+        suivi.attendre_la_fin().await;
+        let sante = suivi.sante();
+        assert_eq!(sante.lancements, 1);
+        assert!(matches!(
+            sante.derniere_erreur,
+            Some(ErreurModule::Configuration(_))
+        ));
+        assert_eq!(o.compteurs("enreg").unwrap().refus_droits, 1);
+        assert!(!du_jour(&m.chemin()).exists());
+        o.arreter().await;
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_sans_droit_de_lecture_est_refuse() {
+        let m = montage("sans-lecture", &["capture"], false).await;
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                sans(&M_ENREG, "can.lire"),
+                "capture",
+                module_enregistreur(reglages_enreg(&m)),
+            )],
+        );
+        let suivi = suivi_de(&o, "enreg").await;
+        suivi.attendre_la_fin().await;
+        let sante = suivi.sante();
+        assert_eq!(sante.lancements, 1);
+        assert!(matches!(
+            sante.derniere_erreur,
+            Some(ErreurModule::Configuration(_))
+        ));
+        assert_eq!(o.compteurs("enreg").unwrap().refus_droits, 1);
+        assert_eq!(m.fabric.instantane(m.id("capture")).unwrap().abonnements, 0);
+        assert!(!du_jour(&m.chemin()).exists());
+        o.arreter().await;
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_revient_apres_une_panne_du_bus() {
+        let mut m = montage("panne", &["capture"], true).await;
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                &M_ENREG,
+                "capture",
+                module_enregistreur(reglages_enreg(&m)),
+            )],
+        );
+        en_marche(&o, "enreg").await;
+        emettre_ids(&mut m.pairs[0], &[1, POISON]).await;
+        let suivi = suivi_de(&o, "enreg").await;
+        suivi.attendre(EtatModule::Relance).await;
+        en_marche(&o, "enreg").await;
+        emettre_ids(&mut m.pairs[0], &[5]).await;
+        let etats = o.arreter().await;
+        let sante = etat_de(&etats, "enreg").sante.as_ref().unwrap();
+        assert!(sante.lancements >= 2);
+        assert!(sante
+            .historique
+            .iter()
+            .any(|t| t.vers == EtatModule::EnEchec));
+        assert_eq!(ids_de(&m.chemin()), vec![1, 5]);
+        let trous = trous_de(&du_jour(&m.chemin()), "bus");
+        assert!(trous.iter().any(|t| t.cause == Cause::Relance), "{trous:?}");
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_rejeu_emet_sur_son_bus() {
+        let m = montage("rejeu", &["rejeu"], false).await;
+        fichier_de_rejeu(&m.chemin(), &[1_000_000, 1_100_000, 1_300_000]);
+        let mut temoin = m
+            .fabric
+            .abonner(m.id("rejeu"), 0, &[], &[], Politique::Telemetrie, 16, false)
+            .await
+            .unwrap();
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "rejeu",
+                &M_REJEU,
+                "rejeu",
+                module_rejeu(reglages_mod_rejeu("enregistreur")),
+            )],
+        );
+        let suivi = suivi_de(&o, "rejeu").await;
+        suivi.attendre_la_fin().await;
+        let vues = releves(&mut temoin, 3);
+        assert_eq!(
+            vues.iter()
+                .map(|t| (t.trame.id(), t.sens))
+                .collect::<Vec<_>>(),
+            vec![(1, Sens::Emise), (2, Sens::Emise), (3, Sens::Emise)]
+        );
+        let etats = o.arreter().await;
+        assert_eq!(
+            etat_de(&etats, "rejeu").sante.as_ref().unwrap().etat,
+            EtatModule::Arrete
+        );
+        let bilan = bilan_de(&etats, "rejeu");
+        assert!(bilan.complet, "{bilan:?}");
+        assert_eq!(bilan.resume, "3 rejouées, 0 non émises, 0 trous");
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_rejeu_s_arrete_sur_demande() {
+        let m = montage("rejeu-arret", &["rejeu"], false).await;
+        // Écarts de 100 s, ramenés à `ECART_MAX` : le rejeu attend longtemps entre deux trames.
+        fichier_de_rejeu(&m.chemin(), &[0, 100_000_000, 200_000_000]);
+        let mut temoin = m
+            .fabric
+            .abonner(m.id("rejeu"), 0, &[], &[], Politique::Telemetrie, 16, false)
+            .await
+            .unwrap();
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "rejeu",
+                &M_REJEU,
+                "rejeu",
+                module_rejeu(reglages_mod_rejeu("enregistreur")),
+            )],
+        );
+        let premiere = temoin.suivante().await;
+        assert!(matches!(premiere, Ok(Livraison::Trame(t)) if t.trame.id() == 1));
+        let suivi = suivi_de(&o, "rejeu").await;
+        suivi.demander_arret();
+        suivi.attendre_la_fin().await;
+        sleep(UNE_HEURE).await;
+        assert!(matches!(temoin.suivante_sans_attente(), Ok(None)));
+        let etats = o.arreter().await;
+        let bilan = bilan_de(&etats, "rejeu");
+        assert!(!bilan.complet);
+        assert_eq!(bilan.resume, "rejeu interrompu par l'arrêt");
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_rejeu_sans_fichier_finit_sans_relance() {
+        let m = montage("rejeu-vide", &["rejeu"], false).await;
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "rejeu",
+                &M_REJEU,
+                "rejeu",
+                module_rejeu(reglages_mod_rejeu("enregistreur")),
+            )],
+        );
+        let suivi = suivi_de(&o, "rejeu").await;
+        suivi.attendre_la_fin().await;
+        let sante = suivi.sante();
+        assert_eq!(sante.lancements, 1);
+        assert!(matches!(
+            sante.derniere_erreur,
+            Some(ErreurModule::Permanente(_))
+        ));
+        o.arreter().await;
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_rejeu_sans_droit_d_emettre_est_refuse() {
+        let m = montage("rejeu-sans-droit", &["rejeu"], false).await;
+        fichier_de_rejeu(&m.chemin(), &[1_000_000]);
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "rejeu",
+                sans(&M_REJEU, "can.emettre"),
+                "rejeu",
+                module_rejeu(reglages_mod_rejeu("enregistreur")),
+            )],
+        );
+        let suivi = suivi_de(&o, "rejeu").await;
+        suivi.attendre_la_fin().await;
+        let sante = suivi.sante();
+        assert_eq!(sante.lancements, 1);
+        assert!(matches!(
+            sante.derniere_erreur,
+            Some(ErreurModule::Configuration(_))
+        ));
+        assert_eq!(o.compteurs("rejeu").unwrap().refus_droits, 1);
+        assert_eq!(m.fabric.instantane(m.id("rejeu")).unwrap().emises, 0);
+        o.arreter().await;
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_et_enregistreur_sur_deux_bus_ne_se_melangent_pas() {
+        let m = montage("deux-bus", &["capture", "rejeu"], false).await;
+        // Le rejeu lit un autre fichier de l'espace que celui de l'enregistreur.
+        fichier_de_rejeu(
+            &m.dossier.join("autre.db"),
+            &[1_000_000, 1_100_000, 1_200_000],
+        );
+        let mut temoin = m
+            .fabric
+            .abonner(m.id("rejeu"), 0, &[], &[], Politique::Telemetrie, 16, false)
+            .await
+            .unwrap();
+        let o = lancer(
+            &m,
+            vec![
+                a_lancer(
+                    "enreg",
+                    &M_ENREG,
+                    "capture",
+                    module_enregistreur(reglages_enreg(&m)),
+                ),
+                a_lancer(
+                    "rejeu",
+                    &M_REJEU,
+                    "rejeu",
+                    module_rejeu(reglages_mod_rejeu("autre")),
+                ),
+            ],
+        );
+        suivi_de(&o, "rejeu").await.attendre_la_fin().await;
+        sleep(100 * MS).await;
+        assert_eq!(releves(&mut temoin, 3).len(), 3);
+        assert_eq!(m.fabric.instantane(m.id("capture")).unwrap().emises, 0);
+        o.arreter().await;
+        assert!(ids_de(&m.chemin()).is_empty());
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panne_de_l_enregistreur_ne_touche_pas_un_autre_module() {
+        let mut m = montage("panne-isolee", &["capture"], false).await;
+        // Dossier de l'espace inexistant : l'enregistreur échoue à chaque lancement.
+        std::fs::remove_dir_all(&m.dossier).unwrap();
+        let recu = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let recu_module = recu.clone();
+        let besoins: &'static [Besoin] = Box::leak(Box::new([Besoin {
+            capacite: "can.lire",
+            role: ROLE_BUS,
+        }]));
+        let collecteur = point_entree(move |ctx| {
+            let recu = recu_module.clone();
+            async move {
+                let mut abo = ctx
+                    .can_lire(ROLE_BUS, &[], Politique::Telemetrie, 16)
+                    .await?;
+                ctx.pret();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = ctx.arret() => break,
+                        l = abo.suivante() => match l {
+                            Ok(Livraison::Trame(t)) => recu.lock().unwrap().push(t.trame.id()),
+                            Ok(_) => {}
+                            Err(_) => {
+                                ctx.arret().await;
+                                break;
+                            }
+                        },
+                    }
+                }
+                Ok(Bilan {
+                    complet: true,
+                    resume: String::new(),
+                })
+            }
+        });
+        let o = lancer(
+            &m,
+            vec![
+                a_lancer(
+                    "enreg",
+                    &M_ENREG,
+                    "capture",
+                    module_enregistreur(reglages_enreg(&m)),
+                ),
+                a_lancer(
+                    "lecteur",
+                    man_essai("essai-lecteur", besoins),
+                    "capture",
+                    collecteur,
+                ),
+            ],
+        );
+        en_marche(&o, "lecteur").await;
+        suivi_de(&o, "enreg")
+            .await
+            .attendre_un(&[EtatModule::Relance, EtatModule::Quarantaine])
+            .await;
+        emettre_ids(&mut m.pairs[0], &[1, 2, 3]).await;
+        let etats = o.arreter().await;
+        assert_eq!(*recu.lock().unwrap(), vec![1, 2, 3]);
+        let lecteur = etat_de(&etats, "lecteur").sante.as_ref().unwrap();
+        assert_eq!((lecteur.lancements, lecteur.etat), (1, EtatModule::Arrete));
+        assert!(etat_de(&etats, "enreg").sante.as_ref().unwrap().lancements >= 1);
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_rejeu_incomplet_n_est_pas_relance() {
+        let m = montage("rejeu-incomplet", &["rejeu"], false).await;
+        fichier_de_rejeu(&m.chemin(), &[1_000_000, 1_100_000]);
+        let mut j = Journal::ouvrir(du_jour(&m.chemin())).unwrap();
+        let session = j.ouvrir_session("bus", Niveau::Telemetrie, 1).unwrap();
+        j.ecrire_trou(&Trou {
+            session,
+            flux: "bus".to_string(),
+            apres_trame: None,
+            debut_us: 10,
+            fin_us: 20,
+            nombre: Some(2),
+            cause: Cause::AbonneLent,
+        })
+        .unwrap();
+        drop(j);
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "rejeu",
+                &M_REJEU,
+                "rejeu",
+                module_rejeu(reglages_mod_rejeu("enregistreur")),
+            )],
+        );
+        let suivi = suivi_de(&o, "rejeu").await;
+        suivi.attendre_la_fin().await;
+        let sante = suivi.sante();
+        assert_eq!((sante.lancements, sante.etat), (1, EtatModule::Arrete));
+        assert!(sante.derniere_erreur.is_none());
+        let bilan = sante.bilan.unwrap();
+        assert!(!bilan.complet);
+        assert_eq!(bilan.resume, "2 rejouées, 0 non émises, 1 trous");
+        o.arreter().await;
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_sur_un_espace_en_lecture_est_refuse() {
+        let m = montage("lecture-seule", &["capture"], false).await;
+        let besoins: &'static [Besoin] = Box::leak(Box::new([
+            Besoin {
+                capacite: "can.lire",
+                role: ROLE_BUS,
+            },
+            Besoin {
+                capacite: "stockage.lire",
+                role: ROLE_ESPACE,
+            },
+        ]));
+        let manifeste = Box::leak(Box::new(Manifeste { besoins, ..M_ENREG }));
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                manifeste,
+                "capture",
+                module_enregistreur(reglages_enreg(&m)),
+            )],
+        );
+        let suivi = suivi_de(&o, "enreg").await;
+        suivi.attendre_la_fin().await;
+        let sante = suivi.sante();
+        assert_eq!(sante.lancements, 1);
+        assert!(matches!(
+            sante.derniere_erreur,
+            Some(ErreurModule::Configuration(_))
+        ));
+        assert_eq!(m.fabric.instantane(m.id("capture")).unwrap().abonnements, 0);
+        assert!(!du_jour(&m.chemin()).exists());
+        o.arreter().await;
+        fin_montage(m);
     }
 }
