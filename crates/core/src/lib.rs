@@ -4,6 +4,7 @@ mod manifeste;
 pub use manifeste::*;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// Erreur d'un pilote. Renvoyée en `Result`, jamais en `panic!`.
@@ -260,9 +261,70 @@ pub trait CanDriver: Send {
     fn close(&mut self) -> impl Future<Output = ()> + Send;
 }
 
+/// Pourquoi un envoi ou une réception de message a échoué.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErreurTransport {
+    /// L'échéance de l'appelant est passée (réception : rien n'est arrivé ; envoi : la file est restée pleine).
+    Echeance,
+    /// L'autre extrémité n'existe plus. En réception : seulement une fois la file vidée.
+    Ferme,
+    /// Message plus long que `taille_max()`. Rien n'est entré en file.
+    TropGrand,
+    /// Opération non permise par les droits de la poignée (MOD-30). Réservé aux droits.
+    Refus,
+}
+
+impl std::fmt::Display for ErreurTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Echeance => write!(f, "échéance dépassée"),
+            Self::Ferme => write!(f, "lien fermé"),
+            Self::TropGrand => write!(f, "message trop grand"),
+            Self::Refus => write!(f, "opération refusée"),
+        }
+    }
+}
+
+impl std::error::Error for ErreurTransport {}
+
+/// Point d'accès à un lien de messages bornés (MOD-29). Pas de flux d'octets : un message part entier ou pas
+/// du tout. Dans l'impl, écrire `async fn` : le futur renvoyé doit être `Send`.
+///
+/// `Ok` de `envoyer` dit que le lien a accepté le message, pas que le pair l'a reçu.
+///
+/// Annulation. Un `recevoir` abandonné ne perd aucun message : un message déjà retiré de sa file est gardé
+/// et rendu à l'appel suivant. Un `envoyer` abandonné avant son retour n'a rien envoyé. Dans les deux cas le
+/// point d'accès reste utilisable.
+pub trait PointAcces: Send {
+    /// Longueur maximale d'un message, en octets. Ne change pas pendant la vie du point d'accès.
+    fn taille_max(&self) -> usize;
+    fn envoyer(
+        &mut self,
+        message: &[u8],
+        echeance: Duration,
+    ) -> impl Future<Output = Result<(), ErreurTransport>> + Send;
+    fn recevoir(
+        &mut self,
+        echeance: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, ErreurTransport>> + Send;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn erreurs_de_transport_s_affichent_distinctes() {
+        use ErreurTransport::*;
+        let textes: Vec<String> = [Echeance, Ferme, TropGrand, Refus]
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        for (i, t) in textes.iter().enumerate() {
+            assert!(!t.is_empty());
+            assert!(textes[i + 1..].iter().all(|u| u != t));
+        }
+    }
 
     #[test]
     fn rejette_id_et_longueur_invalides() {
