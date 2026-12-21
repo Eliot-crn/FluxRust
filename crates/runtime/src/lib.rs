@@ -3,9 +3,11 @@
 mod registre;
 mod virtuel;
 pub use registre::*;
+mod bus;
 mod contexte;
 mod module;
 mod superviseur;
+pub use bus::*;
 pub use contexte::*;
 pub use module::*;
 pub use superviseur::*;
