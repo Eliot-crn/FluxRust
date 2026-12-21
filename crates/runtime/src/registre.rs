@@ -4,6 +4,7 @@ use crate::API;
 use fluxrust_core::{nom_valide, Manifeste, Version};
 use std::collections::HashSet;
 use std::fmt;
+use std::time::Duration;
 
 /// Liaison d'un rôle du manifeste à une ressource (bus, espace, ou `<instance>.<lien>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +99,11 @@ pub enum ErreurRegistre {
     RessourceExclusive {
         ressource: String,
     },
+    /// `champ` : `"delai_arret"` ou `"battement_max"`.
+    DureeHorsBornes {
+        id: String,
+        champ: &'static str,
+    },
 }
 
 impl fmt::Display for ErreurRegistre {
@@ -158,6 +164,12 @@ impl fmt::Display for ErreurRegistre {
             Self::RessourceExclusive { ressource } => {
                 write!(f, "la ressource « {ressource} » a deux écrivains")
             }
+            Self::DureeHorsBornes { id, champ } => {
+                write!(
+                    f,
+                    "le module « {id} » déclare « {champ} » hors des bornes permises"
+                )
+            }
         }
     }
 }
@@ -203,6 +215,28 @@ fn budgets_requis(m: &Manifeste) -> Result<(), ErreurRegistre> {
         }),
         None => Ok(()),
     }
+}
+
+/// shortcut: plafonds de sûreté, pas des réglages (Q-40) ; à revoir avec les mesures (D-09).
+/// `delai_arret` : `Orchestre::arreter` arrête un module après l'autre, donc dure au plus la somme
+/// des délais. `battement_max` : au-delà, `Instant + Duration` déborde dans `superviseur.rs` (A7b).
+pub(crate) const DELAI_ARRET_MAX: Duration = Duration::from_secs(60);
+/// Plafond de `battement_max` (Q-40) : au-delà, `Instant + Duration` déborde dans `superviseur.rs`.
+pub(crate) const BATTEMENT_MAX_PLAFOND: Duration = Duration::from_secs(60);
+
+/// Refuse un `delai_arret` ou un `battement_max` au-delà des plafonds (borne incluse).
+fn durees_bornees(m: &Manifeste) -> Result<(), ErreurRegistre> {
+    let champ = if m.delai_arret > DELAI_ARRET_MAX {
+        "delai_arret"
+    } else if m.battement_max.is_some_and(|d| d > BATTEMENT_MAX_PLAFOND) {
+        "battement_max"
+    } else {
+        return Ok(());
+    };
+    Err(ErreurRegistre::DureeHorsBornes {
+        id: m.id.to_string(),
+        champ,
+    })
 }
 
 /// Indice de l'instance fournissant le lien `<instance>.<lien>`, si elle existe.
@@ -356,6 +390,7 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
             }
         }
         budgets_requis(m)?;
+        durees_bornees(m)?;
         roles(a, ins)?;
     }
 
@@ -489,7 +524,6 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
 mod tests {
     use super::*;
     use fluxrust_core::{Besoin, Budgets, Dependance};
-    use std::time::Duration;
 
     const B: Budgets = Budgets {
         file_entree: 8,
@@ -793,6 +827,40 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn durees_au_dela_du_plafond_sont_refusees() {
+        let p = DELAI_ARRET_MAX;
+        assert_eq!(BATTEMENT_MAX_PLAFOND, p);
+        let ns = Duration::from_nanos(1);
+        let essai = |delai_arret, battement_max| {
+            seul(
+                lie(Manifeste {
+                    delai_arret,
+                    battement_max,
+                    ..NU
+                }),
+                &[],
+            )
+        };
+        let hors = |champ| {
+            Err(ErreurRegistre::DureeHorsBornes {
+                id: "nu".into(),
+                champ,
+            })
+        };
+        assert!(essai(p, None).is_ok());
+        assert!(essai(p, Some(p)).is_ok());
+        assert!(essai(Duration::ZERO, Some(p)).is_ok());
+        assert_eq!(essai(p + ns, None), hors("delai_arret"));
+        assert_eq!(essai(Duration::MAX, None), hors("delai_arret"));
+        assert_eq!(essai(p, Some(p + ns)), hors("battement_max"));
+        assert_eq!(essai(p, Some(Duration::MAX)), hors("battement_max"));
+        assert_eq!(
+            essai(Duration::MAX, Some(Duration::MAX)),
+            hors("delai_arret")
+        );
     }
 
     #[test]
