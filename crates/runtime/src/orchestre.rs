@@ -1,11 +1,12 @@
 //! Orchestre : lance plusieurs modules, chacun dès que ses propres prérequis sont en marche, et les
 //! arrête dans l'ordre inverse du plan.
 
-use crate::contexte::{Compteurs, Services};
+use crate::contexte::{tables, Compteurs, Services};
 use crate::superviseur::superviser_avec;
 use crate::{
-    verifier, Assemblage, CompteursModule, ErreurRegistre, EtatModule, Fabric, Inscription,
-    PointEntree, Reglages, Sante, Suivi,
+    lien_memoire, lien_virtuel, verifier, Assemblage, CompteursModule, ErreurLien, ErreurRegistre,
+    EtatModule, Fabric, Inscription, Lien, Plan, PointEntree, Reglages, ReglagesLien,
+    ReglagesLienVirtuel, Sante, Suivi,
 };
 use fluxrust_core::IdBus;
 use std::path::PathBuf;
@@ -15,10 +16,12 @@ use tokio::task::JoinHandle;
 
 const RAISON_ARRET: &str = "arrêt demandé avant le lancement";
 
-/// Un module à lancer : son inscription et son point d'entrée.
+/// Un module à lancer : son inscription, son point d'entrée et sa configuration.
 pub struct ModuleALancer {
     pub inscription: Inscription,
     pub entree: PointEntree,
+    /// Configuration de cette instance : (clé, valeur). Lue par `ctx.config` si `config.lire` est déclaré.
+    pub config: Vec<(String, String)>,
 }
 
 /// État d'un module vu de l'orchestre.
@@ -43,11 +46,46 @@ enum Poste {
 /// Modules lancés, triés par place dans le plan : (place dans le plan, supervision).
 type Lances = Vec<(usize, JoinHandle<Sante>)>;
 
-/// Un espace de stockage et son dossier. Le dossier ne sert qu'à partir de b2.
+/// Un espace de stockage et son dossier. Le dossier est rendu tel quel par `ModuleContext::stockage` :
+/// le runtime ne le crée ni ne le lit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Espace {
     pub nom: String,
     pub dossier: PathBuf,
+}
+
+/// Nature d'un lien, choisie par l'assemblage. Le module ne la voit pas (MOD-32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenreLien {
+    Memoire(ReglagesLien),
+    Virtuel {
+        graine: u64,
+        reglages: ReglagesLienVirtuel,
+    },
+}
+
+impl GenreLien {
+    /// Messages en file par sens : la part de `file_entree` d'une extrémité qui lit.
+    pub(crate) fn capacite(&self) -> usize {
+        match self {
+            Self::Memoire(r) => r.capacite,
+            Self::Virtuel { reglages, .. } => reglages.lien.capacite,
+        }
+    }
+
+    pub(crate) fn paire(&self, nom: &str) -> Result<(Lien, Lien), ErreurLien> {
+        match self {
+            Self::Memoire(r) => lien_memoire(*r),
+            Self::Virtuel { graine, reglages } => lien_virtuel(nom, *graine, *reglages),
+        }
+    }
+}
+
+/// Réglages du lien `<instance du fournisseur>.<nom du lien>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LienAssemble {
+    pub ressource: String,
+    pub genre: GenreLien,
 }
 
 /// Ce que l'assemblage confie à l'orchestre. Aucune valeur par défaut.
@@ -56,6 +94,8 @@ pub struct Ressources {
     /// après l'orchestre.
     pub fabric: Option<Arc<Fabric>>,
     pub espaces: Vec<Espace>,
+    /// Un réglage par lien consommé. Les mêmes réglages servent à chaque paire de ce lien.
+    pub liens: Vec<LienAssemble>,
 }
 
 /// Lance et arrête un ensemble de modules. Si l'orchestre est lâché sans `arreter`, les supervisions
@@ -84,7 +124,11 @@ impl Orchestre {
         ressources: Ressources,
         modules: Vec<ModuleALancer>,
     ) -> Result<Self, ErreurRegistre> {
-        let Ressources { fabric, espaces } = ressources;
+        let Ressources {
+            fabric,
+            espaces,
+            liens,
+        } = ressources;
         let bus = fabric
             .as_deref()
             .map(|f| {
@@ -95,9 +139,24 @@ impl Orchestre {
             .unwrap_or_default();
         let plan = verifier(&Assemblage {
             bus,
-            espaces: espaces.into_iter().map(|e| e.nom).collect(),
+            espaces: espaces.iter().map(|e| e.nom.clone()).collect(),
             inscriptions: modules.iter().map(|m| m.inscription.clone()).collect(),
         })?;
+        let consommes = consommes(&plan, &modules);
+        controler(&consommes, &liens, &espaces)?;
+        // Une case par (lien consommé, consommateur) ; `controler` a vérifié que chaque lien a son réglage.
+        let mut cases: Vec<(String, String, GenreLien)> = Vec::new();
+        for (ressource, instance, _) in &consommes {
+            let genre = liens.iter().find(|l| l.ressource == *ressource);
+            let deja = cases
+                .iter()
+                .any(|(r, i, _)| r == ressource && i == instance);
+            if let (Some(l), false) = (genre, deja) {
+                cases.push((ressource.clone(), instance.to_string(), l.genre));
+            }
+        }
+        let tables = tables(cases);
+        let espaces: Arc<[Espace]> = Arc::from(espaces);
         // `qui` : rang de l'inscription plus un (0 est laissé au code hors module).
         let compteurs: Vec<Arc<Compteurs>> = modules
             .iter()
@@ -113,6 +172,12 @@ impl Orchestre {
                     fabric.as_ref().map_or_else(Weak::new, Arc::downgrade),
                     i as u64 + 1,
                     compteurs[i].clone(),
+                )
+                .avec_b2(
+                    tables.clone(),
+                    m.inscription.manifeste.fournit,
+                    espaces.clone(),
+                    Arc::from(m.config.clone()),
                 )
             })
             .collect();
@@ -222,6 +287,90 @@ impl Orchestre {
     }
 }
 
+/// Les liens consommés : (ressource, instance consommatrice, rôle), dans l'ordre des inscriptions.
+fn consommes<'a>(
+    plan: &Plan,
+    modules: &'a [ModuleALancer],
+) -> Vec<(String, &'a str, &'static str)> {
+    modules
+        .iter()
+        .zip(&plan.droits)
+        .flat_map(|(m, droits)| {
+            let instance = m.inscription.instance.as_str();
+            m.inscription
+                .manifeste
+                .besoins
+                .iter()
+                .zip(droits)
+                .filter(|(b, _)| b.capacite.starts_with("flux."))
+                .map(move |(b, d)| (d.ressource.clone(), instance, b.role))
+        })
+        .collect()
+}
+
+/// Contrôles d'assemblage après `verifier`, avant tout lancement ; la première erreur est rendue.
+/// Les doublons rendent `RessourceExclusive` dont le message (« a deux écrivains ») est inexact ici
+/// (Q-46), comme un dossier d'espace relatif ou avec `..`. Les dossiers se comparent par le texte
+/// (`Path::starts_with`), sans accès au disque : les liens symboliques ne sont pas vus (`app` est de confiance).
+fn controler(
+    consommes: &[(String, &str, &'static str)],
+    liens: &[LienAssemble],
+    espaces: &[Espace],
+) -> Result<(), ErreurRegistre> {
+    let exclusif = |ressource: &str| ErreurRegistre::RessourceExclusive {
+        ressource: ressource.to_string(),
+    };
+    for (i, l) in liens.iter().enumerate() {
+        if liens[..i].iter().any(|p| p.ressource == l.ressource) {
+            return Err(exclusif(&l.ressource));
+        }
+    }
+    let non_lie = |instance: &str, role: &str| ErreurRegistre::RoleNonLie {
+        instance: instance.to_string(),
+        role: role.to_string(),
+    };
+    for (ressource, instance, role) in consommes {
+        if !liens.iter().any(|l| l.ressource == *ressource) {
+            return Err(non_lie(instance, role));
+        }
+    }
+    for (ressource, instance, role) in consommes {
+        let refuse = liens
+            .iter()
+            .find(|l| l.ressource == *ressource)
+            .is_some_and(|l| l.genre.paire(ressource).is_err());
+        if refuse {
+            return Err(non_lie(instance, role));
+        }
+    }
+    // Dossiers absolus et sans `..` : la comparaison par le texte vaut alors pour des chemins nets.
+    // Les liens symboliques ne sont pas contrôlés (aucun accès disque).
+    for e in espaces {
+        let net = e.dossier.is_absolute()
+            && !e
+                .dossier
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !net {
+            return Err(exclusif(&e.nom));
+        }
+    }
+    for (i, e) in espaces.iter().enumerate() {
+        if espaces[..i].iter().any(|p| p.nom == e.nom) {
+            return Err(exclusif(&e.nom));
+        }
+    }
+    for (i, e) in espaces.iter().enumerate() {
+        let imbrique = espaces[..i]
+            .iter()
+            .any(|p| p.dossier.starts_with(&e.dossier) || e.dossier.starts_with(&p.dossier));
+        if imbrique {
+            return Err(exclusif(&e.nom));
+        }
+    }
+    Ok(())
+}
+
 fn etats_des(instances: &[String], postes: &watch::Receiver<Vec<Poste>>) -> Vec<EtatLancement> {
     let postes = postes.borrow().clone();
     instances
@@ -321,6 +470,7 @@ async fn attendre_et_lancer(
     let ModuleALancer {
         inscription,
         entree,
+        ..
     } = module;
     let reglages = Reglages::du_manifeste(&inscription.instance, inscription.manifeste);
     let (suivi, fin) = superviser_avec(reglages, entree, services);
@@ -486,6 +636,7 @@ mod tests {
                 liaisons,
             },
             entree,
+            config: vec![],
         }
     }
 
@@ -544,9 +695,164 @@ mod tests {
             Ressources {
                 fabric: None,
                 espaces: vec![],
+                liens: vec![],
             },
             modules,
         )
+    }
+
+    fn lien_assemble(ressource: &str, capacite: usize) -> LienAssemble {
+        LienAssemble {
+            ressource: ressource.to_string(),
+            genre: GenreLien::Memoire(ReglagesLien {
+                taille_max: 8,
+                capacite,
+            }),
+        }
+    }
+
+    fn demarrer_avec(
+        liens: Vec<LienAssemble>,
+        espaces: Vec<Espace>,
+        modules: Vec<ModuleALancer>,
+    ) -> Result<Orchestre, ErreurRegistre> {
+        Orchestre::demarrer(
+            Ressources {
+                fabric: None,
+                espaces,
+                liens,
+            },
+            modules,
+        )
+    }
+
+    /// Un consommateur `c` du lien `p.sortie` et son fournisseur `p`, qui notent leur lancement.
+    fn paire_de_lien(j: &Journal) -> Vec<ModuleALancer> {
+        let besoins: &'static [Besoin] = Box::leak(Box::new([Besoin {
+            capacite: "flux.abonner",
+            role: "entree",
+        }]));
+        let m_c = man_avec("mc", besoins, &[], &[], Duration::from_secs(1), B);
+        let m_p = man_avec("mp", &[], &[], &["sortie"], Duration::from_secs(1), B);
+        let lien = Liaison {
+            role: "entree",
+            ressource: "p.sortie".to_string(),
+        };
+        vec![
+            a_lancer("c", m_c, vec![lien], sage("c", j)),
+            simple("p", m_p, sage("p", j)),
+        ]
+    }
+
+    fn espace(nom: &str, dossier: &str) -> Espace {
+        Espace {
+            nom: nom.to_string(),
+            dossier: PathBuf::from(dossier),
+        }
+    }
+
+    async fn rien_n_est_lance(j: &Journal) {
+        laisser_faire(1).await;
+        assert!(lu(j).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_sans_reglage_refuse_l_assemblage() {
+        let j = journal();
+        let r = demarrer_avec(
+            vec![lien_assemble("autre.lien", 2)],
+            vec![],
+            paire_de_lien(&j),
+        );
+        assert_eq!(
+            r.err(),
+            Some(ErreurRegistre::RoleNonLie {
+                instance: "c".to_string(),
+                role: "entree".to_string()
+            })
+        );
+        rien_n_est_lance(&j).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reglage_de_lien_invalide_refuse_l_assemblage() {
+        let invalide_virtuel = LienAssemble {
+            ressource: "p.sortie".to_string(),
+            genre: GenreLien::Virtuel {
+                graine: 1,
+                reglages: ReglagesLienVirtuel {
+                    lien: ReglagesLien {
+                        taille_max: 8,
+                        capacite: 2,
+                    },
+                    latence: Duration::ZERO,
+                    perte_pm: 1001,
+                },
+            },
+        };
+        for reglage in [lien_assemble("p.sortie", 0), invalide_virtuel] {
+            let j = journal();
+            let r = demarrer_avec(vec![reglage], vec![], paire_de_lien(&j));
+            assert_eq!(
+                r.err(),
+                Some(ErreurRegistre::RoleNonLie {
+                    instance: "c".to_string(),
+                    role: "entree".to_string()
+                })
+            );
+            rien_n_est_lance(&j).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reglage_de_lien_en_double_est_refuse() {
+        let j = journal();
+        let liens = vec![lien_assemble("p.sortie", 2), lien_assemble("p.sortie", 4)];
+        let r = demarrer_avec(liens, vec![], paire_de_lien(&j));
+        assert_eq!(
+            r.err(),
+            Some(ErreurRegistre::RessourceExclusive {
+                ressource: "p.sortie".to_string()
+            })
+        );
+        rien_n_est_lance(&j).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn espaces_imbriques_sont_refuses() {
+        // Même dossier, dossier préfixe de l'autre (dans les deux ordres), même nom.
+        let cas = [
+            // Relatif, ou avec `..` : refusé (le premier espace fautif est rendu).
+            vec![espace("b", "d/x")],
+            vec![espace("b", "/d/../x")],
+            vec![espace("a", "/d/x"), espace("b", "/d/x")],
+            vec![espace("a", "/d/x"), espace("b", "/d/x/y")],
+            vec![espace("a", "/d/x/y"), espace("b", "/d/x")],
+            vec![espace("a", "/d/x"), espace("a", "/d/z")],
+        ];
+        for espaces in cas {
+            let j = journal();
+            let attendu = Some(ErreurRegistre::RessourceExclusive {
+                ressource: "b".to_string(),
+            });
+            let attendu = if espaces.len() == 2 && espaces[0].nom == espaces[1].nom {
+                Some(ErreurRegistre::RessourceExclusive {
+                    ressource: "a".to_string(),
+                })
+            } else {
+                attendu
+            };
+            let m = man("m", &[]);
+            let r = demarrer_avec(vec![], espaces, vec![simple("x", m, sage("x", &j))]);
+            assert_eq!(r.err(), attendu);
+            rien_n_est_lance(&j).await;
+        }
+        // Dossiers voisins : acceptés.
+        let j = journal();
+        let m = man("m", &[]);
+        let voisins = vec![espace("a", "/d/x"), espace("b", "/d/xy")];
+        let o = demarrer_avec(vec![], voisins, vec![simple("x", m, sage("x", &j))]).unwrap();
+        o.arreter().await;
     }
 
     async fn laisser_faire(secondes: u64) {
@@ -846,10 +1152,14 @@ mod tests {
             role: "entree",
             ressource: "p.sortie".to_string(),
         };
-        let o = demarrer(vec![
-            a_lancer("c", m_c, vec![lien], sage("c", &j)),
-            simple("p", m_p, module("p", Duration::from_secs(5), &j)),
-        ])
+        let o = demarrer_avec(
+            vec![lien_assemble("p.sortie", 1)],
+            vec![],
+            vec![
+                a_lancer("c", m_c, vec![lien], sage("c", &j)),
+                simple("p", m_p, module("p", Duration::from_secs(5), &j)),
+            ],
+        )
         .unwrap();
         laisser_faire(4).await;
         assert_eq!(lu(&j), ["lance:p"]);
@@ -1217,6 +1527,7 @@ mod tests {
         let ressources = |f: Option<Arc<Fabric>>| Ressources {
             fabric: f,
             espaces: vec![],
+            liens: vec![],
         };
         let liaisons = |bus: &str| {
             let mut v = lie("entree", bus);
@@ -1276,6 +1587,7 @@ mod tests {
             Ressources {
                 fabric: Some(fabric),
                 espaces: vec![],
+                liens: vec![],
             },
             vec![
                 a_lancer("i1", m, liaisons(), entree.clone()),
@@ -1340,6 +1652,7 @@ mod tests {
             Ressources {
                 fabric: Some(fabric.clone()),
                 espaces: vec![],
+                liens: vec![],
             },
             vec![
                 a_lancer("a", ma, lie("entree", "x"), entree.clone()),

@@ -197,11 +197,14 @@ fn budgets_requis(m: &Manifeste) -> Result<(), ErreurRegistre> {
     let a = |c: &str| m.besoins.iter().any(|x| x.capacite == c);
     let lit = a("can.lire") || a("flux.abonner");
     let ecrit = a("can.emettre") || a("flux.publier");
+    let fournit = !m.fournit.is_empty();
+    // Un lien, un stockage et un `fournit` prennent une session ; un `fournit` ouvre aussi des files (MOD-34, MOD-35).
+    let session = lit || fournit || a("flux.publier") || a("stockage.lire") || a("stockage.ecrire");
     let champs = [
         ("relances", b.relances == 0),
         ("fenetre_relances", b.fenetre_relances.is_zero()),
-        ("file_entree", lit && b.file_entree == 0),
-        ("sessions", lit && b.sessions == 0),
+        ("file_entree", (lit || fournit) && b.file_entree == 0),
+        ("sessions", session && b.sessions == 0),
         ("travaux", ecrit && b.travaux == 0),
         (
             "disque_octets",
@@ -618,6 +621,70 @@ mod tests {
         liaisons: &[(&'static str, &str)],
     ) -> Result<Plan, ErreurRegistre> {
         verifier(&asm(vec![ins("i", m, liaisons)]))
+    }
+
+    /// Budget manquant d'un manifeste seul (avec un fournisseur `p` du lien `l` pour les besoins `flux.*`).
+    fn manquant(
+        besoins: &'static [Besoin],
+        fournit: &'static [&'static str],
+        liaisons: &[(&'static str, &str)],
+        budgets: Budgets,
+    ) -> Option<&'static str> {
+        static FOURNISSEUR: Manifeste = man("fournisseur", &[], &[], &["l"]);
+        let m = lie(Manifeste {
+            budgets,
+            ..man("m", besoins, &[], fournit)
+        });
+        let a = asm(vec![ins("p", &FOURNISSEUR, &[]), ins("i", m, liaisons)]);
+        match verifier(&a) {
+            Err(ErreurRegistre::BudgetManquant { budget, .. }) => Some(budget),
+            Err(autre) => panic!("autre refus : {autre:?}"),
+            Ok(_) => None,
+        }
+    }
+
+    #[test]
+    fn budget_de_sessions_exige_pour_lien_stockage_et_fournit() {
+        let sans_session = Budgets { sessions: 0, ..B };
+        let sans_file = Budgets {
+            file_entree: 0,
+            ..B
+        };
+        let publier = sl(vec![bs("flux.publier", "e")]);
+        let abonner = sl(vec![bs("flux.abonner", "e")]);
+        let lire = sl(vec![bs("stockage.lire", "d")]);
+        let ecrire = sl(vec![bs("stockage.ecrire", "d")]);
+        let flux = [("e", "p.l")];
+        let disque = [("d", "disque1")];
+        // Un lien, un stockage, un `fournit` : une session.
+        assert_eq!(
+            manquant(publier, &[], &flux, sans_session),
+            Some("sessions")
+        );
+        assert_eq!(
+            manquant(abonner, &[], &flux, sans_session),
+            Some("sessions")
+        );
+        assert_eq!(manquant(lire, &[], &disque, sans_session), Some("sessions"));
+        assert_eq!(
+            manquant(ecrire, &[], &disque, sans_session),
+            Some("sessions")
+        );
+        assert_eq!(manquant(&[], &["x"], &[], sans_session), Some("sessions"));
+        // `fournit` et `flux.abonner` : une file d'entrée ; publier, stockage : pas de file.
+        assert_eq!(manquant(&[], &["x"], &[], sans_file), Some("file_entree"));
+        assert_eq!(
+            manquant(abonner, &[], &flux, sans_file),
+            Some("file_entree")
+        );
+        assert_eq!(manquant(publier, &[], &flux, sans_file), None);
+        assert_eq!(manquant(lire, &[], &disque, sans_file), None);
+        assert_eq!(manquant(ecrire, &[], &disque, sans_file), None);
+        // Budgets renseignés : accepté.
+        assert_eq!(manquant(publier, &[], &flux, B), None);
+        assert_eq!(manquant(&[], &["x"], &[], B), None);
+        // Sans lien, sans stockage, sans `fournit` : aucune session exigée.
+        assert_eq!(manquant(&[], &[], &[], sans_session), None);
     }
 
     #[test]

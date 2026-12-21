@@ -1,4 +1,4 @@
-//! Contexte remis à un module à chaque lancement : son état, puis ses services (CAN, budgets).
+//! Contexte remis à un module à chaque lancement : son état, puis ses services (CAN, liens, stockage, configuration, budgets).
 //!
 //! La frontière de droits est une frontière d'API, pas de sécurité : un module reste du code Rust du
 //! même processus (ADR-0001 D2, D6). Elle tient si le module n'utilise que ce contexte et si le pack
@@ -7,10 +7,13 @@
 use crate::bus::Jeton;
 use crate::superviseur::{passer, Interne, REFUS_MAX};
 use crate::{
-    AbonnementCan, CompteursAbonnement, Droit, EmetteurCan, ErreurBus, ErreurEmission,
-    ErreurModule, EtatModule, Fabric, Filtre, FinAbonnement, Livraison, Politique,
+    AbonnementCan, CompteursAbonnement, CompteursLien, Droit, EmetteurCan, ErreurBus,
+    ErreurEmission, ErreurModule, Espace, EtatModule, Fabric, Filtre, FinAbonnement, GenreLien,
+    Lien, Livraison, Politique,
 };
-use fluxrust_core::{Besoin, Budgets, CanFrame};
+use fluxrust_core::{Besoin, Budgets, CanFrame, ErreurTransport, PointAcces};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed},
@@ -18,7 +21,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
 
 /// Refus d'un service du contexte. Ne porte aucun texte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,16 +80,17 @@ pub struct CompteurBudget {
 /// Instantané des compteurs d'un module. Copie ; aucun verrou n'est tenu.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompteursModule {
-    /// Somme des capacités des files d'abonnement ouvertes.
+    /// Somme des capacités des files ouvertes : abonnements CAN et extrémités de lien qui lisent.
     pub file_entree: CompteurBudget,
-    /// Abonnements ouverts.
+    /// Poignées ouvertes : abonnements CAN, extrémités de lien, stockages.
     pub sessions: CompteurBudget,
     /// Émissions dont l'appel n'est pas revenu ou dont la demande est encore dans la file du bus.
     pub travaux: CompteurBudget,
     /// Échecs relançables dans la fenêtre, vus au dernier échec : `courant` ne redescend pas quand
     /// la fenêtre glisse. `refus` = passages en quarantaine.
     pub relances: CompteurBudget,
-    /// Limite seulement dans ce paquet (compteurs à 0 jusqu'à b2).
+    /// Espace que le module dit occuper (`Stockage::declarer_occupation`) ; la limite est celle du manifeste.
+    /// `courant` garde la dernière valeur déclarée, même quand le `Stockage` est lâché.
     pub disque_octets: CompteurBudget,
     /// `DroitRefuse` et `NonLie` rendus, plus les opérations tentées sur une poignée morte.
     pub refus_droits: u64,
@@ -98,9 +102,10 @@ pub struct CompteursModule {
 /// ni un texte fourni par le module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvenementRefus {
-    /// Nom du service : `"can_lire"`, `"can_emettre"`.
+    /// Nom du service : `"can_lire"`, `"can_emettre"`, `"lien"`, `"lien_fourni"`, `"stockage"`, `"config"`.
     pub service: &'static str,
-    /// Le rôle tel qu'il est écrit au manifeste ; `None` si le rôle demandé n'y figure pas.
+    /// Le rôle tel qu'il est écrit au manifeste ; `None` si le rôle demandé n'y figure pas, et toujours
+    /// pour `"lien_fourni"` et `"config"` (le nom ou la clé demandés ne sont jamais comparés).
     pub role: Option<&'static str>,
     pub erreur: ErreurService,
     pub quand: Instant,
@@ -267,6 +272,74 @@ pub(crate) struct Services {
     /// Identité sur les bus, donnée par l'orchestre ; jamais rendue au module.
     qui: u64,
     compteurs: Arc<Compteurs>,
+    /// Données de D-05b2 : liens, stockage, configuration.
+    b2: DonneesB2,
+}
+
+/// Ce que `Services` porte pour les liens, le stockage et la configuration. Clonable à bas coût.
+#[derive(Clone)]
+struct DonneesB2 {
+    tables: Tables,
+    fournit: &'static [&'static str],
+    espaces: Arc<[Espace]>,
+    config: Arc<[(String, String)]>,
+}
+
+/// Une case de la table des liens : un lien consommé par une instance. Sans `Debug` : un `Lien` porte
+/// des octets de message.
+pub(crate) struct Case {
+    consommateur: String,
+    genre: GenreLien,
+    /// Extrémité du fournisseur, déposée et pas encore prise.
+    attente: Option<Lien>,
+    /// Vrai tant que le consommateur tient son extrémité.
+    ouverte: bool,
+}
+
+/// La table d'un lien : une case par consommateur. Lue et modifiée seulement dans des fermetures sans
+/// `.await` : aucune `Ref` ne traverse une attente, et jamais de `Waker` de module lâché sous son verrou.
+/// Une table par lien fourni : un `lien()` ne réveille que les observateurs de son propre lien.
+pub(crate) type Table = Arc<watch::Sender<Vec<Case>>>;
+
+/// Les tables de tous les liens consommés, par `<instance du fournisseur>.<nom>`.
+pub(crate) type Tables = Arc<[(String, Table)]>;
+
+/// Une table par lien, une case par (lien consommé, instance consommatrice), dans l'ordre donné.
+pub(crate) fn tables(cases: Vec<(String, String, GenreLien)>) -> Tables {
+    let mut par_lien: Vec<(String, Vec<Case>)> = Vec::new();
+    for (ressource, consommateur, genre) in cases {
+        let case = Case {
+            consommateur,
+            genre,
+            attente: None,
+            ouverte: false,
+        };
+        match par_lien.iter_mut().find(|(r, _)| *r == ressource) {
+            Some((_, v)) => v.push(case),
+            None => par_lien.push((ressource, vec![case])),
+        }
+    }
+    par_lien
+        .into_iter()
+        .map(|(r, v)| (r, Arc::new(watch::channel(v).0)))
+        .collect()
+}
+
+/// Exécute un geste qui peut réveiller ou lâcher un `Waker` écrit par un module. Une panique est
+/// attrapée, sa charge lâchée sous garde ; rend `None`. Sans cela, le réveil d'un fournisseur piégé
+/// ferait paniquer le consommateur qui ouvre un lien (D-05d, §4.1bis).
+/// shortcut: copie de gardee de bus.rs, à réunir après D-07b2. Ne protège pas d'un `wake` qui bloque.
+fn gardee<T>(geste: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(geste)) {
+        Ok(v) => Some(v),
+        Err(charge) => {
+            // La charge est choisie par le module : son `Drop` peut paniquer à son tour.
+            if let Err(autre) = catch_unwind(AssertUnwindSafe(move || drop(charge))) {
+                std::mem::forget(autre);
+            }
+            None
+        }
+    }
 }
 
 impl Services {
@@ -286,6 +359,12 @@ impl Services {
             fabric: Weak::new(),
             qui: 0,
             compteurs: Arc::new(Compteurs::nouveau(&budgets)),
+            b2: DonneesB2 {
+                tables: tables(Vec::new()),
+                fournit: &[],
+                espaces: Arc::from(Vec::new()),
+                config: Arc::from(Vec::new()),
+            },
         }
     }
 
@@ -302,7 +381,30 @@ impl Services {
             fabric,
             qui,
             compteurs,
+            b2: DonneesB2 {
+                tables: tables(Vec::new()),
+                fournit: &[],
+                espaces: Arc::from(Vec::new()),
+                config: Arc::from(Vec::new()),
+            },
         }
+    }
+
+    /// Ajoute les données de D-05b2 (liens, stockage, configuration de cette instance).
+    pub(crate) fn avec_b2(
+        mut self,
+        tables: Tables,
+        fournit: &'static [&'static str],
+        espaces: Arc<[Espace]>,
+        config: Arc<[(String, String)]>,
+    ) -> Self {
+        self.b2 = DonneesB2 {
+            tables,
+            fournit,
+            espaces,
+            config,
+        };
+        self
     }
 
     /// Échecs relançables dans la fenêtre (appelé par le superviseur).
@@ -326,6 +428,19 @@ impl Services {
         match self.droits.get(j) {
             // Un droit d'une autre capacité que son besoin : assemblage incohérent, rien n'est accordé.
             Some(d) if d.capacite == capacite && !d.ressource.is_empty() => Ok(&d.ressource),
+            _ => Err(ErreurService::NonLie),
+        }
+    }
+
+    /// `droit` pour deux capacités d'un même rôle : la ressource liée et les capacités trouvées.
+    /// Aucune trouvée : `DroitRefuse` si les deux le sont, sinon `NonLie`.
+    fn droits_de(&self, role: &str, a: &str, b: &str) -> Result<(&str, bool, bool), ErreurService> {
+        let (x, y) = (self.droit(role, a), self.droit(role, b));
+        match (&x, &y) {
+            (Ok(r), _) | (_, Ok(r)) => Ok((r, x.is_ok(), y.is_ok())),
+            (Err(ErreurService::DroitRefuse), Err(ErreurService::DroitRefuse)) => {
+                Err(ErreurService::DroitRefuse)
+            }
             _ => Err(ErreurService::NonLie),
         }
     }
@@ -402,6 +517,228 @@ impl EmetteurModule {
         self.emetteur
             .emettre_avec(trame, echeance, Some(garde.clone()))
             .await
+    }
+}
+
+/// Rend le drapeau `ouverte` de la case quand l'extrémité du consommateur tombe, sans réveiller personne.
+struct Ouverture {
+    table: Table,
+    case: usize,
+}
+
+impl Drop for Ouverture {
+    fn drop(&mut self) {
+        self.table.send_if_modified(|v| {
+            if let Some(c) = v.get_mut(self.case) {
+                c.ouverte = false;
+            }
+            false
+        });
+    }
+}
+
+/// Extrémité d'un lien remise à un module. Rend sa part de budget quand elle est lâchée.
+/// Le consommateur n'a que les droits `flux.*` de son rôle ; le fournisseur a les deux sens.
+pub struct LienModule {
+    // Les champs tombent dans l'ordre : le lien (fermé), la case rouverte, puis les gardes.
+    lien: Lien,
+    _ouverture: Option<Ouverture>,
+    _sessions: Garde,
+    _file: Option<Garde>,
+    publier: bool,
+    abonner: bool,
+    vivant: Arc<AtomicBool>,
+    compteurs: Arc<Compteurs>,
+    /// `Refus` rendus par cette poignée.
+    refus: u64,
+}
+
+impl LienModule {
+    /// Compteurs de cette extrémité ; `refus` compte les `Refus` rendus par cette poignée.
+    pub fn compteurs(&self) -> CompteursLien {
+        CompteursLien {
+            refus: self.refus,
+            ..self.lien.compteurs()
+        }
+    }
+
+    fn refuse(&mut self) -> ErreurTransport {
+        self.refus += 1;
+        self.compteurs.refus_droits.fetch_add(1, Relaxed);
+        ErreurTransport::Refus
+    }
+}
+
+/// `envoyer` rend `Refus` sans le droit `flux.publier`, `recevoir` sans `flux.abonner`, et les deux si le
+/// lancement qui a obtenu la poignée est terminé. File pleine : `Echeance`, jamais `Refus` (Q-30).
+impl PointAcces for LienModule {
+    fn taille_max(&self) -> usize {
+        self.lien.taille_max()
+    }
+
+    async fn envoyer(&mut self, message: &[u8], echeance: Duration) -> Result<(), ErreurTransport> {
+        if !self.vivant.load(Acquire) || !self.publier {
+            return Err(self.refuse());
+        }
+        self.lien.envoyer(message, echeance).await
+    }
+
+    async fn recevoir(&mut self, echeance: Duration) -> Result<Vec<u8>, ErreurTransport> {
+        if !self.vivant.load(Acquire) || !self.abonner {
+            return Err(self.refuse());
+        }
+        let r = self.lien.recevoir(echeance).await;
+        // Le lancement a pu finir pendant l'attente : le message est jeté.
+        if !self.vivant.load(Acquire) {
+            return Err(self.refuse());
+        }
+        r
+    }
+}
+
+/// Ce qu'un fournisseur obtient pour un lien de son `fournit` : ses extrémités, une par consommateur.
+pub struct LiensFournis {
+    table: Table,
+    rx: watch::Receiver<Vec<Case>>,
+    consommateurs: Vec<String>,
+    vivant: Arc<AtomicBool>,
+    compteurs: Arc<Compteurs>,
+    /// Une session par `LiensFournis` ouvert : leur nombre est borné par le budget du fournisseur.
+    _session: Garde,
+}
+
+impl LiensFournis {
+    /// Instances qui consomment ce lien d'après l'assemblage, dans l'ordre des inscriptions.
+    pub fn consommateurs(&self) -> &[String] {
+        &self.consommateurs
+    }
+
+    /// Prochaine extrémité déposée par un consommateur : (instance du consommateur, extrémité).
+    /// `Ok(None)` si rien n'est déposé avant `echeance`. Sûr à l'annulation : abandonné, rien n'est pris.
+    /// Un consommateur relancé dépose une nouvelle extrémité : elle sort ici sous le même nom.
+    /// `BudgetEpuise` : l'extrémité reste en attente. Erreurs comptées, sans événement.
+    pub async fn suivant(
+        &mut self,
+        echeance: Duration,
+    ) -> Result<Option<(String, LienModule)>, ErreurService> {
+        let r = match timeout(echeance, self.prendre()).await {
+            Ok(r) => r.map(Some),
+            Err(_) => Ok(None),
+        };
+        if matches!(r, Err(ErreurService::Fermee)) {
+            self.compteurs.indisponibles.fetch_add(1, Relaxed);
+        }
+        r
+    }
+
+    async fn prendre(&mut self) -> Result<(String, LienModule), ErreurService> {
+        loop {
+            if !self.vivant.load(Acquire) {
+                return Err(ErreurService::Fermee);
+            }
+            // L'erreur n'arrive que si la table disparaît. La `Ref` est lâchée aussitôt.
+            self.rx
+                .wait_for(|v| v.iter().any(|c| c.attente.is_some()))
+                .await
+                .map_err(|_| ErreurService::Fermee)?;
+            // Le lancement a pu finir pendant l'attente : rien n'est pris.
+            if !self.vivant.load(Acquire) {
+                return Err(ErreurService::Fermee);
+            }
+            let (case, genre) = {
+                let t = self.table.borrow();
+                match t.iter().position(|c| c.attente.is_some()) {
+                    Some(i) => (i, t[i].genre),
+                    None => continue,
+                }
+            };
+            // Aucun `.await` d'ici au retour : la réservation et la prise vont ensemble.
+            let c = &self.compteurs;
+            let sessions = c
+                .reserver(Quel::Sessions, 1)
+                .ok_or(ErreurService::BudgetEpuise)?;
+            let file = c
+                .reserver(Quel::FileEntree, en_u64(genre.capacite()))
+                .ok_or(ErreurService::BudgetEpuise)?;
+            let mut prise = None;
+            self.table.send_if_modified(|v| {
+                prise = v
+                    .get_mut(case)
+                    .and_then(|c| c.attente.take().map(|l| (c.consommateur.clone(), l)));
+                false
+            });
+            // Disparue entre-temps : les gardes sont lâchées, on reprend l'attente.
+            let Some((consommateur, lien)) = prise else {
+                continue;
+            };
+            return Ok((
+                consommateur,
+                LienModule {
+                    lien,
+                    _ouverture: None,
+                    _sessions: sessions,
+                    _file: Some(file),
+                    publier: true,
+                    abonner: true,
+                    vivant: self.vivant.clone(),
+                    compteurs: self.compteurs.clone(),
+                    refus: 0,
+                },
+            ));
+        }
+    }
+}
+
+/// Accès à un espace de stockage : un dossier et un mode. Le runtime ne touche jamais au disque.
+/// Rend sa session quand il est lâché.
+pub struct Stockage {
+    dossier: PathBuf,
+    ecriture: bool,
+    vivant: Arc<AtomicBool>,
+    compteurs: Arc<Compteurs>,
+    _sessions: Garde,
+}
+
+impl Stockage {
+    /// Le chemin se rend même quand le lancement est terminé : un chemin ne se reprend pas.
+    pub fn dossier(&self) -> &Path {
+        &self.dossier
+    }
+
+    /// Vrai si le rôle porte `stockage.ecrire`.
+    pub fn ecriture(&self) -> bool {
+        self.ecriture
+    }
+
+    /// Budget `disque_octets` du manifeste ; 0 sans droit d'écrire.
+    pub fn limite_octets(&self) -> u64 {
+        if self.ecriture {
+            self.compteurs.disque_octets.limite
+        } else {
+            0
+        }
+    }
+
+    /// Le module déclare l'espace qu'il occupe. Au-delà de la limite : `BudgetEpuise`, et il ne doit
+    /// plus écrire (MOD-35). `DroitRefuse` sans droit d'écrire ; `Fermee` si le lancement est terminé.
+    /// La déclaration est la parole du module : rien n'empêche un module d'écrire ailleurs ou plus que
+    /// déclaré (ADR-0001 D6, Q-35). Refus comptés, sans événement.
+    pub fn declarer_occupation(&self, octets: u64) -> Result<(), ErreurService> {
+        let c = &self.compteurs;
+        if !self.vivant.load(Acquire) {
+            c.indisponibles.fetch_add(1, Relaxed);
+            return Err(ErreurService::Fermee);
+        }
+        if !self.ecriture {
+            c.refus_droits.fetch_add(1, Relaxed);
+            return Err(ErreurService::DroitRefuse);
+        }
+        c.disque_octets.fixer(octets);
+        if octets > c.disque_octets.limite {
+            c.disque_octets.refuser();
+            return Err(ErreurService::BudgetEpuise);
+        }
+        Ok(())
     }
 }
 
@@ -524,7 +861,7 @@ impl ModuleContext {
             .await
         {
             Ok(a) => Ok(a),
-            Err(e) => Err(self.refuser("can_lire", role, e)),
+            Err(e) => Err(self.refuser("can_lire", Some(role), e)),
         }
     }
 
@@ -594,7 +931,7 @@ impl ModuleContext {
     pub fn can_emettre(&self, role: &str) -> Result<EmetteurModule, ErreurService> {
         match self.ouvrir_emission(role) {
             Ok(e) => Ok(e),
-            Err(e) => Err(self.refuser("can_emettre", role, e)),
+            Err(e) => Err(self.refuser("can_emettre", Some(role), e)),
         }
     }
 
@@ -622,9 +959,221 @@ impl ModuleContext {
         })
     }
 
+    /// Extrémité du consommateur du lien lié au rôle `role` (capacités `flux.publier` et `flux.abonner`,
+    /// MOD-30). Une seule extrémité ouverte par lien et par consommateur : tant que la première vit,
+    /// un second appel rend `BudgetEpuise`. Après `Ferme`, la lâcher puis rappeler `lien`.
+    pub fn lien(&self, role: &str) -> Result<LienModule, ErreurService> {
+        self.ouvrir_lien(role)
+            .map_err(|e| self.refuser("lien", Some(role), e))
+    }
+
+    fn ouvrir_lien(&self, role: &str) -> Result<LienModule, ErreurService> {
+        if !self.vivant.load(Acquire) {
+            return Err(ErreurService::Fermee);
+        }
+        let (ressource, publier, abonner) =
+            self.services
+                .droits_de(role, "flux.publier", "flux.abonner")?;
+        let table = self
+            .services
+            .b2
+            .tables
+            .iter()
+            .find(|(r, _)| r == ressource)
+            .map(|(_, t)| t)
+            .ok_or(ErreurService::NonLie)?;
+        let (case, genre) = {
+            let t = table.borrow();
+            let i = t
+                .iter()
+                .position(|c| c.consommateur == self.instance)
+                .ok_or(ErreurService::NonLie)?;
+            (i, t[i].genre)
+        };
+        let c = &self.services.compteurs;
+        let sessions = c
+            .reserver(Quel::Sessions, 1)
+            .ok_or(ErreurService::BudgetEpuise)?;
+        let file = if abonner {
+            let g = c.reserver(Quel::FileEntree, en_u64(genre.capacite()));
+            Some(g.ok_or(ErreurService::BudgetEpuise)?)
+        } else {
+            None
+        };
+        enum Sortie {
+            Deja,
+            Echec,
+            Prise(Lien),
+        }
+        let mut sortie = Sortie::Deja;
+        let mut ancienne = None;
+        // Le réveil des observateurs (les fournisseurs en attente) peut exécuter un `Waker` de module :
+        // il passe par la garde, la table est déjà à jour quand il panique.
+        gardee(|| {
+            table.send_if_modified(|v| {
+                let Some(cs) = v.get_mut(case) else {
+                    sortie = Sortie::Echec;
+                    return false;
+                };
+                if cs.ouverte {
+                    return false;
+                }
+                let nom = format!("{ressource}/{}", cs.consommateur);
+                let Ok((mien, autre)) = genre.paire(&nom) else {
+                    sortie = Sortie::Echec;
+                    return false;
+                };
+                // L'ancienne extrémité en attente est sortie de la table : elle tombe hors du verrou.
+                ancienne = cs.attente.replace(autre);
+                cs.ouverte = true;
+                sortie = Sortie::Prise(mien);
+                true
+            })
+        });
+        gardee(|| drop(ancienne));
+        let lien = match sortie {
+            Sortie::Prise(l) => l,
+            Sortie::Echec => return Err(ErreurService::NonLie),
+            Sortie::Deja => {
+                c.sessions.refuser();
+                return Err(ErreurService::BudgetEpuise);
+            }
+        };
+        Ok(LienModule {
+            lien,
+            _ouverture: Some(Ouverture {
+                table: table.clone(),
+                case,
+            }),
+            _sessions: sessions,
+            _file: file,
+            publier,
+            abonner,
+            vivant: self.vivant.clone(),
+            compteurs: c.clone(),
+            refus: 0,
+        })
+    }
+
+    /// Les extrémités du fournisseur pour le lien `nom` de son `fournit` (Q-31). Une session par
+    /// `LiensFournis` ouvert (`BudgetEpuise` au-delà) ; `suivant` réserve ensuite à chaque extrémité sortie. Ni le nom demandé ni rien du manifeste d'un
+    /// autre module n'est comparé ou copié dans un refus.
+    pub fn lien_fourni(&self, nom: &str) -> Result<LiensFournis, ErreurService> {
+        self.ouvrir_lien_fourni(nom)
+            .map_err(|e| self.refuser("lien_fourni", None, e))
+    }
+
+    fn ouvrir_lien_fourni(&self, nom: &str) -> Result<LiensFournis, ErreurService> {
+        if !self.vivant.load(Acquire) {
+            return Err(ErreurService::Fermee);
+        }
+        if !self.services.b2.fournit.contains(&nom) {
+            return Err(ErreurService::DroitRefuse);
+        }
+        let session = self
+            .services
+            .compteurs
+            .reserver(Quel::Sessions, 1)
+            .ok_or(ErreurService::BudgetEpuise)?;
+        let ressource = format!("{}.{nom}", self.instance);
+        // Un lien que personne ne consomme n'a pas de table : une table vide, où rien ne sera déposé.
+        let table = self
+            .services
+            .b2
+            .tables
+            .iter()
+            .find(|(r, _)| *r == ressource)
+            .map_or_else(
+                || Arc::new(watch::channel(Vec::new()).0),
+                |(_, t)| t.clone(),
+            );
+        let consommateurs = table
+            .borrow()
+            .iter()
+            .map(|c| c.consommateur.clone())
+            .collect();
+        Ok(LiensFournis {
+            rx: table.subscribe(),
+            table,
+            consommateurs,
+            vivant: self.vivant.clone(),
+            compteurs: self.services.compteurs.clone(),
+            _session: session,
+        })
+    }
+
+    /// Le dossier de l'espace lié au rôle `role` (capacités `stockage.lire` et `stockage.ecrire`) et son
+    /// mode. Une session par poignée. Le runtime ne crée, ne lit et ne mesure rien sur le disque.
+    pub fn stockage(&self, role: &str) -> Result<Stockage, ErreurService> {
+        self.ouvrir_stockage(role)
+            .map_err(|e| self.refuser("stockage", Some(role), e))
+    }
+
+    fn ouvrir_stockage(&self, role: &str) -> Result<Stockage, ErreurService> {
+        if !self.vivant.load(Acquire) {
+            return Err(ErreurService::Fermee);
+        }
+        let (ressource, ecriture, _) =
+            self.services
+                .droits_de(role, "stockage.ecrire", "stockage.lire")?;
+        let dossier = self
+            .services
+            .b2
+            .espaces
+            .iter()
+            .find(|e| e.nom == ressource)
+            .map(|e| e.dossier.clone())
+            .ok_or(ErreurService::NonLie)?;
+        let sessions = self
+            .services
+            .compteurs
+            .reserver(Quel::Sessions, 1)
+            .ok_or(ErreurService::BudgetEpuise)?;
+        Ok(Stockage {
+            dossier,
+            ecriture,
+            vivant: self.vivant.clone(),
+            compteurs: self.services.compteurs.clone(),
+            _sessions: sessions,
+        })
+    }
+
+    /// La valeur de la clé pour cette instance, et pour elle seule. `Ok(None)` : la clé n'existe pas.
+    /// Exige un besoin `config.lire` au manifeste. Ni clé ni valeur dans un refus.
+    pub fn config(&self, cle: &str) -> Result<Option<&str>, ErreurService> {
+        self.lire_config(cle)
+            .map_err(|e| self.refuser("config", None, e))
+    }
+
+    fn lire_config(&self, cle: &str) -> Result<Option<&str>, ErreurService> {
+        if !self.vivant.load(Acquire) {
+            return Err(ErreurService::Fermee);
+        }
+        if !self
+            .services
+            .besoins
+            .iter()
+            .any(|b| b.capacite == "config.lire")
+        {
+            return Err(ErreurService::DroitRefuse);
+        }
+        Ok(self
+            .services
+            .b2
+            .config
+            .iter()
+            .find(|(k, _)| k == cle)
+            .map(|(_, v)| v.as_str()))
+    }
+
     /// Point unique de refus : compteur, événement, et une ligne au premier refus du contexte.
-    /// Le texte `role` du module sert à une comparaison et n'est jamais copié.
-    fn refuser(&self, service: &'static str, role: &str, erreur: ErreurService) -> ErreurService {
+    /// Le texte `role` du module sert à une comparaison et n'est jamais copié ; `None` : aucune comparaison.
+    fn refuser(
+        &self,
+        service: &'static str,
+        role: Option<&str>,
+        erreur: ErreurService,
+    ) -> ErreurService {
         let c = &self.services.compteurs;
         match erreur {
             ErreurService::DroitRefuse | ErreurService::NonLie => {
@@ -638,12 +1187,13 @@ impl ModuleContext {
         }
         let evenement = EvenementRefus {
             service,
-            role: self
-                .services
-                .besoins
-                .iter()
-                .find(|b| b.role == role)
-                .map(|b| b.role),
+            role: role.and_then(|r| {
+                self.services
+                    .besoins
+                    .iter()
+                    .find(|b| b.role == r)
+                    .map(|b| b.role)
+            }),
             erreur,
             quand: Instant::now(),
         };
@@ -670,8 +1220,9 @@ mod tests {
     use super::*;
     use crate::superviseur::{superviser_avec, Reglages};
     use crate::{
-        point_entree, superviser, Bilan, ConfigBus, Horloge, Inscription, Liaison, ModuleALancer,
-        NoeudVirtuel, Orchestre, PointEntree, ReglagesVirtuels, ReseauVirtuel, Ressources, API,
+        point_entree, superviser, Bilan, ConfigBus, Espace, GenreLien, Horloge, Inscription,
+        Liaison, LienAssemble, ModuleALancer, NoeudVirtuel, Orchestre, PointEntree, ReglagesLien,
+        ReglagesLienVirtuel, ReglagesVirtuels, ReseauVirtuel, Ressources, API,
     };
     use fluxrust_core::{CanDriver, DriverError, Manifeste, Sens, TrameBus, Version};
     use std::sync::atomic::AtomicUsize;
@@ -1368,6 +1919,7 @@ mod tests {
                 liaisons,
             },
             entree,
+            config: vec![],
         }
     }
 
@@ -1408,6 +1960,7 @@ mod tests {
             Ressources {
                 fabric: Some(f.clone()),
                 espaces: vec![],
+                liens: vec![],
             },
             vec![
                 a_lancer("a", m, lie("entree", "a"), entree(tx_a, 2, 3)),
@@ -1444,6 +1997,7 @@ mod tests {
             Ressources {
                 fabric: Some(f.clone()),
                 espaces: vec![],
+                liens: vec![],
             },
             vec![a_lancer("i", m, lie("entree", "a"), entree)],
         )
@@ -1913,5 +2467,962 @@ mod tests {
             .await;
         assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
         drop((a, gardes));
+    }
+
+    // ---- D-05b2 : liens, stockage, configuration ----
+
+    use std::future::Future;
+    use std::task::{Context, Wake, Waker};
+    use tokio::sync::Notify;
+
+    const PUB_ABO: &[Besoin] = &[
+        Besoin {
+            capacite: "flux.publier",
+            role: "lien",
+        },
+        Besoin {
+            capacite: "flux.abonner",
+            role: "lien",
+        },
+    ];
+    const ABO: &[Besoin] = &[Besoin {
+        capacite: "flux.abonner",
+        role: "lien",
+    }];
+    const PUB: &[Besoin] = &[Besoin {
+        capacite: "flux.publier",
+        role: "lien",
+    }];
+    const ECRIRE: &[Besoin] = &[Besoin {
+        capacite: "stockage.ecrire",
+        role: "disque",
+    }];
+    const LIRE: &[Besoin] = &[Besoin {
+        capacite: "stockage.lire",
+        role: "disque",
+    }];
+    const CONFIG: &[Besoin] = &[Besoin {
+        capacite: "config.lire",
+        role: "cfg",
+    }];
+
+    fn memoire(capacite: usize) -> GenreLien {
+        GenreLien::Memoire(ReglagesLien {
+            taille_max: 4,
+            capacite,
+        })
+    }
+
+    fn manifeste_f(
+        id: &'static str,
+        besoins: &'static [Besoin],
+        fournit: &'static [&'static str],
+        b: Budgets,
+    ) -> &'static Manifeste {
+        Box::leak(Box::new(Manifeste {
+            fournit,
+            ..*manifeste(id, besoins, b)
+        }))
+    }
+
+    /// Ce que le test garde d'un module d'essai : ses contextes (un par lancement) et de quoi le faire échouer.
+    struct Poste {
+        ctx: mpsc::UnboundedReceiver<ModuleContext>,
+        fin: Arc<Notify>,
+    }
+
+    impl Poste {
+        async fn contexte(&mut self) -> ModuleContext {
+            timeout(10 * SEC, self.ctx.recv()).await.unwrap().unwrap()
+        }
+
+        /// Le lancement en cours échoue (relançable) : son témoin s'éteint, le suivant sort un contexte.
+        fn echoue(&self) {
+            self.fin.notify_one();
+        }
+    }
+
+    /// Module d'essai : se déclare prêt, envoie son contexte au test, puis attend `echoue` ou l'arrêt.
+    fn poste(
+        instance: &str,
+        m: &'static Manifeste,
+        liaisons: Vec<Liaison>,
+        config: Vec<(String, String)>,
+    ) -> (ModuleALancer, Poste) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let fin = Arc::new(Notify::new());
+        let f = fin.clone();
+        let entree = point_entree(move |ctx| {
+            let (tx, f) = (tx.clone(), f.clone());
+            async move {
+                ctx.pret();
+                tx.send(ctx).ok();
+                f.notified().await;
+                Err(ErreurModule::Transitoire("fin d'essai".to_string()))
+            }
+        });
+        let mut module = a_lancer(instance, m, liaisons, entree);
+        module.config = config;
+        (module, Poste { ctx: rx, fin })
+    }
+
+    fn lien_p() -> Vec<Liaison> {
+        lie("lien", "p.canal")
+    }
+
+    fn lien_assemble(genre: GenreLien) -> LienAssemble {
+        LienAssemble {
+            ressource: "p.canal".to_string(),
+            genre,
+        }
+    }
+
+    /// Un fournisseur `p` du lien `canal` (besoins `bp`) et des consommateurs `(instance, besoins)`.
+    async fn banc_liens(
+        genre: GenreLien,
+        bp: &'static [Besoin],
+        consommateurs: &[(&str, &'static [Besoin])],
+        bf: Budgets,
+        bc: Budgets,
+    ) -> (Orchestre, Poste, Vec<Poste>) {
+        let (m, p) = poste("p", manifeste_f("mp", bp, &["canal"], bf), vec![], vec![]);
+        let mut modules = vec![m];
+        let mut postes = Vec::new();
+        for (i, (nom, besoins)) in consommateurs.iter().enumerate() {
+            let id: &'static str = Box::leak(format!("mc{i}").into_boxed_str());
+            let (m, c) = poste(nom, manifeste_f(id, besoins, &[], bc), lien_p(), vec![]);
+            modules.push(m);
+            postes.push(c);
+        }
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: None,
+                espaces: vec![],
+                liens: vec![lien_assemble(genre)],
+            },
+            modules,
+        )
+        .unwrap();
+        (o, p, postes)
+    }
+
+    /// Un seul consommateur `c` de `p.canal` et son fournisseur : leurs deux contextes.
+    async fn duo(
+        genre: GenreLien,
+        besoins: &'static [Besoin],
+        bf: Budgets,
+        bc: Budgets,
+    ) -> (Orchestre, Poste, Poste, ModuleContext, ModuleContext) {
+        let (o, mut p, mut cs) = banc_liens(genre, &[], &[("c", besoins)], bf, bc).await;
+        let mut c = cs.remove(0);
+        let (cp, cc) = (p.contexte().await, c.contexte().await);
+        (o, p, c, cp, cc)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_relie_consommateur_et_fournisseur() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(memoire(2), PUB_ABO, b, b).await;
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        assert_eq!(fourni.consommateurs(), ["c".to_string()]);
+        let mut c = cc.lien("lien").unwrap();
+        let (nom, mut f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(nom, "c");
+        c.envoyer(b"ab", SEC).await.unwrap();
+        assert_eq!(f.recevoir(SEC).await.unwrap(), b"ab");
+        f.envoyer(b"cd", SEC).await.unwrap();
+        assert_eq!(c.recevoir(SEC).await.unwrap(), b"cd");
+        drop((c, f));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_sans_droit_est_refuse() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, _cp, cc) = duo(memoire(2), PUB_ABO, b, b).await;
+        assert_eq!(cc.lien("absent").err(), Some(ErreurService::DroitRefuse));
+        assert_eq!(cc.compteurs().refus_droits, 1);
+        let ev = o.suivi("c").unwrap().refus();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (ev[0].service, ev[0].role, ev[0].erreur),
+            ("lien", None, ErreurService::DroitRefuse)
+        );
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_fourni_non_declare_est_refuse() {
+        let b = budgets(8, 2, 2);
+        // `secret` est un rôle déclaré au manifeste du fournisseur : le demander comme lien fourni échoue.
+        let secret: &'static [Besoin] = &[Besoin {
+            capacite: "config.lire",
+            role: "secret",
+        }];
+        let (o, mut p, _cs) = banc_liens(memoire(2), secret, &[], b, b).await;
+        let cp = p.contexte().await;
+        assert_eq!(
+            cp.lien_fourni("secret").err(),
+            Some(ErreurService::DroitRefuse)
+        );
+        assert_eq!(
+            cp.lien_fourni("autre").err(),
+            Some(ErreurService::DroitRefuse)
+        );
+        assert_eq!(cp.compteurs().refus_droits, 2);
+        let ev = o.suivi("p").unwrap().refus();
+        assert_eq!(ev.len(), 2);
+        for e in &ev {
+            assert_eq!(
+                (e.service, e.role, e.erreur),
+                ("lien_fourni", None, ErreurService::DroitRefuse)
+            );
+        }
+        assert!(cp.lien_fourni("canal").is_ok());
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_abonner_seul_refuse_envoyer() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(memoire(2), ABO, b, b).await;
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let mut c = cc.lien("lien").unwrap();
+        let (_, mut f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        assert!(matches!(
+            c.envoyer(b"x", SEC).await,
+            Err(ErreurTransport::Refus)
+        ));
+        assert_eq!(c.compteurs().refus, 1);
+        assert_eq!(cc.compteurs().refus_droits, 1);
+        // Le fournisseur ne reçoit rien ; il peut envoyer, et le consommateur reçoit.
+        assert!(matches!(
+            f.recevoir(10 * MS).await,
+            Err(ErreurTransport::Echeance)
+        ));
+        f.envoyer(b"y", SEC).await.unwrap();
+        assert_eq!(c.recevoir(SEC).await.unwrap(), b"y");
+        drop((c, f));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_publier_seul_refuse_recevoir() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(memoire(2), PUB, b, b).await;
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let mut c = cc.lien("lien").unwrap();
+        let (_, mut f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        // Pas de droit de lire : aucune part de `file_entree` n'est prise.
+        assert_eq!(cc.compteurs().file_entree.courant, 0);
+        f.envoyer(b"y", SEC).await.unwrap();
+        assert!(matches!(c.recevoir(SEC).await, Err(ErreurTransport::Refus)));
+        assert_eq!((c.compteurs().refus, cc.compteurs().refus_droits), (1, 1));
+        // Le message est resté en file : rien n'a été retiré. Le sens d'envoi marche.
+        c.envoyer(b"x", SEC).await.unwrap();
+        assert_eq!(f.recevoir(SEC).await.unwrap(), b"x");
+        drop((c, f));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deux_consommateurs_ont_chacun_leur_paire() {
+        let (o, mut p, mut cs) = banc_liens(
+            memoire(2),
+            &[],
+            &[("c1", PUB_ABO), ("c2", PUB_ABO)],
+            budgets(8, 4, 2),
+            budgets(8, 2, 2),
+        )
+        .await;
+        let cp = p.contexte().await;
+        let (cc1, cc2) = (cs[0].contexte().await, cs[1].contexte().await);
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        assert_eq!(fourni.consommateurs(), ["c1".to_string(), "c2".to_string()]);
+        let (mut l1, mut l2) = (cc1.lien("lien").unwrap(), cc2.lien("lien").unwrap());
+        let (n1, mut f1) = fourni.suivant(SEC).await.unwrap().unwrap();
+        let (n2, mut f2) = fourni.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!((n1.as_str(), n2.as_str()), ("c1", "c2"));
+        // Un message envoyé à C1 n'arrive pas chez C2.
+        f1.envoyer(b"x", SEC).await.unwrap();
+        assert!(matches!(
+            l2.recevoir(10 * MS).await,
+            Err(ErreurTransport::Echeance)
+        ));
+        assert_eq!(l1.recevoir(SEC).await.unwrap(), b"x");
+        // File de C1 pleine : C2 passe encore.
+        f1.envoyer(b"a", SEC).await.unwrap();
+        f1.envoyer(b"b", SEC).await.unwrap();
+        assert!(matches!(
+            f1.envoyer(b"c", 10 * MS).await,
+            Err(ErreurTransport::Echeance)
+        ));
+        f2.envoyer(b"z", 10 * MS).await.unwrap();
+        assert_eq!(l2.recevoir(SEC).await.unwrap(), b"z");
+        drop((l1, l2, f1, f2));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_lien_ouvert_est_refuse() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, _cp, cc) = duo(memoire(2), PUB_ABO, b, b).await;
+        let mut premier = cc.lien("lien").unwrap();
+        assert_eq!(cc.lien("lien").err(), Some(ErreurService::BudgetEpuise));
+        assert_eq!(cc.compteurs().sessions.refus, 1);
+        // Le premier marche ; une fois lâché, un nouvel appel réussit.
+        premier.envoyer(b"x", SEC).await.unwrap();
+        drop(premier);
+        let _second = cc.lien("lien").unwrap();
+        assert_eq!(cc.compteurs().sessions.courant, 1);
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relance_du_consommateur_donne_une_nouvelle_paire() {
+        let (b, bf) = (budgets(8, 2, 2), budgets(8, 3, 2));
+        let (o, mut p, mut cs) = banc_liens(memoire(2), &[], &[("c", PUB_ABO)], bf, b).await;
+        let (cp, cc1) = (p.contexte().await, cs[0].contexte().await);
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let c1 = cc1.lien("lien").unwrap();
+        let (_, mut f1) = fourni.suivant(SEC).await.unwrap().unwrap();
+        // Les poignées du premier lancement tombent avec lui.
+        drop((c1, cc1));
+        cs[0].echoue();
+        let cc2 = cs[0].contexte().await;
+        assert!(matches!(
+            f1.envoyer(b"x", SEC).await,
+            Err(ErreurTransport::Ferme)
+        ));
+        assert!(matches!(
+            f1.recevoir(SEC).await,
+            Err(ErreurTransport::Ferme)
+        ));
+        let mut c2 = cc2.lien("lien").unwrap();
+        let (nom, mut f2) = fourni.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(nom, "c");
+        c2.envoyer(b"hi", SEC).await.unwrap();
+        assert_eq!(f2.recevoir(SEC).await.unwrap(), b"hi");
+        drop((c2, f1, f2));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relance_du_fournisseur_ferme_puis_retablit() {
+        let (b, bf) = (budgets(8, 2, 2), budgets(8, 3, 2));
+        let (o, mut p, mut cs) = banc_liens(memoire(2), &[], &[("c", PUB_ABO)], bf, b).await;
+        let (cp1, cc) = (p.contexte().await, cs[0].contexte().await);
+        let mut fourni = cp1.lien_fourni("canal").unwrap();
+        let mut c = cc.lien("lien").unwrap();
+        let (_, f1) = fourni.suivant(SEC).await.unwrap().unwrap();
+        // L'extrémité du fournisseur tombe avec son lancement : le consommateur lit `Ferme`.
+        drop(f1);
+        assert!(matches!(c.recevoir(SEC).await, Err(ErreurTransport::Ferme)));
+        assert!(matches!(
+            c.envoyer(b"x", SEC).await,
+            Err(ErreurTransport::Ferme)
+        ));
+        // Il la lâche et rappelle `lien` pendant que le fournisseur est relancé. L'ancien `LiensFournis`,
+        // celui du lancement fini, était en attente : il ne prend rien (le nouveau fournisseur l'aura).
+        drop(c);
+        let (r, (cp2, c2)) = tokio::join!(fourni.suivant(10 * SEC), async {
+            p.echoue();
+            let cp2 = p.contexte().await;
+            (cp2, cc.lien("lien").unwrap())
+        });
+        assert_eq!(r.err(), Some(ErreurService::Fermee));
+        assert_eq!(cp1.compteurs().indisponibles, 1);
+        let mut fourni2 = cp2.lien_fourni("canal").unwrap();
+        let (nom, mut f2) = fourni2.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(nom, "c");
+        let mut c2 = c2;
+        c2.envoyer(b"hi", SEC).await.unwrap();
+        assert_eq!(f2.recevoir(SEC).await.unwrap(), b"hi");
+        drop((c2, f2));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn extremite_en_attente_n_est_pas_perdue_si_le_budget_manque() {
+        // Le fournisseur n'a qu'une session.
+        let (o, mut p, mut cs) = banc_liens(
+            memoire(2),
+            &[],
+            &[("c1", PUB_ABO), ("c2", PUB_ABO)],
+            budgets(8, 2, 2),
+            budgets(8, 2, 2),
+        )
+        .await;
+        let cp = p.contexte().await;
+        let (cc1, cc2) = (cs[0].contexte().await, cs[1].contexte().await);
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let (_l1, _l2) = (cc1.lien("lien").unwrap(), cc2.lien("lien").unwrap());
+        let (n1, f1) = fourni.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(n1, "c1");
+        assert_eq!(
+            fourni.suivant(SEC).await.err(),
+            Some(ErreurService::BudgetEpuise)
+        );
+        assert_eq!(cp.compteurs().sessions.refus, 1);
+        drop(f1);
+        let (n2, _f2) = fourni.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(n2, "c2");
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn suivant_rend_none_a_l_echeance() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(memoire(2), PUB_ABO, b, b).await;
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let debut = Instant::now();
+        assert!(fourni.suivant(50 * MS).await.unwrap().is_none());
+        assert_eq!(debut.elapsed(), 50 * MS);
+        assert_eq!(cp.compteurs().sessions.courant, 1);
+        // Abandonné par `select!` : rien n'est pris, l'extrémité déposée ensuite sort une seule fois.
+        tokio::select! {
+            _ = fourni.suivant(SEC) => unreachable!(),
+            _ = sleep(10 * MS) => {}
+        }
+        let _c = cc.lien("lien").unwrap();
+        let (nom, _f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(nom, "c");
+        assert!(fourni.suivant(10 * MS).await.unwrap().is_none());
+        assert_eq!(cp.compteurs().sessions.courant, 2);
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_d_un_lancement_fini_rend_refus() {
+        let b = budgets(8, 2, 2);
+        let (o, mut p, mut cs) = banc_liens(memoire(2), &[], &[("c", PUB_ABO)], b, b).await;
+        let (cp, cc1) = (p.contexte().await, cs[0].contexte().await);
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let mut c1 = cc1.lien("lien").unwrap();
+        let (_, mut f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        // `recevoir` en cours quand le lancement finit : le message arrivé ensuite est jeté.
+        let (r, cc2) = tokio::join!(c1.recevoir(10 * SEC), async {
+            cs[0].echoue();
+            let cc2 = cs[0].contexte().await;
+            f.envoyer(b"m", SEC).await.unwrap();
+            cc2
+        });
+        assert!(matches!(r, Err(ErreurTransport::Refus)));
+        assert!(matches!(
+            c1.envoyer(b"x", SEC).await,
+            Err(ErreurTransport::Refus)
+        ));
+        assert!(matches!(
+            c1.recevoir(SEC).await,
+            Err(ErreurTransport::Refus)
+        ));
+        assert_eq!(c1.compteurs().refus, 3);
+        // La case reste ouverte tant que l'ancienne poignée vit : le lancement suivant ne pénalise que lui.
+        assert_eq!(cc2.lien("lien").err(), Some(ErreurService::BudgetEpuise));
+        drop(c1);
+        assert!(cc2.lien("lien").is_ok());
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn budget_des_liens_compte_sessions_et_file() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(memoire(3), PUB_ABO, b, b).await;
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let c = cc.lien("lien").unwrap();
+        let k = |x: CompteursModule| (x.sessions.courant, x.file_entree.courant);
+        assert_eq!(k(cc.compteurs()), (1, 3));
+        // Le `LiensFournis` prend une session ; la file et la seconde session viennent avec `suivant`.
+        assert_eq!(k(cp.compteurs()), (1, 0));
+        let (_, f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(k(cp.compteurs()), (2, 3));
+        drop(c);
+        assert_eq!(k(cc.compteurs()), (0, 0));
+        drop(f);
+        assert_eq!(k(cp.compteurs()), (1, 0));
+        assert_eq!(cc.compteurs().sessions.maximum, 1);
+        o.arreter().await;
+    }
+
+    /// Même scénario sur un lien ; rend ce que le module a vu.
+    async fn scenario_lien(genre: GenreLien) -> Vec<String> {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(genre, PUB_ABO, b, b).await;
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let mut c = cc.lien("lien").unwrap();
+        let (nom, mut f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        let mut vu = vec![nom];
+        vu.push(format!("{:?}", c.envoyer(b"ab", SEC).await));
+        vu.push(format!("{:?}", f.recevoir(SEC).await));
+        vu.push(format!("{:?}", f.envoyer(b"cd", SEC).await));
+        vu.push(format!("{:?}", c.recevoir(SEC).await));
+        vu.push(format!("{:?}", c.envoyer(b"trop gros", SEC).await));
+        vu.push(format!("{:?}", c.recevoir(10 * MS).await));
+        vu.push(format!("{:?}", c.compteurs()));
+        drop((c, f));
+        o.arreter().await;
+        vu
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_virtuel_remplace_le_lien_memoire_sans_changer_le_module() {
+        let virtuel = GenreLien::Virtuel {
+            graine: 7,
+            reglages: ReglagesLienVirtuel {
+                lien: ReglagesLien {
+                    taille_max: 4,
+                    capacite: 2,
+                },
+                latence: Duration::ZERO,
+                perte_pm: 0,
+            },
+        };
+        let en_memoire = scenario_lien(memoire(2)).await;
+        assert_eq!(en_memoire[0], "c");
+        assert_eq!(en_memoire, scenario_lien(virtuel).await);
+    }
+
+    /// Un module seul, avec ses besoins, ses liaisons, sa configuration et ses espaces.
+    async fn un_module(
+        besoins: &'static [Besoin],
+        liaisons: Vec<Liaison>,
+        b: Budgets,
+        config: Vec<(String, String)>,
+    ) -> (Orchestre, ModuleContext) {
+        let (m, mut p) = poste("i", manifeste("m", besoins, b), liaisons, config);
+        let espaces = vec![Espace {
+            nom: "data".to_string(),
+            dossier: PathBuf::from("/fictif/data"),
+        }];
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: None,
+                espaces,
+                liens: vec![],
+            },
+            vec![m],
+        )
+        .unwrap();
+        let ctx = p.contexte().await;
+        (o, ctx)
+    }
+
+    fn avec_disque(octets: u64) -> Budgets {
+        Budgets {
+            disque_octets: octets,
+            ..budgets(8, 2, 2)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stockage_rend_le_dossier_de_l_espace_lie() {
+        let (o, ctx) = un_module(ECRIRE, lie("disque", "data"), avec_disque(100), vec![]).await;
+        let s = ctx.stockage("disque").unwrap();
+        assert_eq!(s.dossier(), Path::new("/fictif/data"));
+        assert!(s.ecriture());
+        assert_eq!(s.limite_octets(), 100);
+        assert_eq!(ctx.compteurs().sessions.courant, 1);
+        drop(s);
+        assert_eq!(ctx.compteurs().sessions.courant, 0);
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stockage_sans_droit_est_refuse() {
+        let (o, ctx) = un_module(ECRIRE, lie("disque", "data"), avec_disque(100), vec![]).await;
+        assert_eq!(
+            ctx.stockage("autre").err(),
+            Some(ErreurService::DroitRefuse)
+        );
+        assert_eq!(ctx.compteurs().refus_droits, 1);
+        let ev = o.suivi("i").unwrap().refus();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (ev[0].service, ev[0].role, ev[0].erreur),
+            ("stockage", None, ErreurService::DroitRefuse)
+        );
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stockage_lire_n_autorise_pas_l_ecriture() {
+        let (o, ctx) = un_module(LIRE, lie("disque", "data"), avec_disque(100), vec![]).await;
+        let s = ctx.stockage("disque").unwrap();
+        assert!(!s.ecriture());
+        assert_eq!(s.limite_octets(), 0);
+        assert_eq!(s.declarer_occupation(1), Err(ErreurService::DroitRefuse));
+        assert_eq!(ctx.compteurs().refus_droits, 1);
+        assert_eq!(ctx.compteurs().disque_octets.courant, 0);
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn occupation_au_dela_du_budget_est_refusee() {
+        let (o, ctx) = un_module(ECRIRE, lie("disque", "data"), avec_disque(100), vec![]).await;
+        let s = ctx.stockage("disque").unwrap();
+        let d = || ctx.compteurs().disque_octets;
+        assert_eq!(s.declarer_occupation(40), Ok(()));
+        assert_eq!((d().courant, d().maximum, d().refus), (40, 40, 0));
+        assert_eq!(s.declarer_occupation(100), Ok(()));
+        assert_eq!(s.declarer_occupation(10), Ok(()));
+        assert_eq!((d().courant, d().maximum), (10, 100));
+        assert_eq!(s.declarer_occupation(101), Err(ErreurService::BudgetEpuise));
+        assert_eq!((d().maximum, d().refus), (101, 1));
+        // Lâcher le stockage rend la session, pas la valeur déclarée (les fichiers restent).
+        drop(s);
+        assert_eq!(ctx.compteurs().sessions.courant, 0);
+        assert_eq!(d().courant, 101);
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn config_rend_la_valeur_de_l_instance() {
+        let config = vec![("k".to_string(), "v".to_string())];
+        let (o, ctx) = un_module(CONFIG, vec![], budgets(8, 2, 2), config).await;
+        assert_eq!(ctx.config("k"), Ok(Some("v")));
+        assert_eq!(ctx.config("absente"), Ok(None));
+        assert_eq!(ctx.compteurs().refus_droits, 0);
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn config_sans_droit_est_refusee_sans_fuite() {
+        // Le manifeste n'a pas `config.lire` ; `disque` est un de ses rôles, et aussi une clé.
+        let config = vec![("disque".to_string(), "secret-valeur".to_string())];
+        let (o, ctx) = un_module(LIRE, lie("disque", "data"), avec_disque(100), config).await;
+        assert_eq!(ctx.config("disque"), Err(ErreurService::DroitRefuse));
+        let ev = o.suivi("i").unwrap().refus();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (ev[0].service, ev[0].role, ev[0].erreur),
+            ("config", None, ErreurService::DroitRefuse)
+        );
+        let texte = format!(
+            "{ev:?} {}",
+            ligne_refus("i", "config", ErreurService::DroitRefuse)
+        );
+        assert!(!texte.contains("secret-valeur") && !texte.contains("disque"));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn config_d_une_autre_instance_est_invisible() {
+        let m = manifeste("m", CONFIG, budgets(8, 2, 2));
+        let cfg = |v: &str| vec![("k".to_string(), v.to_string())];
+        let (a, mut pa) = poste("a", m, vec![], cfg("va"));
+        let (b, mut pb) = poste("b", m, vec![], cfg("vb"));
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: None,
+                espaces: vec![],
+                liens: vec![],
+            },
+            vec![a, b],
+        )
+        .unwrap();
+        let (ca, cb) = (pa.contexte().await, pb.contexte().await);
+        assert_eq!(ca.config("k"), Ok(Some("va")));
+        assert_eq!(cb.config("k"), Ok(Some("vb")));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fournisseur_ne_prend_que_les_extremites_de_son_lien() {
+        let b = budgets(8, 2, 2);
+        let (m1, mut p1) = poste("p1", manifeste_f("mp1", &[], &["canal"], b), vec![], vec![]);
+        let (m2, mut p2) = poste("p2", manifeste_f("mp2", &[], &["canal"], b), vec![], vec![]);
+        let mc = manifeste_f("mc", PUB_ABO, &[], b);
+        let (c1, mut pc1) = poste("c1", mc, lie("lien", "p1.canal"), vec![]);
+        let (c2, mut pc2) = poste("c2", mc, lie("lien", "p2.canal"), vec![]);
+        let liens = ["p1.canal", "p2.canal"]
+            .map(|r| LienAssemble {
+                ressource: r.to_string(),
+                genre: memoire(2),
+            })
+            .to_vec();
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: None,
+                espaces: vec![],
+                liens,
+            },
+            vec![m1, m2, c1, c2],
+        )
+        .unwrap();
+        let (cp1, cp2) = (p1.contexte().await, p2.contexte().await);
+        let (cc1, cc2) = (pc1.contexte().await, pc2.contexte().await);
+        // L'extrémité de `p1.canal` attend en tête de table : `p2` ne la voit pas et ne la prend pas.
+        let mut l1 = cc1.lien("lien").unwrap();
+        let mut f2 = cp2.lien_fourni("canal").unwrap();
+        assert_eq!(f2.consommateurs(), ["c2".to_string()]);
+        assert!(f2.suivant(10 * MS).await.unwrap().is_none());
+        let mut l2 = cc2.lien("lien").unwrap();
+        let (nom, mut e2) = f2.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(nom, "c2");
+        l2.envoyer(b"2", SEC).await.unwrap();
+        assert_eq!(e2.recevoir(SEC).await.unwrap(), b"2");
+        // Celle de `p1.canal` est toujours là pour `p1`.
+        let mut f1 = cp1.lien_fourni("canal").unwrap();
+        let (nom, mut e1) = f1.suivant(SEC).await.unwrap().unwrap();
+        assert_eq!(nom, "c1");
+        l1.envoyer(b"1", SEC).await.unwrap();
+        assert_eq!(e1.recevoir(SEC).await.unwrap(), b"1");
+        drop((l1, l2, e1, e2));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lacher_un_lien_ne_reveille_personne() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(memoire(2), PUB_ABO, b, b).await;
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let c = cc.lien("lien").unwrap();
+        let (_, f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        // Le fournisseur attend la suite avec un réveil qui panique. Lâcher l'extrémité du consommateur
+        // rouvre la case sans réveiller personne : un `Drop` n'est pas gardé.
+        let mut attente = Box::pin(fourni.suivant(SEC));
+        let w = Waker::from(Arc::new(Piege));
+        assert!(attente
+            .as_mut()
+            .poll(&mut Context::from_waker(&w))
+            .is_pending());
+        drop(c);
+        drop((attente, f));
+        assert!(cc.lien("lien").is_ok());
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn extremite_en_attente_abandonnee_est_remplacee() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(memoire(2), PUB_ABO, b, b).await;
+        // Ouverte puis lâchée sans que le fournisseur l'ait prise : la suivante la remplace.
+        drop(cc.lien("lien").unwrap());
+        let mut c = cc.lien("lien").unwrap();
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        let (_, mut f) = fourni.suivant(SEC).await.unwrap().unwrap();
+        c.envoyer(b"x", SEC).await.unwrap();
+        assert_eq!(f.recevoir(SEC).await.unwrap(), b"x");
+        assert!(fourni.suivant(10 * MS).await.unwrap().is_none());
+        drop((c, f));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn services_de_b2_d_un_lancement_fini_rendent_fermee() {
+        let b = budgets(8, 2, 2);
+        let (o, _p, _c, cp, cc) = duo(memoire(2), PUB_ABO, b, b).await;
+        let mut fourni = cp.lien_fourni("canal").unwrap();
+        o.arreter().await;
+        assert_eq!(cc.lien("lien").err(), Some(ErreurService::Fermee));
+        assert_eq!(cp.lien_fourni("canal").err(), Some(ErreurService::Fermee));
+        assert_eq!(
+            fourni.suivant(10 * MS).await.err(),
+            Some(ErreurService::Fermee)
+        );
+        assert_eq!(cc.compteurs().indisponibles, 1);
+        assert_eq!(cp.compteurs().indisponibles, 2);
+
+        const DISQUE_CFG: &[Besoin] = &[
+            Besoin {
+                capacite: "stockage.ecrire",
+                role: "disque",
+            },
+            Besoin {
+                capacite: "config.lire",
+                role: "cfg",
+            },
+        ];
+        let (o, ctx) = un_module(DISQUE_CFG, lie("disque", "data"), avec_disque(100), vec![]).await;
+        let s = ctx.stockage("disque").unwrap();
+        o.arreter().await;
+        assert_eq!(s.declarer_occupation(1), Err(ErreurService::Fermee));
+        assert_eq!(ctx.stockage("disque").err(), Some(ErreurService::Fermee));
+        assert_eq!(ctx.config("k"), Err(ErreurService::Fermee));
+        assert_eq!(ctx.compteurs().indisponibles, 3);
+        assert_eq!(ctx.compteurs().disque_octets.courant, 0);
+        // Le chemin reste lisible : un chemin ne se reprend pas.
+        assert_eq!(s.dossier(), Path::new("/fictif/data"));
+    }
+
+    /// Réveil qui compte ses appels.
+    struct Compte(AtomicUsize);
+
+    impl Wake for Compte {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// H fournit `h` (personne ne le consomme), V fournit `v`, C consomme `v.v` : H sans rapport avec (V, C).
+    async fn trio() -> (Orchestre, ModuleContext, ModuleContext, ModuleContext) {
+        let b = budgets(8, 2, 2);
+        let (mh, mut ph) = poste("h", manifeste_f("mh", &[], &["h"], b), vec![], vec![]);
+        let (mv, mut pv) = poste("v", manifeste_f("mv", &[], &["v"], b), vec![], vec![]);
+        let (mc, mut pc) = poste(
+            "c",
+            manifeste_f("mc", PUB_ABO, &[], b),
+            lie("lien", "v.v"),
+            vec![],
+        );
+        let liens = vec![LienAssemble {
+            ressource: "v.v".to_string(),
+            genre: memoire(2),
+        }];
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: None,
+                espaces: vec![],
+                liens,
+            },
+            vec![mh, mv, mc],
+        )
+        .unwrap();
+        let (h, v, c) = (
+            ph.contexte().await,
+            pv.contexte().await,
+            pc.contexte().await,
+        );
+        (o, h, v, c)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_ne_reveille_pas_les_observateurs_d_un_autre_lien() {
+        let (o, h, v, c) = trio().await;
+        let (mut fh, mut fv) = (h.lien_fourni("h").unwrap(), v.lien_fourni("v").unwrap());
+        let (mut sh, mut sv) = (Box::pin(fh.suivant(SEC)), Box::pin(fv.suivant(SEC)));
+        let (ch, cv) = (
+            Arc::new(Compte(AtomicUsize::new(0))),
+            Arc::new(Compte(AtomicUsize::new(0))),
+        );
+        for (f, w) in [(&mut sh, &ch), (&mut sv, &cv)] {
+            let w = Waker::from(w.clone());
+            assert!(f.as_mut().poll(&mut Context::from_waker(&w)).is_pending());
+        }
+        let _l = c.lien("lien").unwrap();
+        // Seul le fournisseur du lien de C est réveillé.
+        assert_eq!((ch.0.load(Relaxed), cv.0.load(Relaxed)), (0, 1));
+        drop((sh, sv));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fournisseur_pieges_ne_retarde_pas_un_fournisseur_sans_rapport() {
+        for h_avant in [true, false] {
+            let (o, h, v, c) = trio().await;
+            let (mut fh, mut fv) = (h.lien_fourni("h").unwrap(), v.lien_fourni("v").unwrap());
+            let mut sh = Box::pin(fh.suivant(3600 * SEC));
+            let w = Waker::from(Arc::new(Piege));
+            if h_avant {
+                assert!(sh.as_mut().poll(&mut Context::from_waker(&w)).is_pending());
+            }
+            let debut = Instant::now();
+            let (rv, l) = tokio::join!(fv.suivant(3600 * SEC), async {
+                if !h_avant {
+                    assert!(sh.as_mut().poll(&mut Context::from_waker(&w)).is_pending());
+                }
+                sleep(MS).await;
+                c.lien("lien").unwrap()
+            });
+            let (nom, _f) = rv.unwrap().unwrap();
+            assert_eq!(nom, "c");
+            assert!(debut.elapsed() < SEC);
+            drop((sh, l));
+            o.arreter().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lien_fourni_au_dela_du_budget_de_sessions_est_refuse() {
+        let (o, mut p, _cs) =
+            banc_liens(memoire(2), &[], &[], budgets(8, 2, 2), budgets(8, 2, 2)).await;
+        let cp = p.contexte().await;
+        let (a, _b) = (
+            cp.lien_fourni("canal").unwrap(),
+            cp.lien_fourni("canal").unwrap(),
+        );
+        assert_eq!(
+            cp.lien_fourni("canal").err(),
+            Some(ErreurService::BudgetEpuise)
+        );
+        assert_eq!(cp.compteurs().sessions.refus, 1);
+        drop(a);
+        assert!(cp.lien_fourni("canal").is_ok());
+        o.arreter().await;
+    }
+
+    #[test]
+    fn poignees_de_b2_sont_send() {
+        fn send<T: Send>() {}
+        send::<LienModule>();
+        send::<LiensFournis>();
+        send::<Stockage>();
+    }
+
+    /// Réveil écrit par un module, en Rust sûr : `wake` panique.
+    struct Piege;
+
+    impl Wake for Piege {
+        fn wake(self: Arc<Self>) {
+            panic!("piège du module : réveil");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reveil_piege_d_un_fournisseur_ne_touche_pas_un_consommateur() {
+        let b = budgets(8, 2, 2);
+        let (m1, mut p1) = poste("p1", manifeste_f("mp1", &[], &["canal"], b), vec![], vec![]);
+        let (m2, mut p2) = poste("p2", manifeste_f("mp2", &[], &["canal"], b), vec![], vec![]);
+        let go = Arc::new(Notify::new());
+        let lancements = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let entree = {
+            let (go, lancements) = (go.clone(), lancements.clone());
+            point_entree(move |ctx| {
+                lancements.fetch_add(1, Relaxed);
+                let (go, tx) = (go.clone(), tx.clone());
+                async move {
+                    ctx.pret();
+                    go.notified().await;
+                    // Le réveil des fournisseurs en attente (dont le piégé) a lieu dans cet appel.
+                    let r = ctx.lien("lien");
+                    tx.send(r.is_ok()).ok();
+                    ctx.arret().await;
+                    drop(r);
+                    Ok(bilan())
+                }
+            })
+        };
+        let mc = manifeste_f("mc", ABO, &[], b);
+        let c = a_lancer("c", mc, lie("lien", "p2.canal"), entree);
+        let liens = vec![LienAssemble {
+            ressource: "p2.canal".to_string(),
+            genre: memoire(2),
+        }];
+        let o = Orchestre::demarrer(
+            Ressources {
+                fabric: None,
+                espaces: vec![],
+                liens,
+            },
+            vec![m1, m2, c],
+        )
+        .unwrap();
+        let _cp1 = p1.contexte().await;
+        let cp2 = p2.contexte().await;
+        // Le fournisseur du lien de C attend, avec un réveil qui panique.
+        let mut fourni = cp2.lien_fourni("canal").unwrap();
+        let mut attente = Box::pin(fourni.suivant(SEC));
+        let w = Waker::from(Arc::new(Piege));
+        assert!(attente
+            .as_mut()
+            .poll(&mut Context::from_waker(&w))
+            .is_pending());
+        go.notify_one();
+        assert_eq!(timeout(SEC, rx.recv()).await.unwrap(), Some(true));
+        sleep(10 * MS).await;
+        assert_eq!(lancements.load(Relaxed), 1);
+        drop(attente);
+        o.arreter().await;
     }
 }
