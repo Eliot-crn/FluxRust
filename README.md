@@ -200,7 +200,7 @@ Limites connues :
 - Chaque lot est validé sur disque (`synchronous = FULL`) : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.
 - L'heure de chaque trame est celle à laquelle l'enregistreur sort la trame du flux (pas l'heure de réception sur le bus) ; elle est comprimée sous charge.
 - Une relance de `rejouer` recommence depuis le début du journal.
-- Après un arrêt par `Ctrl+C`, les dernières trames peuvent rester dans le fichier annexe `-wal`. Pour copier un enregistrement, copier ensemble `.db`, `-wal` et `-shm`. Le prochain démarrage du module les fusionne dans le `.db`. Un arrêt propre n'existe pas encore.
+- Après un arrêt par `Ctrl+C`, les dernières trames peuvent rester dans le fichier annexe `-wal`. Pour copier un enregistrement, copier ensemble `.db`, `-wal` et `-shm`. Le prochain démarrage du module les fusionne dans le `.db`. L'orchestre arrête les modules sur Ctrl+C, mais le journal ne s'arrête pas encore sur signal : le fichier annexe reste à fusionner au démarrage suivant.
 - Rien ne supprime les anciens fichiers : un fichier par jour s'accumule. Les supprimer à la main ou par une tâche planifiée.
 
 Chiffres mesurés (poste Linux, valables sur ce poste seulement) :

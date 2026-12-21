@@ -119,9 +119,23 @@ impl Suivi {
     /// Un état traversé brièvement peut ne pas être vu : pour savoir si le module y est passé,
     /// lire `sante().historique`.
     pub async fn attendre(&self, etat: EtatModule) -> bool {
+        self.attendre_un(&[etat]).await
+    }
+
+    /// Attend que l'état courant soit l'un de `etats`. Rend `false` si la supervision se termine avant.
+    pub async fn attendre_un(&self, etats: &[EtatModule]) -> bool {
         let mut rx = self.lecture.clone();
-        let res = rx.wait_for(|i| i.sante.etat == etat || i.fini).await;
-        res.is_ok_and(|i| i.sante.etat == etat)
+        let res = rx
+            .wait_for(|i| etats.contains(&i.sante.etat) || i.fini)
+            .await;
+        res.is_ok_and(|i| etats.contains(&i.sante.etat))
+    }
+
+    /// Attend la fin de la supervision.
+    pub async fn attendre_la_fin(&self) {
+        let mut rx = self.lecture.clone();
+        // Erreur = émetteur disparu : la supervision est de toute façon terminée.
+        let _ = rx.wait_for(|i| i.fini).await;
     }
 }
 
@@ -186,6 +200,8 @@ async fn boucle(
         let debut = Instant::now();
         etat.send_modify(|i| {
             passer(i, EtatModule::Demarrage, "lancement");
+            // La raison d'un lancement précédent ne se lit pas sur le nouveau (D03A-04).
+            i.sante.raison = None;
             i.sante.lancements += 1;
             i.generation = generation;
             i.dernier_battement = debut;
@@ -876,5 +892,61 @@ mod tests {
         });
         let (_s, fin) = superviser(reglages(10), entree);
         assert_eq!(fin.await.unwrap().lancements, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attendre_un_rend_faux_si_la_supervision_finit() {
+        let (suivi, fin) = superviser(reglages(10), adapter(|| async { Ok(()) }));
+        let _ = fin.await;
+        assert!(
+            !suivi
+                .attendre_un(&[EtatModule::Quarantaine, EtatModule::Degrade])
+                .await
+        );
+        assert!(suivi.attendre_un(&[EtatModule::Arrete]).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attendre_la_fin_se_termine() {
+        let (suivi, fin) = superviser(reglages(10), module_sage());
+        assert!(suivi.attendre(EtatModule::EnMarche).await);
+        suivi.demander_arret();
+        suivi.attendre_la_fin().await;
+        assert_eq!(suivi.etat(), EtatModule::Arrete);
+        let _ = fin.await;
+        // Déjà finie : rend aussitôt.
+        suivi.attendre_la_fin().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raison_remise_a_zero_au_lancement() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let appels = Arc::new(AtomicUsize::new(0));
+        let entree = point_entree(move |ctx| {
+            let n = appels.fetch_add(1, Ordering::SeqCst);
+            let tx = tx.clone();
+            async move {
+                if n == 0 {
+                    ctx.pret();
+                    ctx.degrade("capteur muet");
+                    return Err(ErreurModule::Transitoire("panne".to_string()));
+                }
+                // Second lancement : la raison du premier ne doit plus se lire.
+                let _ = tx.send(()).await;
+                ctx.arret().await;
+                Ok(bilan("ok"))
+            }
+        });
+        let (suivi, fin) = superviser(reglages(10), entree);
+        assert!(rx.recv().await.is_some());
+        let sante = suivi.sante();
+        assert_eq!(sante.lancements, 2);
+        assert_eq!(sante.raison, None);
+        assert!(sante
+            .historique
+            .iter()
+            .any(|t| t.vers == EtatModule::Degrade));
+        suivi.demander_arret();
+        let _ = fin.await;
     }
 }

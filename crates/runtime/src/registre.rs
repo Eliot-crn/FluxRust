@@ -46,6 +46,8 @@ impl fmt::Display for Droit {
 pub struct Plan {
     pub ordre: Vec<usize>,
     pub droits: Vec<Vec<Droit>>,
+    /// Par inscription : indices des inscriptions qui doivent être en marche avant son lancement.
+    pub prerequis: Vec<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,7 +447,42 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
                 .collect()
         })
         .collect();
-    Ok(Plan { ordre, droits })
+    // Prérequis : instances de chaque dépendance obligatoire et fournisseur de chaque lien.
+    // Une dépendance optionnelle pèse sur `ordre` mais n'est pas un prérequis.
+    let prerequis = a
+        .inscriptions
+        .iter()
+        .map(|ins| {
+            let mut v: Vec<usize> = Vec::new();
+            for d in ins.manifeste.dependances.iter().filter(|d| !d.optionnelle) {
+                v.extend(
+                    a.inscriptions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, i)| i.manifeste.id == d.id)
+                        .map(|(j, _)| j),
+                );
+            }
+            for b in ins
+                .manifeste
+                .besoins
+                .iter()
+                .filter(|b| b.capacite.starts_with("flux."))
+            {
+                if let Some(l) = ins.liaisons.iter().find(|l| l.role == b.role) {
+                    v.extend(fournisseur(a, &l.ressource));
+                }
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        })
+        .collect();
+    Ok(Plan {
+        ordre,
+        droits,
+        prerequis,
+    })
 }
 
 #[cfg(test)]
@@ -571,6 +608,36 @@ mod tests {
             ]
         );
         assert_eq!(plan.droits[1][0].to_string(), "can.emettre:moteur");
+    }
+
+    #[test]
+    fn plan_donne_les_prerequis() {
+        let obligatoire = lie(Manifeste {
+            id: "dep",
+            dependances: sl(vec![dep("nu", Version::new(1, 0, 0), false)]),
+            ..NU
+        });
+        let optionnelle = lie(Manifeste {
+            id: "opt",
+            dependances: sl(vec![dep("nu", Version::new(1, 0, 0), true)]),
+            ..NU
+        });
+        let a = asm(vec![
+            ins("dep", obligatoire, &[]),
+            ins("opt", optionnelle, &[]),
+            ins(
+                "enreg",
+                &ENREG,
+                &[("entree", "cap.trames"), ("disque", "disque1")],
+            ),
+            ins("cap", &CAPTEUR, &[("sortie", "moteur")]),
+            ins("nu", &NU, &[]),
+        ]);
+        let plan = verifier(&a).unwrap();
+        assert_eq!(
+            plan.prerequis,
+            vec![vec![4], vec![], vec![3], vec![], vec![]]
+        );
     }
 
     #[test]

@@ -10,12 +10,12 @@
 | Chemin | Rôle | API clé |
 |---|---|---|
 | `crates/core` (`fluxrust-core`) | Types et contrats partagés, pas de métier | `CanFrame` (Copy, 76 octets sur ce poste, ID 11/29 bits, champs privés ; trois constructeurs validés : `new` classique ≤ 8 octets, `new_fd` longueurs 0 à 8, 12, 16, 20, 24, 32, 48, 64 avec `brs` et `esi`, `new_remote` trame distante `dlc` 0 à 8 ; accesseurs `is_fd`, `brs`, `esi`, `is_remote`, `dlc`), `IdBus` (numéro de bus), `Sens` (Recue/Emise), `TrameBus` (enveloppe bus, séquence, horodatage, sens, trame : remplie par le futur bus logiciel), `Manifeste`, `Version`, `Besoin`, `Dependance`, `Budgets`, `nom_valide`, `DriverError` (Disconnected/Invalid/Timeout), trait `CanDriver` (async open/send/recv/close, futurs `Send`), `canal::<T>(cap)` (broadcast, cap ≥ 1), `suivant(&mut rx)` (saute les pertes, `None` si fermé), `signaler_pertes(n)` (log ≤ 1/s) |
-| `crates/app` (binaire `fluxrust`) | Assemble et appelle le runtime | `main.rs` ; `module_exemple` = démo à retirer |
-| `crates/runtime` (`fluxrust-runtime`) | Registre, superviseur d'un module, bus virtuel | Registre : `verifier(&Assemblage) -> Result<Plan, ErreurRegistre>` (`Assemblage`, `Inscription`, `Liaison`, `Plan`, `Droit`, `ErreurRegistre`, `API`) ; superviseur d'un module : `superviser(Reglages, PointEntree) -> (Suivi, JoinHandle<Sante>)`, `Reglages`, `Suivi`, `Sante`, `EtatModule` (8 états), `ErreurModule`, `Bilan`, `ModuleContext`, `adapter`, `point_entree` ; `virtuel.rs` : réseau CAN en mémoire reproductible par graine (`ReseauVirtuel`, `NoeudVirtuel` qui implémente `CanDriver`) : latence, gigue, perte, duplication, réordonnancement, altération, déconnexion, erreur injectée, saturation ; ni arbitrage ni débit ; ne prouve rien sur du matériel |
+| `crates/app` (binaire `fluxrust`) | Assemble les modules (manifeste statique, inscription, point d'entrée), les lance par l'`Orchestre` et s'arrête sur Ctrl+C ou quand tout est fini ; code de sortie non nul si l'assemblage est refusé | `main.rs` ; `module_exemple` et son manifeste = démo à retirer |
+| `crates/runtime` (`fluxrust-runtime`) | Registre, superviseur d'un module, orchestre, bus virtuel | Registre : `verifier(&Assemblage) -> Result<Plan, ErreurRegistre>` (`Assemblage`, `Inscription`, `Liaison`, `Plan` dont `prerequis`, `Droit`, `ErreurRegistre`, `API`) ; superviseur d'un module : `superviser(Reglages, PointEntree) -> (Suivi, JoinHandle<Sante>)`, `Reglages`, `Suivi`, `Sante`, `EtatModule` (8 états), `ErreurModule`, `Bilan`, `ModuleContext`, `adapter`, `point_entree` ; orchestre : `Orchestre::demarrer(bus, espaces, Vec<ModuleALancer>)` vérifie l'assemblage puis lance en tâche de fond dans l'ordre du plan, un module n'étant lancé que quand ses prérequis sont en marche (sinon il est écarté, `EtatLancement::non_lance` dit pourquoi) ; `suivi`, `etats`, `attendre_la_fin`, `arreter` (ordre inverse, un module après l'autre, délai de chaque manifeste) ; `ModuleALancer`, `EtatLancement` ; `virtuel.rs` : réseau CAN en mémoire reproductible par graine (`ReseauVirtuel`, `NoeudVirtuel` qui implémente `CanDriver`) : latence, gigue, perte, duplication, réordonnancement, altération, déconnexion, erreur injectée, saturation ; ni arbitrage ni débit ; ne prouve rien sur du matériel |
 | `crates/journal` | Aide : enregistrer, rejouer, handshake, en SQLite local | voir §5 |
 | `README.md` | Doc humaine (tutoriel) | — |
 
-Dépendances : `tokio` (workspace), `rusqlite` 0.32 `bundled` (journal seulement). Aucune autre.
+Dépendances : `tokio` (workspace, option `signal` pour Ctrl+C : elle ajoute `signal-hook-registry`, `mio`, `errno`, `wasi`, `windows-sys`, `windows-link` au `Cargo.lock`, accord Q-25), `rusqlite` 0.32 `bundled` (journal seulement). Aucune autre.
 
 ## 3. Règles impératives
 1. Erreur de bus/pilote = `Result`, jamais `panic!`.
@@ -49,7 +49,7 @@ Avant de committer : fmt + clippy + tests doivent passer.
 - `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::Delai` (seule variante ; la fermeture du flux est impossible, `tx` étant emprunté). Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
 
 ## 6. Recettes
-**Ajouter un module supervisé** (dans `app`) : un `superviser(reglages, entree)` par module, qui rend `(Suivi, JoinHandle<Sante>)`. `entree` est un `PointEntree` : `point_entree(|ctx| async move { ctx.pret(); … Ok(Bilan{..}) })`, ou `adapter(f)` pour l'ancienne signature `async fn() -> Result<(), String>` (`f` doit être `Fn`, capturer des clones : `tx.clone()`, `tx.subscribe()` dans la fonction, jamais de `Receiver` créé à l'extérieur). `Reglages::du_manifeste` tire délai d'arrêt, battement et relances du manifeste.
+**Ajouter un module supervisé** (dans `app`) : un `ModuleALancer { inscription, entree }` par module (inscription = instance, manifeste statique, liaisons), confié à `Orchestre::demarrer(bus, espaces, modules)` ; puis `select!` (`biased`) entre `ctrl_c()` et `orchestre.attendre_la_fin()`, et `orchestre.arreter().await`. Voir `crates/app/src/main.rs`. `superviser` seul reste possible pour un module isolé : `superviser(reglages, entree)` rend `(Suivi, JoinHandle<Sante>)`. `entree` est un `PointEntree` : `point_entree(|ctx| async move { ctx.pret(); … Ok(Bilan{..}) })`, ou `adapter(f)` pour l'ancienne signature `async fn() -> Result<(), String>` (`f` doit être `Fn`, capturer des clones : `tx.clone()`, `tx.subscribe()` dans la fonction, jamais de `Receiver` créé à l'extérieur). `Reglages::du_manifeste` tire délai d'arrêt, battement et relances du manifeste.
 ```rust
 let (_suivi, fin_bus) = superviser(reglages_bus, adapter(move || bus::lire_bus(tx.clone())));
 let (_suivi, fin_ui) = superviser(reglages_ui, adapter(move || { let rx = pour_ui.subscribe(); bus::afficher(rx) }));
@@ -83,15 +83,16 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); let (f
 - `enregistrer` s'abonne dans la fabrique : une relance re-souscrit, les trames entre-temps sont perdues. Il ne rend plus `Result<(), String>` : pour `superviser`, convertir (`.map(|_| ()).map_err(|e| e.to_string())`). Télémétrie : une erreur d'écriture ne relance pas le module ; une erreur d'ouverture, si. Strict : la première perte rend `Err`, donc le superviseur relance et un trou `relance` est écrit.
 - `suivant` saute les pertes (`Lagged`) : ne jamais lire avec `recv()` + `?`.
 - Pour relire un enregistrement, passer par `lire_par` (une trame à la fois), jamais un `Vec` de tout le fichier.
-- Après Ctrl+C, les dernières trames peuvent être dans `-wal` : copier `.db`, `-wal`, `-shm` ensemble. Le démarrage suivant fusionne le `-wal` (point de contrôle). Un arrêt propre reste à faire (§9).
+- Après Ctrl+C, les dernières trames peuvent être dans `-wal` : copier `.db`, `-wal`, `-shm` ensemble. Le démarrage suivant fusionne le `-wal` (point de contrôle). L'orchestre arrête les modules, mais le journal ne s'arrête pas encore sur signal (D-07b) : son arrêt propre reste à faire (§9).
 - Un horodatage vient de l'horloge système : un recul de l'horloge peut réduire un écart à 0 (géré), un saut en avant est plafonné à 10 s au rejeu.
 - `Dossier::fichier` ne contrôle pas quel module écrit quel fichier : c'est le système de fichiers qui décide des droits.
 - Tests exécutés ici en root : les refus de droits ne sont pas testés.
 - Pilote SocketCAN (banc) sans `SO_RCVBUF` : 6 à 24 % de trames perdues sur `vcan0`, même à 10 Mbit/s. Un plafond de débit seul ne suffit pas. Avec `SO_RCVBUF` 4 Mio : 0 perte (détail §11).
+- Orchestre : un module sans `battement_max` qui n'appelle jamais `pret()` retient ceux qui en dépendent et les modules placés après eux dans le plan ; il ne retient ni les modules déjà lancés, ni l'arrêt (correction prévue en D-05). Lâcher l'orchestre sans `arreter` laisse les supervisions déjà lancées continuer.
 - Une trame FD ou distante n'est pas enregistrée par le journal actuel (comptée perdue, trou `non_representable`).
 
 ## 9. Non fait / hors périmètre actuel
-Bus virtuel en mémoire (B-10, non fait) · pilote d'interface (hors périmètre, C-01) · configuration depuis fichier · arrêt propre sur Ctrl+C · mesure de débit sous charge · chiffrement des données enregistrées.
+Bus virtuel en mémoire (B-10, non fait) · pilote d'interface (hors périmètre, C-01) · configuration depuis fichier · arrêt du journal sur signal (D-07b) · mesure de débit sous charge · chiffrement des données enregistrées.
 
 ## 10. Historique utile
 Audit fait (10 points) et corrigés : `/donnees` ignoré ; enregistrement par lots en transaction ; `busy_timeout` 5 s ; rejeu en lecture seule ; `signaler_pertes` ; handshake écho ; tests ajoutés.
