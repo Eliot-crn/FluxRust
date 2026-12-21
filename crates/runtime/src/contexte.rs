@@ -4,6 +4,7 @@
 //! même processus (ADR-0001 D2, D6). Elle tient si le module n'utilise que ce contexte et si le pack
 //! est audité (analyse de menace D-05b, §4).
 
+use crate::bus::Jeton;
 use crate::superviseur::{passer, Interne, REFUS_MAX};
 use crate::{
     AbonnementCan, CompteursAbonnement, Droit, EmetteurCan, ErreurBus, ErreurEmission,
@@ -80,7 +81,7 @@ pub struct CompteursModule {
     pub file_entree: CompteurBudget,
     /// Abonnements ouverts.
     pub sessions: CompteurBudget,
-    /// Appels de `emettre` non revenus (pas les trames encore dans la file du bus).
+    /// Émissions dont l'appel n'est pas revenu ou dont la demande est encore dans la file du bus.
     pub travaux: CompteurBudget,
     /// Échecs relançables dans la fenêtre, vus au dernier échec : `courant` ne redescend pas quand
     /// la fenêtre glisse. `refus` = passages en quarantaine.
@@ -381,22 +382,26 @@ impl EmetteurModule {
     /// Comme `EmetteurCan::emettre`, plus deux refus immédiats : `DroitRefuse` si le lancement
     /// est terminé, `FilePleine` si le budget `travaux` du module est épuisé.
     ///
-    /// `travaux` borne les appels d'`emettre` non revenus du module (toutes ses poignées). Il est rendu
-    /// au retour, alors que la trame peut rester dans la file commune du bus : avec une échéance nulle,
-    /// un module peut remplir cette file. Il ne borne ni le débit ni la file du bus (menaces M6, A1) ;
-    /// la vraie correction touche `bus.rs` (paquet D-05d).
+    /// `travaux` borne les émissions du module (toutes ses poignées) dont l'appel n'est pas revenu ou
+    /// dont la demande est encore dans la file du bus. Après un `Echeance`, la part reste donc prise
+    /// jusqu'à ce que le bus retire la demande : réémettre aussitôt peut rendre `FilePleine`. Il ne borne
+    /// pas le débit (menace M6).
     pub async fn emettre(&self, trame: CanFrame, echeance: Duration) -> Result<(), ErreurEmission> {
         // Aucun `.await` avant l'appel au bus : les deux refus sont immédiats.
         if !self.vivant.load(Acquire) {
             self.compteurs.refus_droits.fetch_add(1, Relaxed);
             return Err(ErreurEmission::DroitRefuse);
         }
-        // Le refus de budget est déjà compté par la réservation. La garde est rendue au retour
-        // comme à l'abandon du futur.
-        let Some(_garde) = self.compteurs.reserver(Quel::Travaux, 1) else {
+        // Le refus de budget est déjà compté par la réservation.
+        let Some(garde) = self.compteurs.reserver(Quel::Travaux, 1) else {
             return Err(ErreurEmission::FilePleine);
         };
-        self.emetteur.emettre(trame, echeance).await
+        // Deux porteurs : cet appel (jusqu'à son retour ou son abandon) et la demande (jusqu'à sa sortie
+        // de la file du bus). La part est rendue quand les deux l'ont lâchée.
+        let garde: Jeton = Arc::new(garde);
+        self.emetteur
+            .emettre_avec(trame, echeance, Some(garde.clone()))
+            .await
     }
 }
 
@@ -1806,5 +1811,107 @@ mod tests {
             Some(ErreurService::Fermee)
         );
         assert_eq!(h.cpt().indisponibles, 2);
+    }
+
+    // ---- D-05d : part de budget portée par la demande, purge des abonnements ----
+
+    #[tokio::test(start_paused = true)]
+    async fn echeance_nulle_ne_depasse_pas_travaux_dans_la_file_du_bus() {
+        let f = banc_lent(100 * MS).await;
+        let id = f.id("l").unwrap();
+        let victime = hote(services(&f, 2, EMET, &["l"], &budgets(8, 2, 2)));
+        let hostile = hote(services(&f, 1, EMET, &["l"], &budgets(8, 2, 1)));
+        let ev = Arc::new(victime.ctx.can_emettre("sortie").ok().unwrap());
+        let eh = hostile.ctx.can_emettre("sortie").ok().unwrap();
+        let ev1 = ev.clone();
+        let premiere = tokio::spawn(async move { ev1.emettre(trame(1), 30 * SEC).await });
+        sleep(10 * MS).await;
+        let mut res = Vec::new();
+        for n in 0..10 {
+            res.push(eh.emettre(trame(10 + n), Duration::ZERO).await);
+        }
+        assert_eq!(res[0], Err(ErreurEmission::Echeance));
+        assert!(res[1..]
+            .iter()
+            .all(|r| *r == Err(ErreurEmission::FilePleine)));
+        let t = hostile.cpt().travaux;
+        assert_eq!((t.courant, t.maximum, t.refus), (1, 1, 9));
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.en_file, i.rejetees), (1, 0));
+        assert_eq!(ev.emettre(trame(2), 30 * SEC).await, Ok(()));
+        assert_eq!(premiere.await.unwrap(), Ok(()));
+        assert_eq!(hostile.cpt().travaux.courant, 0);
+        assert_eq!(f.instantane(id).unwrap().echeances, 1);
+        assert_eq!(eh.emettre(trame(20), 30 * SEC).await, Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn budget_de_travaux_rendu_a_l_arret_du_bus() {
+        let f = banc_lent(5 * SEC).await;
+        let h = hote(services(&f, 1, EMET, &["l"], &budgets(8, 2, 2)));
+        let hors_module = f.emetteur(f.id("l").unwrap(), 0).unwrap();
+        let occupe = tokio::spawn(async move { hors_module.emettre(trame(1), 30 * SEC).await });
+        sleep(MS).await;
+        let e = h.ctx.can_emettre("sortie").ok().unwrap();
+        assert_eq!(
+            e.emettre(trame(2), Duration::ZERO).await,
+            Err(ErreurEmission::Echeance)
+        );
+        assert_eq!(h.cpt().travaux.courant, 1);
+        drop(e);
+        let Ok(fabric) = Arc::try_unwrap(f) else {
+            panic!("la fabrique est encore partagée");
+        };
+        fabric.arreter().await;
+        assert_eq!(h.cpt().travaux.courant, 0);
+        let _ = occupe.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abonnements_laches_ne_s_accumulent_pas_sur_un_bus_muet() {
+        let (f, _p) = banc(&["a"]).await;
+        let h = hote(services(&f, 1, LIT, &["a"], &budgets(16, 1, 2)));
+        for _ in 0..100 {
+            drop(lire(&h, 8).await);
+        }
+        sleep(MS).await;
+        let s = h.cpt().sessions;
+        assert_eq!((s.courant, s.maximum, s.refus), (0, 1, 0));
+        assert!(f.instantane(f.id("a").unwrap()).unwrap().abonnements < 16);
+    }
+
+    /// V1 : un module qui oublie ses `can_lire` en attente d'une place ne prive pas un autre module
+    /// de sa place dans la file de commandes du bus, et n'épuise que son propre budget `sessions`.
+    #[tokio::test(start_paused = true)]
+    async fn module_qui_oublie_ses_can_lire_ne_bloque_que_lui_meme() {
+        let f = banc_lent(100 * MS).await;
+        let hostile = hote(services(&f, 1, LIT_EMET, &["l", "l"], &budgets(100, 12, 2)));
+        let autre = hote(services(&f, 2, LIT, &["l"], &budgets(8, 2, 0)));
+        let e = Arc::new(hostile.ctx.can_emettre("sortie").ok().unwrap());
+        let _occupe = tokio::spawn(async move { e.emettre(trame(1), 60 * SEC).await });
+        sleep(MS).await;
+        // Le bus est dans `send` : la file de commandes se remplit ; les appels en trop attendent.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut gardes = Vec::new();
+        for _ in 0..12 {
+            let mut fut = Box::pin(hostile.ctx.can_lire("entree", &[], Politique::Strict, 4));
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(r) => gardes.push(r.ok().unwrap()),
+                std::task::Poll::Pending => std::mem::forget(fut),
+            }
+        }
+        assert_eq!(gardes.len(), 8);
+        sleep(200 * MS).await;
+        // L'autre module s'abonne : aucune place n'a été volée.
+        let a = timeout(SEC, lire(&autre, 4)).await.unwrap();
+        assert_eq!(autre.cpt().sessions.courant, 1);
+        // Le fautif a gardé ses 12 sessions (4 oubliées) : il ne peut plus s'abonner, lui seul.
+        assert_eq!(hostile.cpt().sessions.courant, 12);
+        let r = hostile
+            .ctx
+            .can_lire("entree", &[], Politique::Strict, 4)
+            .await;
+        assert_eq!(r.err(), Some(ErreurService::BudgetEpuise));
+        drop((a, gardes));
     }
 }

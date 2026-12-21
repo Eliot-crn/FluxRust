@@ -1370,4 +1370,82 @@ mod tests {
         }
         o.arreter().await;
     }
+
+    // ---- D-05d : plafonds de durées du manifeste ----
+
+    const PLAFOND: Duration = Duration::from_secs(60);
+
+    /// Note son lancement, puis ne fait plus rien : ni `pret()`, ni battement, ignore l'arrêt.
+    fn sourd(j: &Journal) -> PointEntree {
+        let j = j.clone();
+        point_entree(move |_ctx| {
+            let j = j.clone();
+            async move {
+                noter(&j, "lance:sourd".to_string());
+                std::future::pending().await
+            }
+        })
+    }
+
+    fn man_battement(id: &'static str, battement: Duration) -> &'static Manifeste {
+        Box::leak(Box::new(Manifeste {
+            battement_max: Some(battement),
+            ..*man(id, &[])
+        }))
+    }
+
+    fn hors_bornes(id: &str, champ: &'static str) -> ErreurRegistre {
+        ErreurRegistre::DureeHorsBornes {
+            id: id.to_string(),
+            champ,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delai_d_arret_sans_borne_est_refuse_au_demarrage() {
+        let j = journal();
+        let m = man_avec("mx", &[], &[], &[], Duration::MAX, B);
+        let r = demarrer(vec![simple("x", m, sourd(&j))]);
+        assert_eq!(r.err(), Some(hors_bornes("mx", "delai_arret")));
+        laisser_faire(1).await;
+        assert!(lu(&j).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arret_d_un_module_sourd_au_plafond_rend_la_main() {
+        let j = journal();
+        let m = man_avec("mx", &[], &[], &[], PLAFOND, B);
+        let o = demarrer(vec![simple("x", m, sourd(&j))]).unwrap();
+        laisser_faire(1).await;
+        let debut = Instant::now();
+        let etats = o.arreter().await;
+        assert_eq!(debut.elapsed(), PLAFOND);
+        let x = etat(&etats, "x").sante.clone().unwrap();
+        assert_eq!(x.etat, EtatModule::Arrete);
+        assert!(!x.bilan.unwrap().complet);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn battement_sans_borne_est_refuse_au_demarrage() {
+        let j = journal();
+        let m = man_battement("mx", Duration::MAX);
+        let r = demarrer(vec![simple("x", m, sourd(&j))]);
+        assert_eq!(r.err(), Some(hors_bornes("mx", "battement_max")));
+        laisser_faire(1).await;
+        assert!(lu(&j).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn battement_au_plafond_est_surveille() {
+        let j = journal();
+        let o = demarrer(vec![simple("x", man_battement("mx", PLAFOND), sourd(&j))]).unwrap();
+        let lancements = || o.suivi("x").unwrap().sante().lancements;
+        sleep(PLAFOND - Duration::from_millis(1)).await;
+        assert_eq!(lancements(), 1);
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(lancements(), 2);
+        let _ = tokio::time::timeout(Duration::from_secs(PLAFOND.as_secs() + 1), o.arreter())
+            .await
+            .unwrap();
+    }
 }

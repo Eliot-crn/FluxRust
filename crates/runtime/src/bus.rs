@@ -11,10 +11,13 @@
 
 use fluxrust_core::{nom_valide, CanDriver, CanFrame, DriverError, IdBus, Sens, TrameBus};
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{
+    broadcast, mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError,
+};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -228,7 +231,8 @@ pub struct Instantane {
     pub retardees: u64,
     /// Essais de reconnexion.
     pub reconnexions: u64,
-    /// Abonnements ouverts en ce moment.
+    /// Abonnements ouverts en ce moment. Un abonnement lâché reste compté jusqu'à la prochaine purge
+    /// (commande reçue, une fois la liste de la tâche assez grande) ou jusqu'à la trame suivante.
     pub abonnements: u64,
     /// Émissions en attente dans la file, en ce moment (0 si le bus est arrêté).
     pub en_file: u64,
@@ -246,6 +250,10 @@ pub struct Instantane {
     pub relances: u64,
     /// Limite de relances dépassée : le bus reste `Arrete`, plus aucune relance.
     pub quarantaine: bool,
+    /// Gestes de la tâche du bus (réveiller ou lâcher un abonné ou un appelant) dont la panique a
+    /// été attrapée : le code d'un module, un `Waker` écrit à la main, a paniqué dans la tâche du bus
+    /// partagé. Le fautif est retiré et le bus continue.
+    pub reveils_en_panique: u64,
 }
 
 /// Limite de relances de la tâche d'un bus. Aucune valeur par défaut.
@@ -284,6 +292,7 @@ struct CptBus {
     seq: AtomicU64,
     relances: AtomicU64,
     quarantaine: AtomicBool,
+    reveils_en_panique: AtomicU64,
 }
 
 #[derive(Default)]
@@ -292,6 +301,12 @@ struct CptAbo {
     perdues: AtomicU64,
     filtrees: AtomicU64,
 }
+
+/// Taille minimale de la liste des abonnés avant une purge (voir `Tache::inscrire`).
+const PLANCHER_PURGE: usize = 16;
+
+/// Commandes d'abonnement en file : un abonné au-delà attend une place (voir `Fabric::abonner`).
+const FILE_COMMANDES: usize = 8;
 
 const RAISON_FERME: u8 = 0;
 const RAISON_DEBORDEMENT: u8 = 1;
@@ -318,7 +333,9 @@ struct Bus {
 ///   survit. Entre la panique et la relance, la file lue est fermée : `BusArrete`.
 #[derive(Clone)]
 struct Acces {
-    commandes: mpsc::Sender<AboTache>,
+    commandes: mpsc::UnboundedSender<AboTache>,
+    /// `FILE_COMMANDES` places : une par commande en file (le canal lui-même n'attend jamais).
+    places: Arc<Semaphore>,
     emissions: mpsc::Sender<Demande>,
 }
 
@@ -343,7 +360,7 @@ impl Moule {
     fn tache<D>(
         &self,
         backend: D,
-        commandes: mpsc::Receiver<AboTache>,
+        commandes: mpsc::UnboundedReceiver<AboTache>,
         emissions: mpsc::Receiver<Demande>,
     ) -> Tache<D> {
         let etat = GardeEtat {
@@ -367,16 +384,18 @@ impl Moule {
             seuil: self.seuil,
             timeouts_suite: 0,
             abos: Vec::new(),
+            seuil_purge: PLANCHER_PURGE,
             seq: self.cpt.seq.load(Relaxed),
         }
     }
 
     /// Génération suivante : files neuves, publiées, puis état `Actif`. Aucun `.await` ici.
     fn renouveler<D>(&self, backend: D) -> Tache<D> {
-        let (cmd_tx, cmd_rx) = mpsc::channel(FILE_COMMANDES);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (emi_tx, emi_rx) = mpsc::channel(self.capacite_emission);
         self.acces.send_replace(Acces {
             commandes: cmd_tx,
+            places: Arc::new(Semaphore::new(FILE_COMMANDES)),
             emissions: emi_tx,
         });
         self.tache(backend, cmd_rx, emi_rx)
@@ -390,7 +409,6 @@ pub struct Fabric {
 
 /// Capacités de file de `tokio` : au-delà, `channel` panique.
 const CAPACITE_MAX: usize = usize::MAX >> 3;
-const FILE_COMMANDES: usize = 8;
 
 impl Fabric {
     pub fn new(horloge: Horloge) -> Self {
@@ -428,10 +446,11 @@ impl Fabric {
         backend: D,
         lancer: impl FnOnce(Moule, Tache<D>) -> JoinHandle<()>,
     ) {
-        let (cmd_tx, cmd_rx) = mpsc::channel(FILE_COMMANDES);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (emi_tx, emi_rx) = mpsc::channel(config.capacite_emission);
         let (acces_tx, acces_rx) = watch::channel(Acces {
             commandes: cmd_tx,
+            places: Arc::new(Semaphore::new(FILE_COMMANDES)),
             emissions: emi_tx,
         });
         let (arret_tx, arret_rx) = watch::channel(false);
@@ -536,6 +555,12 @@ impl Fabric {
         self.bus.get(usize::from(bus.numero()))
     }
 
+    /// Attend au plus une place dans la file de commandes (`FILE_COMMANDES`). L'attente se fait sur
+    /// une `oneshot` réveillée par une tâche relais (`relayer`), jamais par la tâche du bus : le
+    /// `Waker` de l'appelant, écrit par un module, n'est pas réveillé dans le bus partagé (P1). Le
+    /// relais dépose la commande lui-même : un appel oublié ne vole aucune place (V1).
+    /// À appeler dans le runtime tokio : le chemin d'attente lance une tâche.
+    ///
     /// `qui` : identité de l'abonné ; sans `echo`, il ne reçoit pas les trames émises sous la même identité.
     /// `accordes` : filtre imposé par les droits ; `demandes` : filtre voulu par l'abonné.
     #[allow(clippy::too_many_arguments)]
@@ -553,6 +578,11 @@ impl Fabric {
         if capacite == 0 || capacite > CAPACITE_MAX {
             return Err(ErreurBus::Capacite);
         }
+        // Copiés : le `borrow()` ne dure pas au-delà de cette ligne.
+        let (commandes, places) = {
+            let a = b.acces.borrow();
+            (a.commandes.clone(), a.places.clone())
+        };
         let (sortie, entree) = match politique {
             Politique::Telemetrie => {
                 let (tx, rx) = broadcast::channel(capacite);
@@ -571,20 +601,22 @@ impl Fabric {
             echo,
             accordes: accordes.to_vec(),
             demandes: demandes.to_vec(),
-            sortie,
+            sortie: Enveloppe::new(sortie, b.compteurs.clone()),
             raison: raison.clone(),
             cpt: cpt.clone(),
+            place: None,
         };
-        // Copié avant l'attente : aucun `borrow()` de `watch` au-delà d'un `.await`.
-        let commandes = b.acces.borrow().commandes.clone();
-        // Compté avant l'envoi : la tâche peut retirer l'abonnement avant que `send` ne rende la main.
-        // La garde décompte si le futur est abandonné ou refusé avant le dépôt de la commande.
-        b.compteurs.abonnements.fetch_add(1, Relaxed);
-        let mut garde = GardeCompte(Some(b.compteurs.clone()));
-        if commandes.send(abo).await.is_err() {
-            return Err(ErreurBus::Arrete);
+        match places.clone().try_acquire_owned() {
+            Ok(place) => depot(&b.compteurs, &commandes, abo, place)?,
+            Err(TryAcquireError::NoPermits) => {
+                // Le relais dépose la commande lui-même : une place ne passe jamais par le futur de
+                // l'appelant, qui peut être oublié (V1).
+                relayer(places, commandes, abo, b.compteurs.clone())
+                    .await
+                    .map_err(|_| ErreurBus::Arrete)?;
+            }
+            Err(TryAcquireError::Closed) => return Err(ErreurBus::Arrete),
         }
-        garde.0 = None;
         Ok(AbonnementCan {
             entree,
             raison,
@@ -646,6 +678,7 @@ impl Fabric {
             transitions: c.transitions.load(Relaxed),
             relances: c.relances.load(Relaxed),
             quarantaine: c.quarantaine.load(Relaxed),
+            reveils_en_panique: c.reveils_en_panique.load(Relaxed),
         })
     }
 
@@ -768,6 +801,17 @@ impl EmetteurCan {
     /// Sûr à l'annulation : abandonné, la trame encore en file n'est pas envoyée ; déjà donnée au
     /// pilote, son sort est indéterminé.
     pub async fn emettre(&self, trame: CanFrame, echeance: Duration) -> Result<(), ErreurEmission> {
+        self.emettre_avec(trame, echeance, None).await
+    }
+
+    /// `emettre`, avec la part de budget de l'appelant : elle reste prise tant que la demande est
+    /// dans la file du bus, même si l'appelant est parti.
+    pub(crate) async fn emettre_avec(
+        &self,
+        trame: CanFrame,
+        echeance: Duration,
+        jeton: Option<Jeton>,
+    ) -> Result<(), ErreurEmission> {
         // Aucun `.await` avant l'attente de la réponse : refus immédiats, file bornée.
         if trame.is_fd() && !self.fd_autorise {
             self.cpt.invalides.fetch_add(1, Relaxed);
@@ -782,7 +826,8 @@ impl EmetteurCan {
         let demande = Demande {
             trame,
             qui: self.qui,
-            reponse,
+            reponse: Enveloppe::new(reponse, self.cpt.clone()),
+            jeton,
         };
         // Copié : le `borrow()` ne dure pas au-delà de cette ligne.
         let envoi = self.acces.borrow().emissions.try_send(demande);
@@ -803,11 +848,99 @@ impl EmetteurCan {
     }
 }
 
+/// Part de budget d'une demande d'émission : rendue quand le dernier clone tombe. Le bus n'en sait
+/// rien d'autre.
+/// shortcut: une allocation par émission de module ; à revoir avec les mesures (D-09).
+pub(crate) type Jeton = Arc<dyn Send + Sync>;
+
+/// Exécute un geste de la tâche du bus qui peut réveiller ou lâcher un `Waker` écrit par un module
+/// (`send`, `try_send`, réponse d'une émission, abandon d'un abonné ou d'une demande). Une panique
+/// est attrapée et comptée (`reveils_en_panique`) ; rend `None`, l'appelant retire le fautif.
+/// shortcut: ne protège ni d'un `wake` qui bloque ou qui boucle (classe MOD-22), ni du mode
+/// `panic = abort`, ni d'un réveil piégé déclenché hors de la tâche du bus : l'horloge de tokio qui
+/// réveille un futur `emettre` à son échéance, un module qui utilise `tokio::time::sleep`. La
+/// panique sort alors par le pilote du runtime (D05D-11) : classe à traiter à l'audit des packs,
+/// pas dans `bus.rs`. À revoir si un jour un module est isolé hors de la tâche du bus.
+fn gardee<T>(cpt: &CptBus, geste: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(geste)) {
+        Ok(v) => Some(v),
+        Err(charge) => {
+            cpt.reveils_en_panique.fetch_add(1, Relaxed);
+            // La charge de la panique est choisie par le module : son `Drop` peut paniquer à son tour.
+            if let Err(autre) = catch_unwind(AssertUnwindSafe(move || drop(charge))) {
+                std::mem::forget(autre);
+            }
+            None
+        }
+    }
+}
+
+/// Enveloppe d'une valeur qui tient le canal vers un module (`Sender` de réponse, sortie d'un
+/// abonné) : son `Drop` peut réveiller un `Waker` écrit par le module. Elle lâche le contenu sous
+/// `gardee`, où qu'elle tombe (tâche du bus, déroulement d'une panique du pilote, arrêt, file
+/// vidée par tokio) : aucune chute n'est laissée à la main. Elle porte les compteurs du bus pour
+/// compter la panique : un `Arc` cloné (un incrément atomique), sans statique ni lien avec la tâche.
+struct Enveloppe<T> {
+    contenu: Option<T>,
+    cpt: Arc<CptBus>,
+}
+
+impl<T> Enveloppe<T> {
+    fn new(contenu: T, cpt: Arc<CptBus>) -> Self {
+        Self {
+            contenu: Some(contenu),
+            cpt,
+        }
+    }
+
+    fn voir(&self) -> Option<&T> {
+        self.contenu.as_ref()
+    }
+
+    /// Sort le contenu : l'appelant le lâche sous sa propre garde.
+    fn prendre(mut self) -> Option<T> {
+        self.contenu.take()
+    }
+}
+
+impl<T> Drop for Enveloppe<T> {
+    fn drop(&mut self) {
+        if let Some(v) = self.contenu.take() {
+            let _ = gardee(&self.cpt, move || drop(v));
+        }
+    }
+}
+
+type Reponse = Enveloppe<oneshot::Sender<Result<(), ErreurEmission>>>;
+
+impl Reponse {
+    fn is_closed(&self) -> bool {
+        self.voir().is_none_or(oneshot::Sender::is_closed)
+    }
+
+    async fn closed(&mut self) {
+        if let Some(tx) = self.contenu.as_mut() {
+            tx.closed().await;
+        }
+    }
+}
+
+/// Répond à l'appelant. Vrai s'il l'a reçue : un réveil qui panique l'a reçue aussi.
+fn repondre(cpt: &CptBus, reponse: Reponse, r: Result<(), ErreurEmission>) -> bool {
+    let Some(tx) = reponse.prendre() else {
+        return false;
+    };
+    gardee(cpt, move || tx.send(r).is_ok()).unwrap_or(true)
+}
+
 /// Une émission demandée, côté tâche.
 struct Demande {
     trame: CanFrame,
     qui: u64,
-    reponse: oneshot::Sender<Result<(), ErreurEmission>>,
+    /// Lâché dès que la demande sort de la file, avant toute réponse. Déclaré avant `reponse` : si la
+    /// `Demande` tombe sans passer par la tâche, la part est rendue avant le réveil de l'appelant.
+    jeton: Option<Jeton>,
+    reponse: Reponse,
 }
 
 /// Côté tâche d'un abonnement.
@@ -816,9 +949,11 @@ struct AboTache {
     echo: bool,
     accordes: Vec<Filtre>,
     demandes: Vec<Filtre>,
-    sortie: Sortie,
+    sortie: Enveloppe<Sortie>,
     raison: Arc<AtomicU8>,
     cpt: Arc<CptAbo>,
+    /// Place dans la file de commandes : rendue quand la tâche reçoit la commande.
+    place: Option<OwnedSemaphorePermit>,
 }
 
 enum Issue {
@@ -829,9 +964,10 @@ enum Issue {
 
 impl AboTache {
     fn abandonne(&self) -> bool {
-        match &self.sortie {
-            Sortie::Tele(tx) => tx.receiver_count() == 0,
-            Sortie::Strict(tx, _) => tx.is_closed(),
+        match self.sortie.voir() {
+            Some(Sortie::Tele(tx)) => tx.receiver_count() == 0,
+            Some(Sortie::Strict(tx, _)) => tx.is_closed(),
+            None => true,
         }
     }
 
@@ -844,16 +980,17 @@ impl AboTache {
             cpt.filtrees.fetch_add(1, Relaxed);
             return Issue::Garde;
         }
-        match &self.sortie {
+        match self.sortie.voir() {
             // `send` ne bloque jamais ; un abonné en retard perd ses plus anciennes trames.
-            Sortie::Tele(tx) => match tx.send(tb) {
-                Ok(_) => Issue::Garde,
-                Err(_) => Issue::Retire,
+            None => Issue::Retire,
+            Some(Sortie::Tele(tx)) => match gardee(cpt, || tx.send(tb)) {
+                Some(Ok(_)) => Issue::Garde,
+                Some(Err(_)) | None => Issue::Retire,
             },
-            Sortie::Strict(tx, frein) => match tx.try_send(tb) {
-                Ok(()) => Issue::Garde,
-                Err(mpsc::error::TrySendError::Closed(_)) => Issue::Retire,
-                Err(mpsc::error::TrySendError::Full(tb)) => {
+            Some(Sortie::Strict(tx, frein)) => match gardee(cpt, || tx.try_send(tb)) {
+                Some(Ok(())) => Issue::Garde,
+                Some(Err(mpsc::error::TrySendError::Closed(_))) | None => Issue::Retire,
+                Some(Err(mpsc::error::TrySendError::Full(tb))) => {
                     self.plein(tx, *frein, tb, cpt, arret).await
                 }
             },
@@ -878,8 +1015,10 @@ impl AboTache {
                 () = arret_demande(arret) => return Issue::Arret,
                 r = tokio::time::timeout(frein, tx.reserve()) => match r {
                     Ok(Ok(place)) => {
-                        place.send(tb);
-                        return Issue::Garde;
+                        return match gardee(cpt, || place.send(tb)) {
+                            Some(_) => Issue::Garde,
+                            None => Issue::Retire,
+                        };
                     }
                     Ok(Err(_)) => return Issue::Retire,
                     Err(_) => {}
@@ -894,15 +1033,52 @@ impl AboTache {
     }
 }
 
-/// Retire un abonnement compté mais jamais déposé (futur d'`abonner` lâché, ou bus arrêté).
-struct GardeCompte(Option<Arc<CptBus>>);
-
-impl Drop for GardeCompte {
-    fn drop(&mut self) {
-        if let Some(c) = &self.0 {
-            c.abonnements.fetch_sub(1, Relaxed);
-        }
+/// Dépose la commande, avec sa place. Compté avant l'envoi : la tâche peut retirer l'abonnement
+/// avant que l'appelant ne reprenne la main ; refusé, il est décompté.
+fn depot(
+    cpt: &Arc<CptBus>,
+    commandes: &mpsc::UnboundedSender<AboTache>,
+    mut abo: AboTache,
+    place: OwnedSemaphorePermit,
+) -> Result<(), ErreurBus> {
+    abo.place = Some(place);
+    cpt.abonnements.fetch_add(1, Relaxed);
+    if commandes.send(abo).is_err() {
+        cpt.abonnements.fetch_sub(1, Relaxed);
+        return Err(ErreurBus::Arrete);
     }
+    Ok(())
+}
+
+/// File de commandes pleine : une tâche relais attend une place (son `Waker` est celui de tokio),
+/// dépose elle-même la commande, puis ne réveille l'appelant que par une `oneshot`, dans sa propre
+/// tâche (une panique d'un `wake` piégé y reste). Aucun réveil de l'appelant n'est exécuté par la
+/// tâche du bus (P1), et aucune place ne passe par le futur de l'appelant : oublié
+/// (`std::mem::forget`), il ne vole rien (V1) ; la commande est déposée, son abonnement reste
+/// ouvert et compté sur le budget `sessions` de ce seul module.
+/// Appel abandonné avant d'avoir une place : le relais s'arrête, sans commande ni compte.
+/// Doit être appelé dans le runtime tokio (`tokio::spawn`).
+/// `Err` : relais mort ou bus arrêté.
+async fn relayer(
+    places: Arc<Semaphore>,
+    commandes: mpsc::UnboundedSender<AboTache>,
+    abo: AboTache,
+    cpt: Arc<CptBus>,
+) -> Result<(), oneshot::error::RecvError> {
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut tx = tx;
+        tokio::select! {
+            biased;
+            () = tx.closed() => {}
+            p = places.acquire_owned() => if let Ok(place) = p {
+                if !tx.is_closed() && depot(&cpt, &commandes, abo, place).is_ok() {
+                    let _ = tx.send(());
+                }
+            },
+        }
+    });
+    rx.await
 }
 
 /// Rend la main quand l'arrêt est demandé (ou quand le registre a disparu).
@@ -1052,12 +1228,14 @@ struct Tache<D> {
     cpt: Arc<CptBus>,
     etat: GardeEtat,
     arret: watch::Receiver<bool>,
-    commandes: mpsc::Receiver<AboTache>,
+    commandes: mpsc::UnboundedReceiver<AboTache>,
     emissions: mpsc::Receiver<Demande>,
     /// `config.seuil_degrade`.
     seuil: u32,
     timeouts_suite: u32,
     abos: Vec<AboTache>,
+    /// Taille de `abos` à partir de laquelle `inscrire` purge.
+    seuil_purge: usize,
     seq: u64,
 }
 
@@ -1067,10 +1245,13 @@ struct Tache<D> {
 impl<D> Drop for Tache<D> {
     fn drop(&mut self) {
         self.commandes.close();
-        let mut n = self.abos.len() as u64;
+        // Chaque chute passe par une `Enveloppe` : rien d'autre à garder ici.
+        let mut n = std::mem::take(&mut self.abos).len() as u64;
         while self.commandes.try_recv().is_ok() {
             n += 1;
         }
+        self.emissions.close();
+        while self.emissions.try_recv().is_ok() {}
         // `fetch_update` est déprécié sur la chaîne récente, `try_update` absent de la 1.85 : boucle à la main.
         let mut v = self.cpt.abonnements.load(Relaxed);
         while let Err(vu) =
@@ -1105,7 +1286,7 @@ impl<D: CanDriver> Tache<D> {
             tokio::select! {
                 biased;
                 () = arret_demande(&mut self.arret) => break,
-                Some(abo) = self.commandes.recv() => self.abos.push(abo),
+                Some(abo) = self.commandes.recv() => self.inscrire(abo),
                 r = self.backend.recv() => {
                     if self.apres_recv(r).await {
                         break;
@@ -1125,11 +1306,12 @@ impl<D: CanDriver> Tache<D> {
         }
         // Avant `close()`, qui n'est pas borné : plus d'émission acceptée, celles en file échouent.
         self.emissions.close();
-        while let Ok(d) = self.emissions.try_recv() {
+        while let Ok(mut d) = self.emissions.try_recv() {
+            d.jeton = None;
             if d.reponse.is_closed() {
                 self.cpt.echeances.fetch_add(1, Relaxed);
             } else {
-                let _ = d.reponse.send(Err(ErreurEmission::BusArrete));
+                repondre(&self.cpt, d.reponse, Err(ErreurEmission::BusArrete));
             }
         }
         self.backend.close().await;
@@ -1179,7 +1361,10 @@ impl<D: CanDriver> Tache<D> {
             trame,
             qui,
             mut reponse,
+            jeton,
         } = d;
+        // Premier geste : la part de budget est rendue avant toute réponse à l'appelant.
+        drop(jeton);
         // Appelant parti (échéance ou abandon) : la trame n'est jamais envoyée.
         if reponse.is_closed() {
             self.cpt.echeances.fetch_add(1, Relaxed);
@@ -1189,7 +1374,7 @@ impl<D: CanDriver> Tache<D> {
             biased;
             () = arret_demande(&mut self.arret) => {
                 // Sort de la trame indéterminé.
-                let _ = reponse.send(Err(ErreurEmission::BusArrete));
+                repondre(&self.cpt, reponse, Err(ErreurEmission::BusArrete));
                 return true;
             }
             () = reponse.closed() => {
@@ -1205,27 +1390,46 @@ impl<D: CanDriver> Tache<D> {
                 self.numeroter();
                 self.cpt.emises.fetch_add(1, Relaxed);
                 // Réponse avant la distribution ; appelant parti entre-temps : trame distribuée quand même.
-                if reponse.send(Ok(())).is_err() {
+                if !repondre(&self.cpt, reponse, Ok(())) {
                     self.cpt.echeances_apres_remise.fetch_add(1, Relaxed);
                 }
                 self.diffuser(trame, Sens::Emise, Some(qui)).await
             }
             Err(DriverError::Invalid(_)) => {
                 self.cpt.invalides.fetch_add(1, Relaxed);
-                let _ = reponse.send(Err(ErreurEmission::TrameInvalide));
+                repondre(&self.cpt, reponse, Err(ErreurEmission::TrameInvalide));
                 false
             }
             Err(DriverError::Timeout) => {
                 self.un_timeout();
-                let _ = reponse.send(Err(ErreurEmission::Echeance));
+                repondre(&self.cpt, reponse, Err(ErreurEmission::Echeance));
                 false
             }
             Err(DriverError::Disconnected) => {
                 self.cpt.emissions_coupees.fetch_add(1, Relaxed);
-                let _ = reponse.send(Err(ErreurEmission::BusDeconnecte));
+                repondre(&self.cpt, reponse, Err(ErreurEmission::BusDeconnecte));
                 self.reconnecter().await
             }
         }
+    }
+
+    /// Nouvel abonnement : il entre, puis, si la liste a atteint `seuil_purge`, tout abonnement
+    /// abandonné sort (lui compris). Seuil : le double de la taille après la dernière purge, au moins
+    /// `PLANCHER_PURGE`. La liste ne dépasse donc jamais `max(2 × abonnements gardés à la dernière
+    /// purge, PLANCHER_PURGE)` (D05B1-04), et une rafale de commandes coûte un parcours amorti par
+    /// commande (D05D-04). La purge ne retire que des abonnés abandonnés.
+    /// shortcut: seuil et plancher posés sans mesure ; à revoir avec les mesures (D-09).
+    fn inscrire(&mut self, mut abo: AboTache) {
+        abo.place = None;
+        self.abos.push(abo);
+        if self.abos.len() < self.seuil_purge {
+            return;
+        }
+        let avant = self.abos.len();
+        self.abos.retain(|a| !a.abandonne());
+        let retires = (avant - self.abos.len()) as u64;
+        self.cpt.abonnements.fetch_sub(retires, Relaxed);
+        self.seuil_purge = (2 * self.abos.len()).max(PLANCHER_PURGE);
     }
 
     /// Refuse toute demande en file : rien n'est gardé pour après la coupure.
@@ -1235,14 +1439,15 @@ impl<D: CanDriver> Tache<D> {
         }
     }
 
-    fn refuser_coupure(&self, d: Demande) {
+    fn refuser_coupure(&self, mut d: Demande) {
+        d.jeton = None;
         // Appelant déjà parti : trame restée en file, comptée comme échéance (§4.6), sans réponse.
         if d.reponse.is_closed() {
             self.cpt.echeances.fetch_add(1, Relaxed);
             return;
         }
         self.cpt.emissions_coupees.fetch_add(1, Relaxed);
-        let _ = d.reponse.send(Err(ErreurEmission::BusDeconnecte));
+        repondre(&self.cpt, d.reponse, Err(ErreurEmission::BusDeconnecte));
     }
 
     /// Trame reçue : vrai si l'arrêt a été demandé pendant la distribution.
@@ -1299,7 +1504,7 @@ impl<D: CanDriver> Tache<D> {
                 tokio::select! {
                     biased;
                     () = arret_demande(&mut self.arret) => return true,
-                    Some(abo) = self.commandes.recv() => self.abos.push(abo),
+                    Some(abo) = self.commandes.recv() => self.inscrire(abo),
                     Some(d) = self.emissions.recv() => self.refuser_coupure(d),
                     () = &mut attente => break,
                 }
@@ -1355,16 +1560,25 @@ mod tests {
         (id, r.clone(), r.noeud())
     }
 
+    // Un blocage d'`abonner` échoue nettement (échéance) au lieu de bloquer le test.
     async fn tele(f: &Fabric, id: IdBus, cap: usize) -> AbonnementCan {
-        f.abonner(id, 1, &[], &[], Politique::Telemetrie, cap, false)
-            .await
-            .unwrap()
+        timeout(
+            HEURE,
+            f.abonner(id, 1, &[], &[], Politique::Telemetrie, cap, false),
+        )
+        .await
+        .expect("abonner ne doit pas bloquer")
+        .unwrap()
     }
 
     async fn strict(f: &Fabric, id: IdBus, cap: usize) -> AbonnementCan {
-        f.abonner(id, 1, &[], &[], Politique::Strict, cap, false)
-            .await
-            .unwrap()
+        timeout(
+            HEURE,
+            f.abonner(id, 1, &[], &[], Politique::Strict, cap, false),
+        )
+        .await
+        .expect("abonner ne doit pas bloquer")
+        .unwrap()
     }
 
     async fn seq(a: &mut AbonnementCan) -> u64 {
@@ -2798,7 +3012,8 @@ mod tests {
             .try_send(Demande {
                 trame: trame(n),
                 qui: 2,
-                reponse: tx
+                reponse: Enveloppe::new(tx, f.bus[0].compteurs.clone()),
+                jeton: None
             })
             .is_ok());
         rx
@@ -3545,6 +3760,851 @@ mod tests {
         assert!(timeout(10 * MS, essai).await.is_err());
         assert_eq!(f.instantane(id).unwrap().abonnements, FILE_COMMANDES as u64);
         h.abort();
+        f.arreter().await;
+    }
+
+    // ---- Purge des abonnements lâchés (D05B1-04) ----
+
+    #[tokio::test(start_paused = true)]
+    async fn abonnements_laches_sont_purges_sans_trame() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut vivant = tele(&f, id, 4).await;
+        for _ in 0..50 {
+            drop(tele(&f, id, 4).await);
+            drop(strict(&f, id, 4).await);
+        }
+        sleep(MS).await;
+        // Purge amortie : la liste reste sous le plancher, sans qu'aucune trame ne passe.
+        assert!(f.instantane(id).unwrap().abonnements < PLANCHER_PURGE as u64);
+        pair.send(trame(7)).await.unwrap();
+        assert_eq!(ids(&mut vivant, 1).await, [7]);
+        assert_eq!(f.instantane(id).unwrap().abonnements, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abonnements_laches_sont_purges_pendant_la_coupure() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut vivant = tele(&f, id, 4).await;
+        r.deconnecter();
+        sleep(25 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Deconnecte));
+        for _ in 0..50 {
+            drop(tele(&f, id, 4).await);
+        }
+        sleep(MS).await;
+        assert!(f.instantane(id).unwrap().abonnements < PLANCHER_PURGE as u64);
+        assert_eq!(f.etat(id), Some(EtatBus::Deconnecte));
+        r.reconnecter();
+        sleep(20 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        pair.send(trame(9)).await.unwrap();
+        assert_eq!(ids(&mut vivant, 1).await, [9]);
+        assert_eq!(f.instantane(id).unwrap().abonnements, 1);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abonnement_lache_avant_son_depot_n_est_pas_garde() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        // Dépôt puis purge : le dernier abonnement, lâché avant son dépôt, atteint le seuil et sort
+        // avec les autres. Une purge avant le dépôt le laisserait en place.
+        for _ in 0..PLANCHER_PURGE - 1 {
+            drop(tele(&f, id, 4).await);
+        }
+        sleep(MS).await;
+        assert_eq!(
+            f.instantane(id).unwrap().abonnements,
+            PLANCHER_PURGE as u64 - 1
+        );
+        drop(strict(&f, id, 4).await);
+        sleep(MS).await;
+        assert_eq!(f.instantane(id).unwrap().abonnements, 0);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn purge_amortie_borne_la_liste() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let vivants = 20;
+        let mut gardes = Vec::new();
+        for _ in 0..vivants {
+            gardes.push(tele(&f, id, 4).await);
+        }
+        let borne = (2 * vivants).max(PLANCHER_PURGE) as u64;
+        let mut max = 0;
+        for _ in 0..300 {
+            drop(strict(&f, id, 4).await);
+            sleep(MS).await;
+            max = max.max(f.instantane(id).unwrap().abonnements);
+        }
+        assert!(max <= borne, "{max} > {borne}");
+        // La borne n'est pas vide : sans purge la liste aurait grandi jusqu'à 320.
+        assert!(max > vivants as u64);
+        // Aucun abonné vivant n'a été retiré.
+        assert!(f.instantane(id).unwrap().abonnements >= vivants as u64);
+        drop(gardes);
+        f.arreter().await;
+    }
+
+    // ---- Part de budget portée par la demande (D-05d, A1) ----
+
+    fn part(t: &Arc<()>) -> Option<Jeton> {
+        Some(t.clone())
+    }
+
+    fn pris(t: &Arc<()>) -> bool {
+        Arc::strong_count(t) > 1
+    }
+
+    /// Émission d'une demande qui porte `jeton`, lancée en tâche.
+    fn lancer_avec(
+        em: &Arc<EmetteurCan>,
+        id: u32,
+        jeton: Option<Jeton>,
+    ) -> JoinHandle<Result<(), ErreurEmission>> {
+        let em = em.clone();
+        tokio::spawn(async move { em.emettre_avec(trame(id), LONG, jeton).await })
+    }
+
+    /// Met une demande morte (appelant parti) avec son jeton dans la file du bus.
+    async fn demande_morte(em: &Arc<EmetteurCan>, id: u32, jeton: Option<Jeton>) {
+        tokio::select! {
+            biased;
+            _ = em.emettre_avec(trame(id), LONG, jeton) => panic!("ne doit pas finir"),
+            () = sleep(MS) => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jeton_reste_pris_tant_que_la_demande_est_en_file() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let em = emetteur(&f, id, 2);
+        let (t, u) = (Arc::new(()), Arc::new(()));
+        let h1 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        assert_eq!(
+            em.emettre_avec(trame(2), Duration::ZERO, part(&t)).await,
+            Err(ErreurEmission::Echeance)
+        );
+        demande_morte(&em, 3, part(&u)).await;
+        assert!(pris(&t) && pris(&u));
+        assert_eq!(f.instantane(id).unwrap().en_file, 2);
+        assert_eq!(h1.await.unwrap(), Ok(()));
+        sleep(MS).await;
+        assert!(!pris(&t) && !pris(&u));
+        assert_eq!(f.instantane(id).unwrap().echeances, 2);
+        assert_eq!(p.vues(), [1]);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jeton_rendu_des_la_sortie_de_file() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, mut p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let em = emetteur(&f, id, 2);
+        let t = Arc::new(());
+        let h = lancer_avec(&em, 1, part(&t));
+        sleep(MS).await;
+        // La trame est chez le pilote, l'appelant attend encore.
+        assert!(!pris(&t));
+        assert!(!h.is_finished());
+        assert_eq!(h.await.unwrap(), Ok(()));
+        assert_eq!(p.vues(), [1]);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jeton_rendu_par_les_refus_immediats() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let (autre, r2, _pair) = banc(&mut f, cfg("b")).await;
+        let em = emetteur(&f, id, 2);
+        let t = Arc::new(());
+        // `FilePleine` : une demande chez le pilote, quatre en file.
+        let h0 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        let hs: Vec<_> = (2..6).map(|n| lancer(&em, n, LONG)).collect();
+        sleep(MS).await;
+        assert_eq!(
+            em.emettre_avec(trame(9), LONG, part(&t)).await,
+            Err(ErreurEmission::FilePleine)
+        );
+        assert!(!pris(&t));
+        // `TrameInvalide`.
+        let fd = CanFrame::new_fd(2, false, &[0; 12], false, false).unwrap();
+        assert_eq!(
+            em.emettre_avec(fd, LONG, part(&t)).await,
+            Err(ErreurEmission::TrameInvalide)
+        );
+        assert!(!pris(&t));
+        // `BusDeconnecte`.
+        let em2 = emetteur(&f, autre, 2);
+        r2.deconnecter();
+        sleep(MS).await;
+        assert_eq!(
+            em2.emettre_avec(trame(1), LONG, part(&t)).await,
+            Err(ErreurEmission::BusDeconnecte)
+        );
+        assert!(!pris(&t));
+        // `BusArrete`.
+        h0.await.unwrap().unwrap();
+        for h in hs {
+            h.await.unwrap().unwrap();
+        }
+        f.arreter().await;
+        assert_eq!(
+            em.emettre_avec(trame(1), LONG, part(&t)).await,
+            Err(ErreurEmission::BusArrete)
+        );
+        assert!(!pris(&t));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jeton_rendu_a_la_coupure() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, p) = banc_scripte(&mut f, cfg("a"), 5 * MS).await;
+        p.resultats_send
+            .try_send(Err(DriverError::Disconnected))
+            .unwrap();
+        let em = emetteur(&f, id, 2);
+        let (t, u) = (Arc::new(()), Arc::new(()));
+        let h0 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        demande_morte(&em, 2, part(&t)).await;
+        let h = lancer_avec(&em, 3, part(&u));
+        sleep(MS).await;
+        assert!(pris(&t) && pris(&u));
+        assert_eq!(h0.await.unwrap(), Err(ErreurEmission::BusDeconnecte));
+        assert_eq!(h.await.unwrap(), Err(ErreurEmission::BusDeconnecte));
+        assert!(!pris(&t) && !pris(&u));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jeton_rendu_a_l_arret() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _p) = banc_scripte(&mut f, cfg("a"), HEURE).await;
+        let em = emetteur(&f, id, 2);
+        let t = Arc::new(());
+        let h0 = lancer(&em, 1, 2 * HEURE);
+        sleep(MS).await;
+        demande_morte(&em, 2, part(&t)).await;
+        assert!(pris(&t));
+        f.arreter().await;
+        assert!(!pris(&t));
+        assert_eq!(h0.await.unwrap(), Err(ErreurEmission::BusArrete));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jeton_rendu_a_la_panique() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            delai_send: 10 * MS,
+            ..POIS
+        };
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", d, rel(2, HEURE)).await;
+        let em = emetteur(&f, id, 2);
+        let t = Arc::new(());
+        let h0 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        demande_morte(&em, 2, part(&t)).await;
+        assert!(pris(&t));
+        pair.send(trame(POISON)).await.unwrap();
+        sleep(20 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Arrete));
+        assert!(!pris(&t));
+        let _ = h0.await;
+        sleep(200 * MS).await;
+        let u = Arc::new(());
+        assert_eq!(em.emettre_avec(trame(3), LONG, part(&u)).await, Ok(()));
+        assert!(!pris(&u));
+        f.arreter().await;
+    }
+
+    // ---- Relecture D-05d : ordre « jeton avant réponse », décompte de la purge ----
+
+    /// Dépose à la main une demande dont le jeton porte le récepteur de sa propre réponse : si la
+    /// tâche lâche le jeton d'abord, elle voit la demande abandonnée (comptée `echeances`) ; si elle
+    /// répond d'abord, elle la voit vivante.
+    fn injecter_temoin(em: &EmetteurCan, n: u32) {
+        let (tx, rx) = oneshot::channel();
+        let jeton: Jeton = Arc::new(rx);
+        assert!(em
+            .acces
+            .borrow()
+            .emissions
+            .try_send(Demande {
+                trame: trame(n),
+                qui: 2,
+                reponse: Enveloppe::new(tx, em.cpt.clone()),
+                jeton: Some(jeton)
+            })
+            .is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jeton_lache_avant_la_reponse_a_la_coupure() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, p) = banc_scripte(&mut f, cfg("a"), 5 * MS).await;
+        p.resultats_send
+            .try_send(Err(DriverError::Disconnected))
+            .unwrap();
+        let em = emetteur(&f, id, 2);
+        let h0 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        injecter_temoin(&em, 2);
+        assert_eq!(h0.await.unwrap(), Err(ErreurEmission::BusDeconnecte));
+        sleep(MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.echeances, i.emissions_coupees), (1, 1));
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jeton_lache_avant_la_reponse_a_l_arret() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _p) = banc_scripte(&mut f, cfg("a"), HEURE).await;
+        let em = emetteur(&f, id, 2);
+        let h0 = lancer(&em, 1, 2 * HEURE);
+        sleep(MS).await;
+        injecter_temoin(&em, 2);
+        f.arreter().await;
+        assert_eq!(em.cpt.echeances.load(Relaxed), 1);
+        assert_eq!(h0.await.unwrap(), Err(ErreurEmission::BusArrete));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn purge_decompte_chaque_abonnement_retire() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let mut laches = Vec::new();
+        for n in 0..PLANCHER_PURGE - 1 {
+            if n % 2 == 0 {
+                laches.push(tele(&f, id, 4).await);
+            } else {
+                laches.push(strict(&f, id, 4).await);
+            }
+        }
+        sleep(MS).await;
+        assert_eq!(
+            f.instantane(id).unwrap().abonnements,
+            PLANCHER_PURGE as u64 - 1
+        );
+        drop(laches);
+        sleep(MS).await;
+        // Sans purge ni trame, rien ne les retire encore.
+        assert_eq!(
+            f.instantane(id).unwrap().abonnements,
+            PLANCHER_PURGE as u64 - 1
+        );
+        // Le seuil est atteint : la purge retire exactement les abandonnés.
+        let _vivant = tele(&f, id, 4).await;
+        sleep(MS).await;
+        assert_eq!(f.instantane(id).unwrap().abonnements, 1);
+        f.arreter().await;
+    }
+
+    // ---- Réveil piégé d'un module, exécuté dans la tâche du bus (N1 à N4) ----
+
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    /// Réveil écrit par un module, en Rust sûr : `wake` et/ou `Drop` paniquent.
+    struct Piege {
+        au_reveil: bool,
+        au_drop: bool,
+    }
+
+    impl Wake for Piege {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            assert!(!self.au_reveil, "piège du module : réveil");
+        }
+    }
+
+    impl Drop for Piege {
+        fn drop(&mut self) {
+            assert!(
+                !(self.au_drop && !std::thread::panicking()),
+                "piège du module : drop"
+            );
+        }
+    }
+
+    /// Sonde un futur une fois avec le réveil piégé ; vrai s'il est en attente.
+    fn sonder<F: Future + ?Sized>(fut: Pin<&mut F>, au_reveil: bool, au_drop: bool) -> bool {
+        let w = Waker::from(Arc::new(Piege { au_reveil, au_drop }));
+        let mut cx = Context::from_waker(&w);
+        matches!(fut.poll(&mut cx), Poll::Pending)
+    }
+
+    /// Un abonné piégé entre deux abonnés sains, sur un bus virtuel : les deux sains reçoivent toutes
+    /// les trames, dans l'ordre, et le bus ne bouge pas.
+    async fn lecture_piegee(pol: Politique, au_reveil: bool, au_drop: bool) {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut avant = strict(&f, id, 16).await;
+        let mut piege = f.abonner(id, 1, &[], &[], pol, 1, false).await.unwrap();
+        let mut apres = tele(&f, id, 16).await;
+        // Le réveil piégé est le seul porteur : le futur reste en vie (réveil), ou est lâché alors
+        // que l'abonnement reste (le réveil n'est plus que dans le canal : `Drop`).
+        let mut fut = Some(Box::pin(piege.suivante()));
+        let en_attente = fut.as_mut().map(|f| sonder(f.as_mut(), au_reveil, au_drop));
+        assert_eq!(en_attente, Some(true));
+        if au_drop {
+            fut = None;
+        }
+        for n in 1..=5 {
+            pair.send(trame(n)).await.unwrap();
+            sleep(MS).await;
+        }
+        assert_eq!(ids(&mut avant, 5).await, [1, 2, 3, 4, 5]);
+        assert_eq!(ids(&mut apres, 5).await, [1, 2, 3, 4, 5]);
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.etat, i.relances, i.recues), (EtatBus::Actif, 0, 5));
+        // Une seule panique : le fautif est retiré dès la première, les autres trames passent.
+        assert_eq!(i.reveils_en_panique, 1);
+        assert_eq!(i.abonnements, 2);
+        drop(fut);
+        drop(piege);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reveil_piege_d_abonnement_ne_tue_pas_le_bus() {
+        lecture_piegee(Politique::Telemetrie, true, false).await;
+        lecture_piegee(Politique::Strict, true, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reveil_piege_d_emission_ne_tue_pas_le_bus() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let mut victime = strict(&f, id, 16).await;
+        let em = emetteur(&f, id, 2);
+        let mut fut = Box::pin(em.emettre(trame(5), HEURE));
+        assert!(sonder(fut.as_mut(), true, false));
+        sleep(MS).await;
+        assert_eq!(ids(&mut victime, 1).await, [5]);
+        // Le bus sert encore les autres appelants.
+        assert_eq!(em.emettre(trame(6), LONG).await, Ok(()));
+        assert_eq!(ids(&mut victime, 1).await, [6]);
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.reveils_en_panique),
+            (EtatBus::Actif, 0, 1)
+        );
+        drop(fut);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drop_piege_d_un_module_ne_tue_pas_le_bus() {
+        // En télémétrie, lâcher le futur lâche aussi le réveil (dans la tâche du module) : rien à tester.
+        lecture_piegee(Politique::Strict, false, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reveil_piege_ne_met_pas_un_bus_relancable_en_quarantaine() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair, a) = banc_rel(&mut f, "a", Defauts::default(), rel(2, HEURE)).await;
+        let mut victime = strict(&f, id, 16).await;
+        let mut pieges = Vec::new();
+        for n in 1..=6 {
+            let mut p = tele(&f, id, 1).await;
+            let mut fut: Pin<Box<dyn Future<Output = _>>> =
+                Box::pin(async move { p.suivante().await });
+            assert!(sonder(fut.as_mut(), true, false));
+            pieges.push(fut);
+            pair.send(trame(n)).await.unwrap();
+            sleep(MS).await;
+        }
+        assert_eq!(ids(&mut victime, 6).await, [1, 2, 3, 4, 5, 6]);
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.quarantaine, i.reveils_en_panique),
+            (EtatBus::Actif, 0, false, 6)
+        );
+        assert_eq!(nb(&a), 1);
+        f.arreter().await;
+    }
+
+    // ---- Relecture D-05d, tour 2 : réveils piégés quand la tâche du bus tombe ----
+
+    /// Deux abonnés piégés encore en attente à l'arrêt : chacun est lâché sous sa propre garde.
+    /// Lâchés d'un bloc, la seconde panique tombe pendant le déroulement de la première et le
+    /// processus avorte.
+    #[tokio::test(start_paused = true)]
+    async fn deux_reveils_pieges_a_l_arret_n_avortent_pas() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let em = emetteur(&f, id, 2);
+        let mut p1 = strict(&f, id, 4).await;
+        let mut p2 = tele(&f, id, 4).await;
+        let mut f1 = Box::pin(p1.suivante());
+        let mut f2 = Box::pin(p2.suivante());
+        assert!(sonder(f1.as_mut(), true, false));
+        assert!(sonder(f2.as_mut(), true, false));
+        sleep(MS).await;
+        f.arreter().await;
+        assert_eq!(em.cpt.reveils_en_panique.load(Relaxed), 2);
+        assert_eq!(em.cpt.abonnements.load(Relaxed), 0);
+    }
+
+    /// Panique du pilote avec un abonné piégé en attente et une demande piégée en file : `Tache::drop`
+    /// tourne pendant le déroulement de la panique, le bus est relancé, le processus n'avorte pas.
+    #[tokio::test(start_paused = true)]
+    async fn reveils_pieges_a_la_panique_du_bus_n_avortent_pas() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            delai_send: 10 * MS,
+            ..POIS
+        };
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", d, rel(2, HEURE)).await;
+        let em = emetteur(&f, id, 2);
+        let mut p = strict(&f, id, 4).await;
+        let mut lecture = Box::pin(p.suivante());
+        assert!(sonder(lecture.as_mut(), true, false));
+        let h0 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        let mut emission = Box::pin(em.emettre(trame(5), HEURE));
+        assert!(sonder(emission.as_mut(), true, false));
+        assert_eq!(f.instantane(id).unwrap().en_file, 1);
+        pair.send(trame(POISON)).await.unwrap();
+        sleep(200 * MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.reveils_en_panique, i.abonnements),
+            (EtatBus::Actif, 1, 2, 0)
+        );
+        let _ = h0.await;
+        drop(emission);
+        drop(lecture);
+        f.arreter().await;
+    }
+
+    /// Charge de panique choisie par le module, dont le `Drop` panique à son tour.
+    struct Bombe;
+
+    impl Drop for Bombe {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking(), "piège du module : charge");
+        }
+    }
+
+    struct PiegeCharge;
+
+    impl Wake for PiegeCharge {
+        fn wake(self: Arc<Self>) {
+            std::panic::panic_any(Bombe);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn charge_de_panique_piegee_ne_tue_pas_le_bus() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut victime = strict(&f, id, 4).await;
+        let mut p = tele(&f, id, 4).await;
+        let mut fut = Box::pin(p.suivante());
+        let w = Waker::from(Arc::new(PiegeCharge));
+        assert!(fut.as_mut().poll(&mut Context::from_waker(&w)).is_pending());
+        pair.send(trame(3)).await.unwrap();
+        assert_eq!(ids(&mut victime, 1).await, [3]);
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.reveils_en_panique, i.abonnements),
+            (EtatBus::Actif, 1, 1)
+        );
+        drop(fut);
+        f.arreter().await;
+    }
+
+    /// Pilote dont `send` panique.
+    struct PaniqueSend;
+
+    impl CanDriver for PaniqueSend {
+        async fn open(&mut self, _: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+        async fn send(&mut self, _: CanFrame) -> Result<(), DriverError> {
+            panic!("défaut simulé du pilote (send)")
+        }
+        async fn recv(&mut self) -> Result<CanFrame, DriverError> {
+            std::future::pending().await
+        }
+        async fn close(&mut self) {}
+    }
+
+    /// M2b : la demande en cours chez le pilote porte un réveil piégé ; le pilote panique, la
+    /// `reponse` posée sur la pile de `servir` tombe pendant le déroulement : pas d'avortement.
+    #[tokio::test(start_paused = true)]
+    async fn demande_en_cours_piegee_et_panique_du_pilote_n_avortent_pas() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let id = f.ajouter_bus(cfg("a"), PaniqueSend).await.unwrap();
+        let em = emetteur(&f, id, 2);
+        let mut fut = Box::pin(em.emettre(trame(1), HEURE));
+        assert!(sonder(fut.as_mut(), true, false));
+        sleep(MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.etat, i.reveils_en_panique), (EtatBus::Arrete, 1));
+        drop(fut);
+        f.arreter().await;
+    }
+
+    /// D05D-09 : file stricte pleine, frein non nul ; l'abonné piégé lit puis se met en attente
+    /// pendant que la tâche attend une place : `place.send` réveille le piège sous garde.
+    #[tokio::test(start_paused = true)]
+    async fn reveil_piege_au_depot_de_la_place_du_frein_ne_tue_pas_le_bus() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let c = ConfigBus {
+            delai_frein: 50 * MS,
+            ..cfg("a")
+        };
+        let (id, _r, mut pair) = banc(&mut f, c).await;
+        let mut piege = strict(&f, id, 1).await;
+        let mut victime = tele(&f, id, 16).await;
+        pair.send(trame(1)).await.unwrap();
+        sleep(MS).await;
+        // La file du piège est pleine : la tâche attend une place (frein).
+        pair.send(trame(2)).await.unwrap();
+        sleep(MS).await;
+        assert_eq!(f.instantane(id).unwrap().retardees, 1);
+        assert_eq!(ids(&mut piege, 1).await, [1]);
+        let mut fut = Box::pin(piege.suivante());
+        assert!(sonder(fut.as_mut(), true, false));
+        sleep(MS).await;
+        assert_eq!(ids(&mut victime, 2).await, [1, 2]);
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.reveils_en_panique, i.abonnements),
+            (EtatBus::Actif, 1, 1)
+        );
+        drop(fut);
+        f.arreter().await;
+    }
+
+    // ---- P1 : plus aucun `Waker` de module dans une file bornée du bus ----
+
+    /// Neuf abonnements sondés à la main avec un réveil piégé, pendant que la tâche est occupée chez
+    /// le pilote et ne lit pas ses commandes : le neuvième attend une place. Son réveil piégé est
+    /// laissé à la `oneshot` d'un relais, jamais à la tâche du bus : le bus ne panique pas, la
+    /// victime continue de recevoir.
+    #[tokio::test(start_paused = true)]
+    async fn neuf_abonnements_pieges_sur_un_bus_occupe_ne_tuent_pas_le_bus() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let em = emetteur(&f, id, 2);
+        let h = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        let mut victime = strict(&f, id, 8).await;
+        let w = Waker::from(Arc::new(Piege {
+            au_reveil: true,
+            au_drop: false,
+        }));
+        let mut cx = Context::from_waker(&w);
+        let mut pieges = Vec::new();
+        let mut neuvieme = None;
+        for k in 0..FILE_COMMANDES {
+            let mut fut = Box::pin(f.abonner(id, 1, &[], &[], Politique::Telemetrie, 1, false));
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(abo)) => pieges.push(abo),
+                Poll::Ready(Err(e)) => panic!("{e:?}"),
+                Poll::Pending => {
+                    assert_eq!(
+                        k,
+                        FILE_COMMANDES - 1,
+                        "la file de commandes a une place de moins"
+                    );
+                    neuvieme = Some(fut);
+                }
+            }
+        }
+        // `victime` occupe la première place : le huitième appel attend.
+        let mut en_attente = neuvieme.expect("un appel doit attendre une place");
+        assert_eq!(h.await.unwrap(), Ok(()));
+        sleep(MS).await;
+        // La tâche a lu ses commandes, libéré les places : le relais réveille l'appelant piégé dans
+        // sa propre tâche (son `wake` panique là, pas dans le bus).
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = en_attente.as_mut().poll(&mut cx);
+        }));
+        p.entrees.send(Ok(trame(7))).await.unwrap();
+        assert_eq!(ids(&mut victime, 1).await, [7]);
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.etat, i.relances, i.reveils_en_panique),
+            (EtatBus::Actif, 0, 0)
+        );
+        drop(en_attente);
+        f.arreter().await;
+    }
+
+    // ---- D05D-14 ----
+
+    #[tokio::test(start_paused = true)]
+    async fn fautif_strict_est_retire_et_non_garde_jusqu_au_debordement() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, mut pair) = banc(&mut f, cfg("a")).await;
+        let mut piege = strict(&f, id, 1).await;
+        let mut victime = tele(&f, id, 16).await;
+        let mut fut = Box::pin(piege.suivante());
+        assert!(sonder(fut.as_mut(), true, false));
+        for n in 1..=5 {
+            pair.send(trame(n)).await.unwrap();
+            sleep(MS).await;
+        }
+        assert_eq!(ids(&mut victime, 5).await, [1, 2, 3, 4, 5]);
+        // Gardé, il aurait débordé (file de 1, jamais lue) : `perdues` aurait compté.
+        let i = f.instantane(id).unwrap();
+        assert_eq!((i.reveils_en_panique, i.perdues, i.abonnements), (1, 0, 1));
+        drop(fut);
+        f.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reponse_dont_le_reveil_panique_n_est_pas_comptee_apres_remise() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _r, _pair) = banc(&mut f, cfg("a")).await;
+        let em = emetteur(&f, id, 2);
+        let mut fut = Box::pin(em.emettre(trame(1), HEURE));
+        assert!(sonder(fut.as_mut(), true, false));
+        sleep(MS).await;
+        let i = f.instantane(id).unwrap();
+        // La réponse a bien été remise (la valeur est posée avant le réveil) : rien d'« après remise ».
+        assert_eq!(
+            (i.reveils_en_panique, i.emises, i.echeances_apres_remise),
+            (1, 1, 0)
+        );
+        drop(fut);
+        f.arreter().await;
+    }
+
+    // ---- D05D-16 : le relais ----
+
+    /// Un appel qui attend une place puis est abandonné : son relais s'arrête aussitôt (il ne tient
+    /// plus le sémaphore) et ne garde aucune place ; l'abonnement n'est pas compté.
+    #[tokio::test(start_paused = true)]
+    async fn relais_abandonne_s_arrete_sans_garder_de_place() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let em = emetteur(&f, id, 2);
+        let h = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        // La tâche est chez le pilote : elle ne lit pas ses commandes, les places se remplissent.
+        let mut abos = Vec::new();
+        for _ in 0..FILE_COMMANDES {
+            abos.push(tele(&f, id, 1).await);
+        }
+        let places = f.bus[0].acces.borrow().places.clone();
+        let porteurs = Arc::strong_count(&places);
+        assert_eq!(places.available_permits(), 0);
+        tokio::select! {
+            biased;
+            _ = tele(&f, id, 1) => panic!("ne doit pas finir"),
+            () = sleep(MS) => {}
+        }
+        sleep(MS).await;
+        assert_eq!(Arc::strong_count(&places), porteurs);
+        assert_eq!(places.available_permits(), 0);
+        assert_eq!(h.await.unwrap(), Ok(()));
+        sleep(MS).await;
+        assert_eq!(places.available_permits(), FILE_COMMANDES);
+        assert_eq!(f.instantane(id).unwrap().abonnements, FILE_COMMANDES as u64);
+        drop(abos);
+        f.arreter().await;
+    }
+
+    /// Un appel attend une place quand la tâche du bus panique : il rend `Arrete` (les places de la
+    /// génération morte sont rendues, sa file est fermée), et la génération relancée a ses propres
+    /// places, toutes libres.
+    #[tokio::test(start_paused = true)]
+    async fn relais_en_attente_a_la_panique_du_bus_rend_arrete() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let d = Defauts {
+            delai_send: 10 * MS,
+            ..POIS
+        };
+        let (id, _r, mut pair, _a) = banc_rel(&mut f, "a", d, rel(2, HEURE)).await;
+        let f = Arc::new(f);
+        let em = emetteur(&f, id, 2);
+        let h0 = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        let mut anciens = Vec::new();
+        for _ in 0..FILE_COMMANDES {
+            anciens.push(tele(&f, id, 1).await);
+        }
+        let f2 = f.clone();
+        let neuvieme = tokio::spawn(async move {
+            f2.abonner(id, 1, &[], &[], Politique::Telemetrie, 1, false)
+                .await
+                .map(|_| ())
+        });
+        sleep(MS).await;
+        assert!(!neuvieme.is_finished());
+        pair.send(trame(POISON)).await.unwrap();
+        sleep(20 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Arrete));
+        assert_eq!(neuvieme.await.unwrap(), Err(ErreurBus::Arrete));
+        let _ = h0.await;
+        sleep(200 * MS).await;
+        assert_eq!(f.etat(id), Some(EtatBus::Actif));
+        let places = f.bus[0].acces.borrow().places.clone();
+        assert_eq!(places.available_permits(), FILE_COMMANDES);
+        let mut neufs = Vec::new();
+        for _ in 0..=FILE_COMMANDES {
+            neufs.push(tele(&f, id, 1).await);
+        }
+        sleep(MS).await;
+        let i = f.instantane(id).unwrap();
+        assert_eq!(
+            (i.abonnements, i.relances, i.reveils_en_panique),
+            (FILE_COMMANDES as u64 + 1, 1, 0)
+        );
+        for a in &mut anciens {
+            assert_eq!(a.suivante().await, Err(FinAbonnement::Ferme));
+        }
+    }
+
+    /// V1 : des appels oubliés (`std::mem::forget`) pendant que la file de commandes est pleine ne
+    /// volent aucune place : le relais dépose lui-même la commande, la place revient à la tâche.
+    #[tokio::test(start_paused = true)]
+    async fn appels_oublies_en_attente_ne_volent_aucune_place() {
+        let mut f = Fabric::new(Horloge::avec_epoque(0));
+        let (id, _p) = banc_scripte(&mut f, cfg("a"), 10 * MS).await;
+        let em = emetteur(&f, id, 2);
+        let h = lancer(&em, 1, LONG);
+        sleep(MS).await;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut prets = Vec::new();
+        for _ in 0..3 * FILE_COMMANDES {
+            let mut fut = Box::pin(f.abonner(id, 1, &[], &[], Politique::Strict, 1, false));
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(abo) => prets.push(abo.unwrap()),
+                Poll::Pending => std::mem::forget(fut),
+            }
+        }
+        assert_eq!(prets.len(), FILE_COMMANDES);
+        assert_eq!(h.await.unwrap(), Ok(()));
+        sleep(20 * MS).await;
+        // Les commandes des appels oubliés ont été déposées et reçues : toutes les places sont libres.
+        let places = f.bus[0].acces.borrow().places.clone();
+        assert_eq!(places.available_permits(), FILE_COMMANDES);
+        assert_eq!(
+            f.instantane(id).unwrap().abonnements,
+            3 * FILE_COMMANDES as u64
+        );
+        // Un autre appelant s'abonne sans attendre.
+        let _autre = strict(&f, id, 1).await;
         f.arreter().await;
     }
 }
