@@ -6,7 +6,7 @@
 - Décision du propriétaire ([`docs/SDK_REQUIREMENTS.md`](../SDK_REQUIREMENTS.md)) : Q-36 (« Distinguer
   panne et arrêt d'un abonnement : nouvelle variante de `FinAbonnement` dans D-07b2, avec un ADR ») ;
   Q-45 (cause `relance`, précisions N1 à N6 du §3 acceptées) ; Q-39 pour le passage au statut `Accepté`.
-  Décision du coordinateur sous Q-50 : Q-51 (D6, `fin_constatee`)
+  Décisions du coordinateur sous Q-50 : Q-51 (D6, `fin_constatee`) ; Q-52 (D6 amendé : la poignée de module l'expose)
 - Spécifications touchées : [`docs/CAN_FABRIC_SPEC.md`](../CAN_FABRIC_SPEC.md) FAB-04, FAB-05, FAB-11,
   FAB-25 et les précisions D-07b1 et D-05c ; [`docs/JOURNAL_STORAGE_SPEC.md`](../JOURNAL_STORAGE_SPEC.md)
   JRN-06, JRN-10, JRN-16
@@ -84,7 +84,14 @@ Sur `Panne`, l'enregistreur écrit un trou de nombre inconnu à son rang, clôt 
 `suivante` rendrait une fois la file vidée ; les trames en file restent en file. `enregistrer_bus` l'appelle une fois, au
 signal d'arrêt, si la lecture est encore ouverte. Une panne ou un débordement déjà survenus donnent alors le trou et
 l'`Err(Perte)` de D5, même si des trames restent en file ; elles ne sont ni lues ni comptées, le trou de nombre inconnu
-les couvre. `AbonnementModule` ne l'expose pas. La version d'API reste 0.1.0.
+les couvre. La version d'API reste 0.1.0.
+
+Amendement du 21/12/2026 (D-07b3, Q-52) : `AbonnementModule::fin_constatee(&self) -> Option<FinAbonnement>` délègue à
+`AbonnementCan::fin_constatee` et rend `Some(Ferme)` si le lancement qui a obtenu la poignée est terminé, comme `suivante`.
+`module_enregistreur` l'appelle par la même boucle de capture, une fois, au signal d'arrêt. Le texte d'origine disait
+« `AbonnementModule` ne l'expose pas » : sans elle, la fin `Ok` sans trou de J1 revenait sur le chemin des modules
+(constat D07B3-01 ; test `module_panne_avant_le_signal_cachee_par_un_lot_plein`). C'est un lecteur `&self` : aucun réveil,
+aucun budget, aucun état modifié.
 
 Pourquoi : sans elle, une panne survenue avant le signal et cachée par plus d'un lot en file donnait une fin `Ok` sans
 trou (attaque J1 de la relecture de D-07b2). Ce point dépasse Q-36 et Q-45 : il est accepté par le coordinateur (Q-51),

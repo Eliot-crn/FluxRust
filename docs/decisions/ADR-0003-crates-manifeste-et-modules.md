@@ -115,7 +115,7 @@ sont inchangées ; `flux.abonner` et `flux.publier` s'appliquent aux liens de me
   nouvel ADR fixe son format et son rapport avec les liaisons de rôles.
 - Scission de `fluxrust-runtime` (supervisor, comms, can) : seulement sur besoin mesuré (Q-20).
 - Forme exacte du type `Budgets` : fixée en phase D, après les mesures Q-06 et Q-07.
-- Emplacement du crate du harnais (dans `runtime` ou en `dev-dependency` séparée) : phase D.
+- Emplacement du harnais : fermé (D-06b). Module public `harnais` de `fluxrust-runtime`, toujours compilé, sans crate ni option cargo (Q-20).
 
 ## Précisions de la phase D (D-02, relu par Fable, 21/12/2026)
 

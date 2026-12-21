@@ -18,6 +18,7 @@ Ce cahier dit ce que le journal doit garantir avant toute modification de son co
 **JRN-01 : module optionnel.**
 Doit : le journal est un module optionnel ; `fluxrust-core` et `app` n'en dépendent pas ; sa panne n'arrête aucun autre module (Q-09).
 État : vrai aujourd'hui, `crates/app/Cargo.toml` ne liste pas `journal`, `core` ne l'importe pas.
+Précision (D-07b3) : `app` en dépend depuis D-07b3 ; voir « Précisions de la phase D (D-07b3) » en fin de document.
 Essai : vérification du graphe de dépendances du workspace ; un module d'essai continue de recevoir ses trames pendant que l'enregistreur est en panne.
 
 **JRN-02 : aucun type SQLite dans l'API publique.**
@@ -367,6 +368,19 @@ Les tests tournent en root sur ce poste (`readmeIA.md` §8) : « permission refu
 - Signal d'arrêt (JRN-23) : aucune dépendance nouvelle nécessaire, `tokio::sync` suffit pour le transport ; seule la capture de Ctrl+C dans `app` demande la feature `signal` (B-06).
 - Marqueur de trou dans le flux rejoué (JRN-35) : reporté, le rejeu ne peut pas injecter `Livraison::Perte` (`CAN_FABRIC_SPEC.md` FAB-25).
 - Frein strict : levé, voir `CAN_FABRIC_SPEC.md` FAB-09 et FAB-11 ; valeurs de `delai_frein` à mesurer.
+
+## Précisions de la phase D (D-07b3, enregistreur et rejeu comme modules, relu par Fable, 21/12/2026)
+
+- **JRN-01** : `fluxrust-core` et `fluxrust-runtime` n'en dépendent pas ; `app`, qui assemble, en dépend depuis D-07b3 (décision A5 du cahier). Sa panne n'arrête aucun autre module : test `panne_de_l_enregistreur_ne_touche_pas_un_autre_module`.
+- **Modules** : `module_enregistreur` (manifeste `journal-enregistreur` : `can.lire` sur le rôle `bus`, `stockage.ecrire` sur le rôle `espace`) et `module_rejeu` (manifeste `journal-rejeu` : `can.emettre`, `stockage.lire`), droits de Q-23. Ils n'obtiennent leurs ressources que de leur contexte et gardent le `qui` de l'orchestre. `enregistrer`, `enregistrer_bus`, `rejouer` et `rejouer_bus` sont inchangés : ils restent pour le code hors module et les tests.
+- **JRN-42** : acquis pour le module. `module_enregistreur` n'appelle `pret()` qu'après l'ouverture du fichier et de la session ; l'abonnement est pris avant, donc les trames arrivées pendant l'ouverture attendent dans sa file. Test `module_enregistreur_est_pret_apres_l_ouverture`. Le `delai_demarrage` du manifeste doit dépasser l'ouverture, faite de plusieurs appels bornés chacun par `ATTENTE_BASE` (reprise, puis ouverture) ; sinon une base occupée arrête le module pour de bon (délai de démarrage dépassé) au lieu de le faire relancer (constat D07B3-02 ; `app` donne 30 s, valeur de démonstration). Non acquis : aucun essai automatique sous base verrouillée.
+- **JRN-23** : acquis pour le module. L'arrêt vient de `ctx.arret()` : test `module_enregistreur_s_arrete_sur_demande`. Au signal, une panne ou un débordement déjà survenus sont constatés sans lire la file, comme dans `enregistrer_bus` (`AbonnementModule::fin_constatee`, Q-52) : test `module_panne_avant_le_signal_cachee_par_un_lot_plein`. Les trames encore en file au signal ne sont ni lues ni comptées. Le `delai_arret` des réglages (JRN-24) doit être plus court que celui du manifeste, sinon le superviseur coupe la capture avant sa clôture.
+- **JRN-22** : le `Bilan` du module porte `complet` et les compteurs (« N observées, N écrites, N perdues, N trous » ; rejeu : « N rejouées, N non émises, N trous »). Ni trame ni chemin dans un `Bilan` ou une erreur ; les deux traces de l'ouverture (fusion du `-wal`, reprise) nomment le fichier sans son dossier (D07B3-03).
+- **Erreurs de l'enregistreur** : `Reglage` → `Configuration` ; `Ouverture` → `Ressource` (relançable) ; `Perte` → `Transitoire` (la relance écrit le trou `relance`, JRN-16). Nom de fichier invalide ou espace sans droit d'écrire : `Configuration`, rien n'est ouvert.
+- **Erreurs du rejeu** : `Facteur` → `Configuration` ; `Fichiers` → `Permanente` (pas de relance : elle ne crée pas de fichier) ; `Interne` → `Transitoire`. Un `Ok` incomplet est une fin définitive : une erreur ferait recommencer le rejeu depuis le début. `BusArrete` ou `DroitRefuse` à l'émission : fin, bilan incomplet ; tout autre refus : trame comptée `non émise`, sans nouvel essai.
+- **Budget disque (A7)** : `declarer_occupation` n'est pas appelé, `disque_octets.courant` reste 0 ; le quota vient après les mesures (Q-41, JRN-31).
+- **Non contrôlé** : rien n'empêche de lier le rejeu au bus enregistré (FAB-25, Q-23) ; la règle est à l'assembleur. Deux enregistreurs sur le même espace sont refusés (`RessourceExclusive`).
+- **Suivi ouvert** : pendant le drain d'arrêt, l'enregistreur garde son abonnement (D07B2-06) ; non traité par D-07b3.
 
 ## Hors périmètre
 

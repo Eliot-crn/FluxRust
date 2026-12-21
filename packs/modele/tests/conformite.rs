@@ -48,6 +48,7 @@ async fn modele_demarre_compte_et_s_arrete_sans_ecart() {
             trame(0x701, false),
             trame(0x70F, false),
             trame(0x6FF, false),
+            trame(0x710, false),
             trame(0x701, true),
         ],
     )
@@ -172,4 +173,27 @@ async fn battement_tenu_sur_un_bus_muet() {
         .unwrap();
     assert_eq!(bilan.resume, "0 trames vues, 0 perdues");
     assert!(ecarts_de_conformite(&r, "m").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rafale_plus_longue_que_la_file_compte_la_perte() {
+    let m = module_essai("m", &MANIFESTE, &[(ROLE_BUS, "a")], entree());
+    let banc = Banc::monter(plan(&["a"], vec![m])).await.unwrap();
+    assert!(banc.attendre("m", EtatModule::EnMarche, SEC).await);
+    // Vingt trames d'un trait pour une file de seize : le module ne lit qu'une fois la rafale passée.
+    emettre(&banc, "a", &[trame(0x701, false); 20]).await;
+    let r = banc.demonter().await;
+    let bilan = r
+        .module("m")
+        .unwrap()
+        .etat
+        .sante
+        .as_ref()
+        .unwrap()
+        .bilan
+        .clone()
+        .unwrap();
+    assert!(!bilan.complet);
+    assert_eq!(bilan.resume, "16 trames vues, 4 perdues");
+    assert_eq!(ecarts_de_conformite(&r, "m"), [Ecart::BilanIncomplet]);
 }
