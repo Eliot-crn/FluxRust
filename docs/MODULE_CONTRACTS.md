@@ -553,6 +553,27 @@ Les 29 scénarios du plan §8.3 (MOD-44 n'exige que les neuf ci-dessus ; noms ho
 | 28 | `registre.rs` : `refuse_une_dependance_incompatible`, `refuse_un_cycle_de_dependances` ; D-08c |
 | 29 | harnais : `liens_du_banc_relient_deux_modules` ; `contexte.rs` : `lien_virtuel_remplace_le_lien_memoire_sans_changer_le_module` ; D-08c |
 
+## Précisions de la phase D (D-08a, pack modèle, niveau 1 et liste d'audit, 21/12/2026)
+
+- B1 : dossier `packs/modele`, paquet `fluxrust-pack-modele`, `id` de manifeste `modele`.
+- B2 : le modèle compte les trames d'un bus. Un seul besoin, `can.lire`, rôle `bus` (`ROLE_BUS`). Ni émission, ni lien, ni stockage, ni configuration.
+- B3 : il n'est pas inscrit dans `app`, qui n'en dépend pas. Il sert à être copié et essayé.
+- B4 : budgets, durées et filtre sont des valeurs d'exemple, commentées comme telles ; ni valeurs par défaut du runtime (Q-43), ni cibles (OWN-08).
+- B5 : filtre `FILTRE` = identifiants standard `0x700` à `0x70F` (`masque: 0x7F0`, `etendu: Some(false)`), hors de la plage réservée `0x600`–`0x60F` (Q-42).
+- B6 : essais d'intégration dans `packs/modele/tests/conformite.rs`, par l'API publique du pack et `fluxrust_runtime::harnais` seulement ; un test unitaire dans `lib.rs`. Le harnais n'apparaît jamais sous `src/`.
+- B7 : toute erreur de `suivante()` rend `ErreurModule::Dependance("abonnement fermé")`, relançable, sans distinguer les variantes de `FinAbonnement`. Chemin sans essai : le banc ne permet pas de fermer un abonnement (pas de pilote fautif, D-06b A4).
+- B8 : `can_lire` n'a pas d'échéance dans le module ; `delai_demarrage` le borne (le superviseur arrête un module qui n'atteint pas `pret()`).
+- B9 : ni `README` ni fichier d'audit dans le pack ; le commentaire de tête de `lib.rs` dit comment le copier et renvoie à la liste d'audit.
+- B10 : `description` et `license = "MIT"` au `Cargo.toml` du pack ; pas de champ `authors`.
+- B11 : `Cargo.lock` ne gagne que le bloc du paquet ; aucune dépendance nouvelle.
+- B12 : le modèle n'écrit rien dans `ctx.log`.
+- Boucle du modèle : `select!` `biased`, `ctx.arret()` d'abord, puis `timeout(PERIODE, abo.suivante())` ; `ctx.battement()` à chaque tour ; `PERIODE` 1 s pour un `battement_max` de 5 s. `suivante()` est sûre à l'annulation : l'abandon par `timeout` ne perd aucune trame.
+- Bilan : `complet` est faux dès une perte (MOD-28) ; résumé `"{vues} trames vues, {perdues} perdues"`, des nombres seulement.
+- Perte sur le banc (D08A-01) : une rafale de vingt trames pour une file de seize (`Politique::Telemetrie`) donne `Perte(4)` puis seize trames ; le bilan est incomplet et `ecarts_de_conformite` rend `[BilanIncomplet]`. Vérifié à un seul thread, comme tout le harnais.
+- Première application de la liste d'audit : quinze points tenus (registre d'audit, D-08a).
+- Preuve d'OWN-04 : le paquet n'a modifié aucun fichier sous `crates/`.
+- Non essayé : B7, et le retrait de `biased` (équivalent à un seul thread).
+
 ## Liste d'audit des packs (Q-35, Q-49)
 
 La frontière des droits est une frontière d'API : un module Rust du même processus peut la contourner. Elle ne vaut que si chaque pack est relu avec cette liste, obligatoire dès `packs/modele` (D-08a). Tout point non tenu est un refus de l'audit, sauf accord écrit du propriétaire.
@@ -572,5 +593,7 @@ La frontière des droits est une frontière d'API : un module Rust du même proc
 13. Aucun `Drop` qui panique ni charge de panique choisie (`std::panic::panic_any`) : une double panique fait avorter le processus, aucune garde ne l'arrête (D05D-15, P2).
 14. Aucun futur de `can_lire` ou d'`emettre` gardé sans être attendu jusqu'au bout ou lâché : ni `std::mem::forget`, ni futur rangé sans être sondé (V1, N6).
 15. Aucun `std::process::abort` ni `std::process::exit` (déjà couvert par le point 4 pour `std::process`, rappelé ici parce qu'il fait tomber tous les modules).
+
+La liste porte sur le code du module (`src/`). Les essais (`tests/`) ne sont jamais compilés dans le module : ils peuvent fuir un manifeste d'essai `'static` par `Box::leak` (D08A-05).
 
 Outils possibles, non décidés (point ouvert §13) : lints clippy `disallowed_methods` et `disallowed_types`, recherche de motifs. Aucun ne remplace la relecture : `unsafe` peut se cacher dans une dépendance.
