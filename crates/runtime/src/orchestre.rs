@@ -1,10 +1,11 @@
-//! Orchestre : lance plusieurs modules dans l'ordre du plan, n'en lance un que lorsque ses
-//! prérequis sont en marche, les arrête dans l'ordre inverse.
+//! Orchestre : lance plusieurs modules, chacun dès que ses propres prérequis sont en marche, et les
+//! arrête dans l'ordre inverse du plan.
 
 use crate::{
     superviser, verifier, Assemblage, ErreurRegistre, EtatModule, Inscription, PointEntree,
     Reglages, Sante, Suivi,
 };
+use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -35,11 +36,11 @@ enum Poste {
     Ecarte(String),
 }
 
-/// Modules lancés, dans l'ordre des lancements : (place dans le plan, supervision).
+/// Modules lancés, triés par place dans le plan : (place dans le plan, supervision).
 type Lances = Vec<(usize, JoinHandle<Sante>)>;
 
 /// Lance et arrête un ensemble de modules. Si l'orchestre est lâché sans `arreter`, les supervisions
-/// déjà lancées continuent ; `arreter` est la seule fin propre.
+/// déjà lancées continuent et plus aucun module n'est lancé ; `arreter` est la seule fin propre.
 pub struct Orchestre {
     /// Instances dans l'ordre du plan.
     instances: Vec<String>,
@@ -50,7 +51,8 @@ pub struct Orchestre {
 
 impl Orchestre {
     /// Vérifie l'assemblage. En cas d'erreur, rien n'est lancé. Sinon rend aussitôt : les lancements
-    /// se font en tâche de fond, dans l'ordre du plan. À appeler dans un runtime tokio.
+    /// se font en tâche de fond, chaque module dès que ses prérequis sont en marche. À appeler dans un
+    /// runtime tokio.
     pub fn demarrer(
         bus: Vec<String>,
         espaces: Vec<String>,
@@ -112,7 +114,7 @@ impl Orchestre {
         }
     }
 
-    /// Arrête dans l'ordre inverse des lancements, puis rend l'état final de chaque module, dans l'ordre du plan.
+    /// Arrête dans l'ordre inverse du plan (un module avant ses prérequis), puis rend l'état final de chaque module, dans l'ordre du plan.
     pub async fn arreter(self) -> Vec<EtatLancement> {
         let Self {
             instances,
@@ -176,9 +178,8 @@ async fn prerequis_en_marche(
         return Err(format!("prérequis `{nom}` : écarté"));
     };
     // Pas de délai propre : l'attente dure tant que le prérequis est en `Demarrage` ou en `Relance`.
-    // Limite connue (le lanceur traite les modules un par un) : un module sans `battement_max` qui
-    // n'appelle jamais `pret()` retient ceux qui en dépendent et les modules placés après eux dans
-    // le plan ; il ne retient ni les modules déjà lancés, ni l'arrêt. Correction prévue en D-05.
+    // Limite connue : un module sans `battement_max` qui n'appelle jamais `pret()` retient seulement
+    // ceux qui en dépendent, jusqu'à l'arrêt.
     tokio::select! {
         biased;
         _ = arret.wait_for(|a| *a) => Err(RAISON_ARRET.to_string()),
@@ -199,46 +200,118 @@ async fn prerequis_en_marche(
     }
 }
 
-/// Le lanceur : parcourt le plan, écarte ou lance chaque module, rend les supervisions lancées.
+/// Poste de `idx` dès qu'il n'est plus en attente, ou `None` si l'arrêt est demandé (ou l'orchestre lâché).
+/// Copie : une `Ref` de `watch` ne se garde pas au travers d'un `.await`.
+async fn poste_decide(
+    postes: &mut watch::Receiver<Vec<Poste>>,
+    idx: usize,
+    arret: &mut watch::Receiver<bool>,
+) -> Option<Poste> {
+    tokio::select! {
+        biased;
+        _ = arret.wait_for(|a| *a) => None,
+        r = postes.wait_for(|v| !matches!(v[idx], Poste::Attente)) => r.ok().map(|v| v[idx].clone()),
+    }
+}
+
+/// Tâche d'un module : attend ses propres prérequis, puis le lance. `None` = écarté.
+async fn attendre_et_lancer(
+    k: usize,
+    module: ModuleALancer,
+    prerequis: Vec<(usize, String)>,
+    postes: Arc<watch::Sender<Vec<Poste>>>,
+    mut arret: watch::Receiver<bool>,
+) -> Option<JoinHandle<Sante>> {
+    let mut rx = postes.subscribe();
+    let mut raison = None;
+    for (p, nom) in &prerequis {
+        let Some(poste) = poste_decide(&mut rx, *p, &mut arret).await else {
+            raison = Some(RAISON_ARRET.to_string());
+            break;
+        };
+        if let Err(r) = prerequis_en_marche(&poste, nom, &mut arret).await {
+            raison = Some(r);
+            break;
+        }
+    }
+    // Arrêt demandé, ou orchestre lâché (émetteur disparu) : plus rien n'est lancé.
+    if raison.is_none() && (*arret.borrow() || arret.has_changed().is_err()) {
+        raison = Some(RAISON_ARRET.to_string());
+    }
+    if let Some(r) = raison {
+        postes.send_modify(|v| v[k] = Poste::Ecarte(r));
+        return None;
+    }
+    // Aucun `.await` entre le dernier contrôle d'arrêt et `superviser` : un module lancé est suivi.
+    let ModuleALancer {
+        inscription,
+        entree,
+    } = module;
+    let reglages = Reglages::du_manifeste(&inscription.instance, inscription.manifeste);
+    let (suivi, fin) = superviser(reglages, entree);
+    postes.send_modify(|v| v[k] = Poste::Lance(suivi));
+    Some(fin)
+}
+
+/// Le lanceur : une tâche d'attente par module, dans l'ordre du plan ; rend les supervisions lancées,
+/// triées par place dans le plan. Entre modules sans lien, aucun ordre de lancement n'est promis
+/// (en runtime à un seul thread, l'ordre du plan ne vaut qu'entre modules dont les prérequis sont
+/// déjà en marche).
 async fn lancer(
     ordre: Vec<usize>,
     prerequis: Vec<Vec<usize>>,
     modules: Vec<ModuleALancer>,
     postes: watch::Sender<Vec<Poste>>,
-    mut arret: watch::Receiver<bool>,
+    arret: watch::Receiver<bool>,
 ) -> Lances {
     // Place dans le plan de chaque inscription.
     let mut place = vec![0usize; ordre.len()];
     for (k, &i) in ordre.iter().enumerate() {
         place[i] = k;
     }
-    let mut lances: Lances = Vec::new();
+    let noms: Vec<String> = modules
+        .iter()
+        .map(|m| m.inscription.instance.clone())
+        .collect();
+    let mut modules: Vec<Option<ModuleALancer>> = modules.into_iter().map(Some).collect();
+    let postes = Arc::new(postes);
+    let mut taches = Vec::new();
     for (k, &i) in ordre.iter().enumerate() {
-        let ModuleALancer {
-            inscription,
-            entree,
-        } = &modules[i];
-        let mut raison = None;
-        if *arret.borrow() {
-            raison = Some(RAISON_ARRET.to_string());
-        } else {
-            for &p in &prerequis[i] {
-                let poste = postes.borrow()[place[p]].clone();
-                let nom = &modules[p].inscription.instance;
-                if let Err(r) = prerequis_en_marche(&poste, nom, &mut arret).await {
-                    raison = Some(r);
-                    break;
+        let Some(module) = modules[i].take() else {
+            continue;
+        };
+        let siens = prerequis[i]
+            .iter()
+            .map(|&p| (place[p], noms[p].clone()))
+            .collect();
+        taches.push((
+            k,
+            tokio::spawn(attendre_et_lancer(
+                k,
+                module,
+                siens,
+                postes.clone(),
+                arret.clone(),
+            )),
+        ));
+    }
+    let mut lances: Lances = Vec::new();
+    for (k, tache) in taches {
+        match tache.await {
+            Ok(Some(fin)) => lances.push((k, fin)),
+            Ok(None) => {}
+            // Panique de la tâche d'attente : écarté s'il n'était pas lancé, sinon arrêt demandé.
+            Err(_) => {
+                let poste = postes.borrow()[k].clone();
+                match poste {
+                    Poste::Attente => postes.send_modify(|v| {
+                        v[k] = Poste::Ecarte("défaut interne du lanceur".to_string());
+                    }),
+                    Poste::Lance(s) => s.demander_arret(),
+                    Poste::Ecarte(_) => {}
                 }
             }
         }
-        if let Some(r) = raison {
-            postes.send_modify(|v| v[k] = Poste::Ecarte(r));
-            continue;
-        }
-        let reglages = Reglages::du_manifeste(&inscription.instance, inscription.manifeste);
-        let (suivi, fin) = superviser(reglages, entree.clone());
-        postes.send_modify(|v| v[k] = Poste::Lance(suivi));
-        lances.push((k, fin));
     }
     lances
 }
@@ -462,15 +535,13 @@ mod tests {
         o.arreter().await;
     }
 
-    /// Comportement actuel (limite connue, correction en D-05) : un module en attente retient
-    /// les modules qui le suivent dans le plan, même indépendants.
     #[tokio::test(start_paused = true)]
-    async fn module_en_attente_retient_la_suite_du_plan() {
+    async fn module_en_attente_ne_retient_que_ses_dependants() {
         let j = journal();
         let m_a = man("ma", deps(vec![dep("mb", false)]));
         let m_b = man("mb", &[]);
         let m_c = man("mc", &[]);
-        // Ordre du plan : b, a, c. `b` n'appelle jamais `pret()`, donc `a` attend et `c` aussi.
+        // `b` n'appelle jamais `pret()` : `a` attend, `c` (indépendant) est lancé.
         let o = demarrer(vec![
             simple("a", m_a, sage("a", &j)),
             simple("b", m_b, sans_pret("b", &j)),
@@ -478,10 +549,174 @@ mod tests {
         ])
         .unwrap();
         laisser_faire(10).await;
-        assert_eq!(lu(&j), ["lance:b"]);
+        assert_eq!(lu(&j), ["lance:b", "lance:c"]);
+        assert_eq!(
+            etat(&o.etats(), "a").non_lance.as_deref(),
+            Some("en attente de ses prérequis")
+        );
         let etats = o.arreter().await;
+        assert_eq!(etat(&etats, "a").non_lance.as_deref(), Some(RAISON_ARRET));
+        assert_eq!(
+            etat(&etats, "c").sante.as_ref().unwrap().bilan,
+            Some(bilan("propre"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independant_lance_sans_attendre_un_prerequis_lent() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("y", man("my", deps(vec![dep("mx", false)])), sage("y", &j)),
+            simple("x", man("mx", &[]), module("x", Duration::from_secs(5), &j)),
+            simple("z", man("mz", &[]), sage("z", &j)),
+        ])
+        .unwrap();
+        laisser_faire(1).await;
+        assert_eq!(o.suivi("z").unwrap().etat(), EtatModule::EnMarche);
+        assert!(o.suivi("y").is_none());
+        laisser_faire(5).await;
+        assert!(o.suivi("y").is_some());
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plusieurs_prerequis_sont_attendus_ensemble() {
+        let j = journal();
+        let debut = Instant::now();
+        let a = {
+            let j = j.clone();
+            point_entree(move |ctx| {
+                let j = j.clone();
+                async move {
+                    noter(&j, format!("lance:a@{}", debut.elapsed().as_secs()));
+                    ctx.pret();
+                    ctx.arret().await;
+                    Ok(bilan("propre"))
+                }
+            })
+        };
+        let o = demarrer(vec![
+            simple(
+                "a",
+                man("ma", deps(vec![dep("mb", false), dep("mc", false)])),
+                a,
+            ),
+            simple("b", man("mb", &[]), module("b", Duration::from_secs(3), &j)),
+            simple("c", man("mc", &[]), module("c", Duration::from_secs(5), &j)),
+        ])
+        .unwrap();
+        laisser_faire(4).await;
+        assert!(!lu(&j).iter().any(|l| l.starts_with("lance:a")));
+        laisser_faire(4).await;
+        assert!(lu(&j).contains(&"lance:a@5".to_string()));
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arret_dans_l_ordre_inverse_du_plan() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("d", man("md", deps(vec![dep("mp", false)])), sage("d", &j)),
+            simple("p", man("mp", &[]), module("p", Duration::from_secs(5), &j)),
+            simple("q", man("mq", &[]), sage("q", &j)),
+        ])
+        .unwrap();
+        laisser_faire(6).await;
+        let lancements = lu(&j);
+        let pos = |l: &str| lancements.iter().position(|x| x == l).unwrap();
+        assert!(pos("lance:q") < pos("lance:d"));
+        let plan: Vec<String> = o.etats().into_iter().map(|e| e.instance).collect();
+        // d est avant q dans le plan alors qu'il est lancé après lui : l'ordre du plan et du temps diffèrent.
+        let rang = |n: &str| plan.iter().position(|x| x == n).unwrap();
+        assert!(rang("d") < rang("q") && rang("p") < rang("d"));
+        o.arreter().await;
+        let fins: Vec<String> = lu(&j)
+            .into_iter()
+            .filter(|l| l.starts_with("fin:"))
+            .collect();
+        let attendu: Vec<String> = plan.iter().rev().map(|n| format!("fin:{n}")).collect();
+        assert_eq!(fins, attendu);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ecartement_ne_retient_pas_les_independants() {
+        let j = journal();
+        let o = demarrer(vec![
+            simple("y", man("my", deps(vec![dep("mx", false)])), sage("y", &j)),
+            simple(
+                "x",
+                man("mx", &[]),
+                echoue("x", ErreurModule::Permanente("fatal".into()), &j),
+            ),
+            simple("z", man("mz", &[]), sage("z", &j)),
+        ])
+        .unwrap();
+        laisser_faire(1).await;
+        let etats = o.etats();
+        assert_eq!(
+            etat(&etats, "y").non_lance.as_deref(),
+            Some("prérequis `x` : Arrete")
+        );
+        assert_eq!(
+            etat(&etats, "z").sante.as_ref().unwrap().etat,
+            EtatModule::EnMarche
+        );
+        o.arreter().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn orchestre_lache_ne_lance_plus_rien() {
+        let j = journal();
+        let o = demarrer(vec![simple("a", man("ma", &[]), sage("a", &j))]).unwrap();
+        drop(o);
+        laisser_faire(1).await;
+        assert!(lu(&j).is_empty());
+
+        let j = journal();
+        let o = demarrer(vec![
+            simple("a", man("ma", deps(vec![dep("mb", false)])), sage("a", &j)),
+            simple("b", man("mb", &[]), module("b", Duration::from_secs(5), &j)),
+        ])
+        .unwrap();
+        laisser_faire(1).await;
+        drop(o);
+        laisser_faire(10).await;
         assert_eq!(lu(&j), ["lance:b"]);
-        assert_eq!(etat(&etats, "c").non_lance.as_deref(), Some(RAISON_ARRET));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lancement_concurrent_en_multi_thread_se_termine() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let j = journal();
+            let id = |n: usize| -> &'static str { Box::leak(format!("m{n}").into_boxed_str()) };
+            let mut modules = Vec::new();
+            for n in 0..8 {
+                // Chaîne m0 -> m1 -> m2 ; m3 à m7 indépendants.
+                let d = if n < 2 {
+                    deps(vec![dep(id(n + 1), false)])
+                } else {
+                    &[]
+                };
+                modules.push(simple(&format!("i{n}"), man(id(n), d), sage("x", &j)));
+            }
+            let o = demarrer(modules).unwrap();
+            // Les postes sont indexés par place dans le plan.
+            for (k, e) in o.etats().into_iter().enumerate() {
+                let mut rx = o.postes.clone();
+                let _ = rx.wait_for(|v| !matches!(v[k], Poste::Attente)).await;
+                let suivi = o.suivi(&e.instance).unwrap();
+                assert!(suivi.attendre_un(&[EtatModule::EnMarche]).await);
+            }
+            let etats = o.arreter().await;
+            assert_eq!(etats.len(), 8);
+            for e in etats {
+                let s = e.sante.unwrap();
+                assert_eq!(s.etat, EtatModule::Arrete);
+                assert_eq!(s.bilan, Some(bilan("propre")));
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
