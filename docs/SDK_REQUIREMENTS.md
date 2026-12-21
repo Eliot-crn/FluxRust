@@ -59,6 +59,7 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | Q-41 | Quota disque du journal (JRN-31) | Après les mesures (D-09), pas dans D-07b2. | DECIDED (phase D, 21/12/2026) |
 | Q-42 | Identifiants CAN des packs Pico (D-08) | Choisis par le coordinateur dans une plage standard 11 bits réservée à la démo (0x600–0x60F), valeur d'exemple écrite dans ADR-0004, sans lien avec un protocole réel. | DECIDED (phase D, 21/12/2026) |
 | Q-43 | Valeurs de D-09b ; démonstrateur D-08d | Valeurs mesurées sur le bus virtuel publiées au statut « Proposé », aucune valeur par défaut dans le code avant validation du propriétaire. `module_exemple` retiré de `app`, remplacé par le démonstrateur (plan §16.4). | DECIDED (phase D, 21/12/2026) |
+| Q-44 | D-05d : forme du refus des durées, effet du jeton `travaux`, battement hors manifeste | Nouvelle variante `ErreurRegistre::DureeHorsBornes { id, champ }` (précisions, sans ADR). Après une `Echeance`, la part de `travaux` reste prise jusqu'au retrait de la trame par le bus : accepté et documenté. Débordement de `battement_max` pour `superviser` appelé seul : corrigé en D-05b3 (`checked_add`), constat ouvert de gravité basse d'ici là. | DECIDED (phase D, 21/12/2026) |
 
 ## Contradictions relevées en phase A
 
