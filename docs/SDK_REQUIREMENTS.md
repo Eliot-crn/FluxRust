@@ -42,6 +42,9 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | Q-24 | ADR-0002, ADR-0004, CAN_FABRIC_SPEC, démonstrateur | Acceptés après corrections de la relecture Fable. | DECIDED (phase C) |
 | Q-25 | Option tokio `signal` (Ctrl+C, D-03b) | Acceptée malgré Q-20 : ajoute le paquet tiers `signal-hook-registry` (téléchargé, inscrit dans `Cargo.lock`) et fait compiler `mio`. Aucun port. Correction : la première question disait à tort « aucune nouvelle dépendance ». | DECIDED (phase D) |
 | Q-26 | Paquets inscrits par l'option `signal` (D-03b) | Acceptés : errno 0.3.15, mio 1.2.6, signal-hook-registry 1.4.9 (compilés sur Linux) ; wasi 0.11.1, windows-sys 0.61.2, windows-link 0.2.1 (inscrits, non compilés ici). Aucune version existante changée. | DECIDED (phase D) |
+| Q-27 | Échéance de `pret()` (D-05b, MOD §13) | Délai de démarrage ajouté au manifeste (ADR + changement de contrat) : passé ce délai sans `pret()`, le module est arrêté et ses dépendants écartés avec une raison lisible. | DECIDED (phase D, 21/12/2026) |
+| Q-28 | Cascade quand un prérequis tombe en marche (D-05b, MOD §13) | Les dépendants passent `Degrade` et reviennent `EnMarche` quand le prérequis revient ; aucun arrêt en chaîne. | DECIDED (phase D, 21/12/2026) |
+| Q-29 | Validation du niveau 3 de D-05b | Le propriétaire relit l'analyse de menace et le cahier avant le lancement du code, puis donne son accord avant la fusion. | DECIDED (phase D, 21/12/2026) |
 
 ## Contradictions relevées en phase A
 
