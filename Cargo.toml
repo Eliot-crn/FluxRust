@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/app", "crates/journal", "crates/runtime", "packs/modele", "packs/pico-liaison"]
+members = ["crates/core", "crates/app", "crates/journal", "crates/runtime", "packs/modele", "packs/pico-liaison", "packs/pico-requete"]
 
 [workspace.package]
 version = "0.1.0"

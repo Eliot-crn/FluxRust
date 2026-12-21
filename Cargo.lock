@@ -107,6 +107,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxrust-pack-pico-requete"
+version = "0.1.0"
+dependencies = [
+ "fluxrust-core",
+ "fluxrust-pack-pico-liaison",
+ "fluxrust-runtime",
+ "tokio",
+]
+
+[[package]]
 name = "fluxrust-runtime"
 version = "0.1.0"
 dependencies = [
