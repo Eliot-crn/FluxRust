@@ -220,6 +220,11 @@ impl Orchestre {
             .map(|(_, c)| c.instantane())
     }
 
+    /// Pour le harnais : les compteurs de chaque instance survivent à `arreter`.
+    pub(crate) fn compteurs_partages(&self) -> Vec<(String, Arc<Compteurs>)> {
+        self.compteurs.clone()
+    }
+
     /// Poignée d'un module déjà lancé.
     pub fn suivi(&self, instance: &str) -> Option<Suivi> {
         let k = self.instances.iter().position(|i| i == instance)?;
