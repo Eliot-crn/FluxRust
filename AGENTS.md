@@ -54,8 +54,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo +1.85 check --workspace --locked
 ```
 
-Attendu : 619 tests (0 app, 19 core, 7 pack-modele, 40 pack-pico-liaison, 32 pack-pico-requete, 389 runtime, 132 journal).
-`cargo run -p fluxrust` ne s'arrête que par Ctrl+C (D-07b3). Contrôle : `timeout --preserve-status -s INT 3 cargo run -p fluxrust --locked` se termine par « arrêt normal », code 0 (sans `--preserve-status`, `timeout` rend 124). La ligne `[rejeu]` varie selon les lancements : ne rien en exiger. Il écrit dans `std::env::temp_dir()/fluxrust-journal` (suit `TMPDIR`).
+Attendu : 624 tests (5 app, 19 core, 7 pack-modele, 40 pack-pico-liaison, 32 pack-pico-requete, 389 runtime, 132 journal).
+`cargo run -p fluxrust --locked` se termine seul (moins d'une seconde sur ce poste, ce n'est pas une mesure). Contrôle : dernière ligne de la sortie standard « démonstration complète », code 0. Un écart à l'un des quatre constats donne « démonstration en échec », l'écart sur la sortie d'erreur et le code 1. Ctrl+C donne « arrêt demandé », code 0. Il écrit un dossier neuf `donnees/demonstration/run-<secondes>-<pid>/` sous le dossier courant (ignoré par git depuis la racine) et ne supprime rien : les dossiers s'accumulent, à retirer par le propriétaire. Les lignes `bus N : Actif -> Arrete` de la sortie d'erreur viennent de la `Fabric` : ne rien en exiger.
 Un contrôle non lancé se déclare « NON EXÉCUTÉ » avec la raison, jamais « OK ».
 Le job Windows de `ci.yml` (compilation seulement) n'est pas repris ici : aucun support Windows promis.
 
@@ -124,7 +124,7 @@ Pas de changement silencieux. Spécification incomplète ou contradictoire : s'a
 | Niveau | Portée | Exigence | Exemple du dépôt |
 |---|---|---|---|
 | 0 | Documents, exemples, métadonnées | Relecture par l'auteur ; liens et commandes vérifiés | ce fichier |
-| 1 | Code sans effet sur un contrat, un cycle de vie ou une durabilité | Relecture indépendante du diff ; tests ciblés | `module_exemple`, `crates/app/src/main.rs:7` |
+| 1 | Code sans effet sur un contrat, un cycle de vie ou une durabilité | Relecture indépendante du diff ; tests ciblés | le démonstrateur, `crates/app/src/main.rs` (D-08d) |
 | 2 | Cycle de vie, concurrence, durabilité du journal, limites de ressources, API publique | Relecture spécialisée indépendante ; tests des chemins d'erreur | `crates/journal` ; `superviser` dans `crates/app` (B-13) |
 | 3 | Frontière de droits, isolation, opération privilégiée | Relecture indépendante ; analyse de menace ; accord du propriétaire | ADR des domaines de panne et de droits (B-07) |
 

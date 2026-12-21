@@ -322,7 +322,7 @@ Essai : au-delà de la limite : `Quarantaine`, plus de relance automatique ; his
 **MOD-38 : adaptation des modules actuels.**
 Doit : un module actuel `Result<(), String>` se branche par un adaptateur : `Ok(())` devient `Ok(Bilan)` ; `Err(texte)` devient `ErreurModule::Transitoire(texte)` (comportement actuel : relance, A:27). L'adaptateur appelle `pret()` avant de lancer le module.
 État actuel : écart, A:7, A:18, J:285.
-Essai : `module_exemple` (A:7) inscrit par l'adaptateur se comporte comme avant.
+Essai : `adaptateur_garde_le_comportement_ancien` (`crates/runtime/src/superviseur.rs`). `app` n'utilise plus `adapter` depuis D-08d (`module_exemple` retiré, Q-43).
 
 ## 11. Harnais et conformité (Q-13)
 
