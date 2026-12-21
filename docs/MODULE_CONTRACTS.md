@@ -328,32 +328,32 @@ Essai : `module_exemple` (A:7) inscrit par l'adaptateur se comporte comme avant.
 
 **MOD-39 : runtime d'essai.**
 Doit : un runtime d'essai (phase D) démarre des modules avec des bus et des liens virtuels, horloge en pause, sans port ni système d'exploitation particulier.
-État actuel : n'existe pas ; les tests utilisent `tokio::test(start_paused = true)` (A:93-94) sans runtime d'essai.
+État actuel : fait (D-06b). `fluxrust_runtime::harnais` : `Banc::monter(PlanEssai)` monte des bus virtuels, des liens, des espaces et des modules par le vrai `Orchestre` ; `demonter` rend un `RapportBanc`. Horloge en pause exigée de l'appelant, non vérifiée. Essai : `banc_demarre_et_arrete_un_module_vide`.
 Essai : le harnais lui-même démarre et arrête un module vide.
 
 **MOD-40 : essais de droits.**
 Doit : pour chaque capacité de D5 : accès déclaré et lié accepté ; accès non déclaré refusé ; accès déclaré mais non lié refusé ; refus compté et tracé (MOD-20).
-État actuel : n'existe pas.
+État actuel : fait (D-06b). Accordé : `chaque_capacite_declaree_et_liee_est_accordee`. Non déclaré : `chaque_service_sans_besoin_declare_est_refuse_compte_et_trace`. Déclaré non lié : `besoin_declare_non_lie_refuse_le_banc` (par le banc, un refus d'assemblage `RoleNonLie` ; `ErreurService::NonLie` reste couvert dans `contexte.rs`). Aussi : `droit_de_lire_ne_donne_pas_celui_d_ecrire`, `module_n_atteint_pas_les_ressources_d_un_autre`.
 Essai : plan §8.3 n° 4, n° 25.
 
 **MOD-41 : essais de manifeste invalide.**
 Doit : un essai par variante de `ErreurRegistre` (MOD-03, MOD-05 à MOD-11) ; aucun module ne démarre.
-État actuel : n'existe pas.
+État actuel : fait (D-06b). `chaque_variante_du_registre_refuse_le_banc` : un test à 14 cas, gardé par un `match` sans bras `_`.
 Essai : plan §8.3 n° 10, n° 14.
 
 **MOD-42 : essai d'arrêt sous délai.**
 Doit : l'arrêt est traité dans chaque état où une tâche existe (`Demarrage`, `EnMarche`, `Degrade`, `Relance`). Un module qui répond à `arret()`, un qui l'ignore, un qui panique pendant l'arrêt : état final `Arrete`, dans le délai, bilan correct.
-État actuel : n'existe pas.
+État actuel : fait (D-06b). `arret_dans_chaque_etat_rend_arrete_dans_le_delai`, `module_sourd_est_interrompu_au_delai`, `panique_pendant_l_arret_rend_arrete_avec_bilan_incomplet`.
 Essai : plan §8.3 n° 9, n° 12.
 
 **MOD-43 : panique contenue.**
 Doit : une panique dans un module ne relance aucun autre module (domaine 1). La limite de D2 est écrite dans l'essai : un abort ou un blocage de thread ne sont pas couverts.
-État actuel : acquis pour la relance (A:72, A:78) ; l'indépendance des autres modules n'a pas d'essai (un seul module, A:41).
+État actuel : fait (D-06b). `panique_d_un_module_ne_relance_pas_l_autre` (limite de D2 écrite dans l'essai), `panique_relance_avec_attente_croissante_puis_quarantaine`.
 Essai : deux modules ; l'un panique ; l'autre n'est pas relancé ; plan §8.3 n° 8, n° 21.
 
 **MOD-44 : scénarios du plan §8.3.**
 Doit : le harnais couvre les scénarios n° 4 (accès non autorisé), 8 (panique, relance, backoff), 9 (arrêt non répondu), 10 (dépendance absente, cyclique, incompatible, en échec), 12 (annulation à chaque phase), 14 (manifeste invalide), 21 (panique isolée), 25 (accès à un autre module) et 27 (pack ajouté sans modifier le runtime).
-État actuel : n'existe pas.
+État actuel : fait (D-06b). Table `TABLE` de `harnais.rs`, liée à la compilation ; essai `table_des_scenarios_sans_ligne_vide`. Noms : « Précisions de la phase D (D-06b) ».
 Essai : une table scénario → essai du harnais, sans ligne vide.
 
 ## 12. Table de couverture
@@ -498,6 +498,61 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - Arrêt d'un prérequis seul par son `Suivi` alors qu'il est en panne : pendant l'attente de relance, ses dépendants restent `Degrade` ; pendant le `Demarrage` de la relance, ils reviennent `EnMarche`. À revoir avec la remise en marche par l'opérateur (Q-36).
 - A7b : fermé aussi pour `superviser` seul. Un `battement_max` qui déborde vaut « aucune surveillance ».
 
+## Précisions de la phase D (D-06b, harnais d'essai et de conformité, niveau 2, 22/12/2026)
+
+- Le harnais est le module public `fluxrust_runtime::harnais`, toujours compilé, sans `pub use` : un pack écrit `fluxrust_runtime::harnais::…`, et seulement dans ses essais (A1, A2). Ferme le point ouvert d'ADR-0003 §5 : ni crate à part, ni option cargo (Q-20). Aucun ADR (A13).
+- Types publics ajoutés : `BusEssai`, `PlanEssai`, `ErreurBanc`, `Banc`, `RapportModule`, `RapportBanc`, `Ecart`. Fonctions : `module_essai`, `ecarts_de_conformite`. `API` reste 0.1.0.
+- `orchestre.rs` gagne un accesseur `pub(crate) compteurs_partages` (A8) : c'est le seul interne lu par le harnais. Les compteurs se lisent après l'arrêt.
+- `Banc::monter` : `Fabric::new(Horloge::avec_epoque(0))`, un `ReseauVirtuel` par bus (non relançable, pas de pilote fautif, A4), puis `Orchestre::demarrer`. Erreurs : `ErreurBanc::Reseau`, `Bus` ou `Assemblage`. Toute sortie en erreur arrête la `Fabric` déjà montée avant de rendre : aucune tâche ne reste (essai `att_monter_en_erreur_ne_laisse_aucune_tache`). À appeler dans un runtime tokio.
+- L'horloge doit être en pause (`#[tokio::test(start_paused = true)]`). Le harnais ne la met pas en pause et ne le vérifie pas (A3) : sans pause, tout marche en temps réel. Reproductible à un seul thread seulement.
+- `BusEssai::neutre(nom, graine)` porte des données d'essai, pas des cibles (A12, Q-43, OWN-08) : `ReglagesVirtuels::neutres(64, false)`, `capacite_emission` 16, `delai_frein` nul, `attente_reconnexion` 10 ms, `seuil_degrade` 3, `backend_id` = `nom`.
+- `Banc::attendre(instance, etat, limite)` voit l'état courant. Tant que le module n'est pas lancé, il sonde une fois par milliseconde simulée (A9). Instance inconnue ou module écarté : `false` à la limite ; supervision finie sans l'état : `false` aussitôt. Le sondage coûte du temps réel : environ 24 µs par milliseconde simulée (une mesure, en debug, sur le poste de relecture). La limite est ramenée à 3600 s simulées (`LIMITE_MAX`, constante de structure) : sans ce plafond, `Duration::MAX` ne tombait jamais, même en pause (D06B-02).
+- `Banc::demonter` arrête les modules dans l'ordre inverse du lancement, puis lit les compteurs, puis les `Instantane` des bus, puis arrête la `Fabric`. Il dure au pire la somme des `delai_arret`. `fabric_arretee` est faux si la `Fabric` était encore partagée. `RapportBanc::modules` suit l'ordre de lancement de l'orchestre (prérequis d'abord), pas celui de `PlanEssai::modules`.
+- `RapportModule::refus` vient du `Suivi` relevé juste avant l'arrêt. En multi-thread, un module lancé dans cet intervalle aurait une liste vide ; ses compteurs (`refus_droits`) restent exacts et l'écart `Refus` est quand même rendu. À un seul thread, le cas n'existe pas.
+- `ecarts_de_conformite(rapport, instance)` est pure (A10) ; liste vide = conforme. Dans l'ordre : `Inconnu` (seul) ; `NonLance(raison)` (seul ; raison vide pour un rapport écrit à la main sans santé ni raison) ; `PasEnMarche` ; `Relance { lancements }` ; `PasArrete(etat)` ; `SansBilan` ou `BilanIncomplet` ; `Refus { droits, indisponibles }` ; `BudgetRefuse(nom)` pour `file_entree`, `sessions`, `travaux`, `disque_octets` ; `BudgetGarde(nom)` pour `file_entree`, `sessions`, `travaux`. `disque_octets.courant` n'est pas contrôlé : il garde sa dernière valeur par contrat.
+- Ce que `ecarts_de_conformite` ne voit pas : un module qui finit de lui-même avant l'arrêt demandé (`Sante::raison` vaut « fin normale », admis par Q-34 ; pas d'écart `FinSpontanee`, décision du coordinateur) ; un passage par `Degrade` ; une tâche détachée (liste d'audit, point 5) ; un `abort`, un blocage de thread, une boucle sans `.await` (ADR-0001 D2, MOD-22) ; `fabric_arretee`, qui se lit sur le rapport. Elle vaut pour un passage court : l'historique garde 32 transitions.
+- Un passage sur le banc ne prouve rien sur du matériel (MOD-32, plan §8.1).
+- MOD-41 tient en un test à 14 cas (A6). MOD-40 « déclaré mais non lié » est un refus d'assemblage par le banc (A7).
+- Scénario 27 : preuve partielle ici (A11). `module_s_ajoute_par_une_inscription_seule` montre qu'un module s'ajoute par un `ModuleALancer` et son `LienAssemble` ; le point d'entrée du premier module est le même dans les deux plans. Preuve complète : D-08a et D-08c.
+- Hors périmètre, à demander par un pack : pilote fautif ou bus relançable sur le banc (D-08b), charge et endurance (D-09, phase E).
+
+Table de MOD-44 (table `TABLE` de `harnais.rs`, liée à la compilation) :
+
+| Scénario §8.3 | Essais de `harnais.rs` |
+|---|---|
+| 4 | `chaque_service_sans_besoin_declare_est_refuse_compte_et_trace`, `droit_de_lire_ne_donne_pas_celui_d_ecrire` |
+| 8 | `panique_relance_avec_attente_croissante_puis_quarantaine` |
+| 9 | `module_sourd_est_interrompu_au_delai` |
+| 10 | `chaque_variante_du_registre_refuse_le_banc`, `dependance_en_echec_ecarte_le_dependant` |
+| 12 | `arret_dans_chaque_etat_rend_arrete_dans_le_delai`, `panique_pendant_l_arret_rend_arrete_avec_bilan_incomplet` |
+| 14 | `chaque_variante_du_registre_refuse_le_banc` |
+| 21 | `panique_d_un_module_ne_relance_pas_l_autre` |
+| 25 | `module_n_atteint_pas_les_ressources_d_un_autre` |
+| 27 | `module_s_ajoute_par_une_inscription_seule` |
+
+Les 29 scénarios du plan §8.3 (MOD-44 n'exige que les neuf ci-dessus ; noms hors harnais relevés par recherche, pas relus) :
+
+| N° | Où |
+|---|---|
+| 1, 2 | `bus.rs` : `deux_bus_ne_se_melangent_pas`, `emission_ne_fuit_pas_vers_un_autre_bus` ; `contexte.rs` : `abonnement_ne_recoit_que_son_bus` ; harnais : `bus_du_banc_relie_le_pair_au_module` |
+| 3 | `bus.rs` : `filtre_demande_restreint`, `plusieurs_filtres_se_combinent_en_ou` ; « beaucoup de modules » : D-08d |
+| 4, 8, 9, 10, 12, 14, 21, 25, 27 | harnais, table de MOD-44 |
+| 5 | `bus.rs` : `abonne_lent_en_telemetrie_ne_gene_pas_les_autres` |
+| 6 | `bus.rs` : `telemetrie_signale_la_perte_et_continue`, `strict_sans_frein_ferme_au_debordement`, `strict_avec_frein_attend_puis_livre`, `file_d_emission_pleine_refuse_aussitot` |
+| 7 | `bus.rs` : `deconnexion_puis_reconnexion`, `le_frein_d_un_bus_ne_retarde_pas_un_autre_bus` |
+| 11, 16, 17 | pas encore : D-08d, D-09a, phase E |
+| 13 | `journal` : `base_occupee_et_disque_plein_ont_leur_cause`, `strict_reessaie_puis_echoue`, `session_restee_ouverte_devient_interrompue_au_demarrage` |
+| 15 | `registre.rs` : `refuse_une_capacite_inconnue`, `refuse_une_capacite_privilegiee`, `refuse_un_role_non_lie` ; harnais : `besoin_declare_non_lie_refuse_le_banc`, `chaque_variante_du_registre_refuse_le_banc` |
+| 18 | règle de chaque cahier (« régressions à garder vertes ») |
+| 19 | contrôles d'`AGENTS.md` §5 |
+| 20 | phase E (accord du propriétaire pour installer la cible) |
+| 22 | limite écrite, sans essai (MOD-22, ADR-0001 D2) |
+| 23 | hors programme (Q-10) |
+| 24 | D-08b |
+| 26 | reporté (MOD-18 : révoquer = arrêter) |
+| 28 | `registre.rs` : `refuse_une_dependance_incompatible`, `refuse_un_cycle_de_dependances` ; D-08c |
+| 29 | harnais : `liens_du_banc_relient_deux_modules` ; `contexte.rs` : `lien_virtuel_remplace_le_lien_memoire_sans_changer_le_module` ; D-08c |
+
 ## Liste d'audit des packs (Q-35, Q-49)
 
 La frontière des droits est une frontière d'API : un module Rust du même processus peut la contourner. Elle ne vaut que si chaque pack est relu avec cette liste, obligatoire dès `packs/modele` (D-08a). Tout point non tenu est un refus de l'audit, sauf accord écrit du propriétaire.
@@ -507,7 +562,7 @@ La frontière des droits est une frontière d'API : un module Rust du même proc
 3. Aucun état global : pas de `static` mutable ou à mutabilité intérieure (`Atomic*`, `Mutex`, `OnceLock`, `thread_local!`), pas de `Box::leak`, pas de `std::mem::forget` sur une poignée.
 4. Aucun accès direct au système : `std::fs`, `std::net`, `std::process`, `std::env`, `std::thread`, `tokio::fs`, `tokio::net`, `tokio::process`. Les fichiers passent par le dossier de `ctx.stockage`.
 5. Aucune tâche détachée : pas de `tokio::spawn` ni `spawn_blocking` dont la poignée n'est pas tenue et attendue par la tâche du module (un `JoinSet` lâché avec lui convient).
-6. Aucun usage de `Fabric`, `Orchestre`, `superviser`, `lien_memoire`, `lien_virtuel` : un module ne reçoit ses ressources que de son `ModuleContext`.
+6. Aucun usage de `Fabric`, `Orchestre`, `superviser`, `lien_memoire`, `lien_virtuel` : un module ne reçoit ses ressources que de son `ModuleContext`. `fluxrust_runtime::harnais` n'apparaît que dans les essais du pack (`#[cfg(test)]` ou `tests/`), à vérifier par une recherche.
 7. Chaque rôle du manifeste est utilisé, chaque service appelé a son rôle : pas de droit demandé « au cas où ».
 8. Budgets du manifeste justifiés par le code (nombre d'abonnements, tailles de files, émissions simultanées).
 9. Aucune trame, aucun message, aucune valeur de configuration dans `ctx.log`, dans un texte d'`ErreurModule` ni dans un `Bilan`.
