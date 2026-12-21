@@ -1,0 +1,39 @@
+# Décisions attendues du propriétaire — valeurs de D-09b
+
+- Date : 21/12/2026. Résumé d'une page de [`PROFILES_AND_VALUES.md`](PROFILES_AND_VALUES.md), qui fait foi : chaque question `QP-nn` y est détaillée (options, conséquences, ligne `VAL-nn` qui la fonde).
+- **Rien n'est dans le code, rien n'est décidé.** Toutes les valeurs sont au statut « Proposé » (Q-43). Les recommandations sont celles de l'architecte.
+
+## Ce que vous avez devant vous
+
+Des mesures faites sur ce seul poste, avec des bus simulés en mémoire, sur des essais courts. Le document en tire 27 valeurs proposées et dit pourquoi 16 autres ne peuvent pas l'être.
+
+## À décider en premier
+
+- **QP-14 — Ces chiffres sont-ils des seuils à tenir ou de simples repères ?** Recommandation : repères, tant qu'aucun essai de longue durée n'a tourné. Cette réponse fixe la portée de toutes les suivantes.
+
+## Les valeurs
+
+- **QP-01 — Débit maximal (« stress ») : 32 000 trames par seconde ?** C'est le plus haut débit tenu sans décrocher ni perdre de trame ; à 64 000, un essai sur six tombe à 38 000. Recommandation : oui.
+- **QP-02 — Profils léger, nominal, lourd : 2 000, 8 000, 16 000 ?** Ce sont trois points réellement mesurés. Recommandation : oui.
+- **QP-03 — Latences : les pires valeurs mesurées, sans marge ?** Entre 0,02 et 0,07 ms de l'envoi à la lecture. Une marge serait votre choix, pas une mesure. Recommandation : sans marge.
+- **QP-05 — File d'un abonné de 64 trames : conseil du guide ou valeur du code ?** Recommandation : conseil du guide, sans toucher au code.
+- **QP-06 — Journal : accepter environ 39 000 trames écrites par seconde comme limite, et 26 ms comme plancher du délai d'arrêt ?** 39 000 est le chiffre le plus prudent ; sur des essais plus longs, on mesure 52 000. Le journal suit donc le profil stress. Recommandation : oui, et prévoir une mesure de l'arrêt sur signal.
+- **QP-07 — Combien de temps garder les captures ?** Vous seul pouvez le dire. Ordre de grandeur pour un bus : 0,4 Go par heure au léger, 6,8 Go par heure au stress, soit 10 à 163 Go par jour ; ces chiffres sont plutôt bas (§7.2 du document). Pas de recommandation.
+- **QP-08 — Durées des échanges de l'exemple Pico (0,06 à 1,4 ms) : simples repères ?** Recommandation : oui.
+
+## Trois corrections de code proposées, aucune commencée
+
+- **QP-09 — Journal lent à l'ouverture quand un fichier contient beaucoup de sessions.** 0,7 ms pour 1 000 sessions, 6,6 ms pour 10 000. Recommandation : laisser, sauf si vous prévoyez plus de 1 000 lancements de capture par jour.
+- **QP-10 — Le programme d'essai s'arrête net entre 8 000 et 16 000 modules inscrits.** Recommandation : corriger (parcours itératif), ce qui évite de choisir un plafond.
+- **QP-15 — La mesure en réception est fausse.** Le bus simulé ajoute lui-même 1 ms d'attente. Recommandation : corriger le bus simulé, puis refaire la mesure ; sans cela, aucun profil de réception.
+
+## Organisation
+
+- **QP-04 — Frein du niveau strict : le laisser à zéro tant qu'il n'est pas mesuré ?** Recommandation : oui.
+- **QP-11 — Garder les plafonds de sûreté actuels, faute de mesure contraire ?** Recommandation : oui.
+- **QP-12 — Ordre des prochaines campagnes de mesure : celui déjà accepté ?** Recommandation : oui.
+- **QP-13 — Où ranger les valeurs validées ?** Recommandation : dans l'application et le guide, pas dans les bibliothèques.
+
+## Comment répondre
+
+Une réponse par question (la lettre de l'option suffit). Le coordinateur les consigne dans `SDK_REQUIREMENTS.md` ; alors seulement les statuts de `PROFILES_AND_VALUES.md` changent, ligne par ligne. L'application au code est un autre paquet.

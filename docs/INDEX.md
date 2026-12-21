@@ -17,6 +17,8 @@ Spécifications et décisions (les fichier:ligne cités dans les documents des p
 - `CAN_FABRIC_SPEC.md` — bus CAN logiciel et bus virtuel déterministe (FAB-01 à FAB-26).
 - `decisions/ADR-0004-carte-des-protocoles-et-pack-exemple.md` — carte des 7 familles de protocoles, protocole d'exemple Pico (tient lieu de `PROTOCOL_MODULES.md`).
 - `DEMONSTRATOR_AND_BENCHMARKS.md` — démonstrateur SDK et méthode de mesure.
+- `PROFILES_AND_VALUES.md` — profils, latences et valeurs proposés à partir de la campagne au calme de D-09a (D-09b). Statut « Proposé » : aucune valeur n'est validée ni dans le code ; questions QP-01 à QP-15 pour le propriétaire.
+- `DECISIONS_ATTENDUES.md` — résumé d'une page pour le propriétaire : les quinze décisions attendues sur `PROFILES_AND_VALUES.md`, en langage simple.
 - `decisions/ADR-0005-api-du-journal-v1.md` — API publique du journal v1 (erreurs sans SQLite, capture, sessions, trous).
 - `decisions/ADR-0006-delai-de-demarrage-et-cascade.md` — délai de démarrage au manifeste et cascade `Degrade`.
 - `decisions/ADR-0007-fin-abonnement-panne.md` — fin d'un abonnement : distinguer la panne du bus de son arrêt.

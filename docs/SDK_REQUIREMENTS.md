@@ -21,10 +21,10 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | ID | Question | Décision | Statut |
 |---|---|---|---|
 | Q-05 | Machine de référence | Ce poste : Manjaro, noyau 7.3.4, 8 cœurs, 12 Gio. Les chiffres ne valent que pour lui. | DECIDED |
-| Q-06 | Profils de trafic | Les agents mesurent sur la machine de référence et proposent léger / nominal / lourd / stress ; le propriétaire valide. | DECIDED (méthode) ; valeurs OPEN |
-| Q-07 | Latences prioritaires | Même méthode que Q-06 : mesurer, proposer p50/p95/p99, faire valider. | DECIDED (méthode) ; valeurs OPEN |
+| Q-06 | Profils de trafic | Les agents mesurent sur la machine de référence et proposent léger / nominal / lourd / stress ; le propriétaire valide. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b), statut « Proposé ». Valeurs `OPEN` jusqu'à la réponse du propriétaire (QP-01, QP-02). | DECIDED (méthode) ; valeurs OPEN |
+| Q-07 | Latences prioritaires | Même méthode que Q-06 : mesurer, proposer p50/p95/p99, faire valider. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b), statut « Proposé ». Valeurs `OPEN` jusqu'à la réponse du propriétaire (QP-03). | DECIDED (méthode) ; valeurs OPEN |
 | Q-08 | Classes de perte | Deux niveaux. **Strict** : aucune perte silencieuse, on freine ou on échoue explicitement. **Télémétrie** : perte permise si comptée et marquée comme trou. | DECIDED |
-| Q-09 | Place du journal | Module optionnel (pas un service du cœur), avec les deux niveaux de Q-08. Débits, rétention et disque : mesurés puis proposés. | DECIDED ; valeurs OPEN |
+| Q-09 | Place du journal | Module optionnel (pas un service du cœur), avec les deux niveaux de Q-08. Débits, rétention et disque : mesurés puis proposés. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b), statut « Proposé ». Valeurs `OPEN` jusqu'à la réponse du propriétaire (QP-06, QP-07). | DECIDED ; valeurs OPEN |
 | Q-10 | Isolation par processus | ADR seulement. Modules dans un seul processus, avec droits et quotas ; processus séparés conçus, pas codés. | DECIDED |
 | Q-11 | Budgets de ressources | Mesurés + refus : files, sessions et travail en cours bornés par module, refus explicite au-delà, compteurs visibles. Pas de limite dure mémoire/CPU. | DECIDED |
 | Q-12 | Distribution des modules | Intégrés au workspace, déclarés par manifeste. Pas de signature ni de chargement externe. | DECIDED |
