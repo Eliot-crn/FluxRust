@@ -1,0 +1,16 @@
+[package]
+name = "fluxrust-pack-pico-liaison"
+description = "Pack Pico, couche liaison : un message découpé en trames CAN, relayé vers un lien entre modules."
+license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fluxrust-core.workspace = true
+fluxrust-runtime.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+# test-util : horloge simulée pour les essais sur le banc.
+tokio = { workspace = true, features = ["test-util"] }
