@@ -43,7 +43,7 @@ Avant de committer : fmt + clippy + tests doivent passer.
 - `ErreurJournal` (aucun type SQLite exposé) : `Base(String)`, `Occupee` (base tenue par un autre processus au-delà de l'attente), `Plein`, `Trame(DriverError)` (ligne relue invalide), `NonRepresentable`, `Dossier(io::Error)`, `Nom(String)`, `Version(i64)` (fichier plus récent que la version connue), `Schema(String)` (colonnes de `trames` inattendues, ou texte d'état ou de cause inconnu).
 - Format v1 : tables `sessions` et `trous`, `PRAGMA user_version` = 1 ; un fichier v0 est migré à l'ouverture en écriture et lu tel quel en lecture seule. Une version plus récente ou une table `trames` inattendue est refusée avant toute écriture.
 - Sessions et trous : `version()` ; `ouvrir_session(flux, Niveau, debut_us) -> id` ; `clore_session(id, EtatSession, fin_us, Compteurs)` (refuse `Ouverte` et une session déjà close) ; `ecrire_trou(&Trou)` ; `derniere_session(flux)` ; `sessions(flux)` ; `trous_par(flux, voir)` ; `interrompre_session(id, maintenant_us)` (passe une session `ouverte` à `interrompue` et écrit le trou `arret_non_propre`, en une transaction). Types : `Niveau`, `EtatSession`, `Cause` (méthode `texte()`), `Compteurs`, `Session`, `Trou`. Fichier v0 en lecture : `sessions` vide, `trous_par` sans appel, `version()` = 0.
-- `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture (horodatage = heure de dépilement du flux, pas de réception sur le bus, JRN-27) ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance ; `synchronous = FULL`.
+- `async fn enregistrer(chemin: PathBuf, flux: &'static str, reglages: ReglagesCapture, rx) -> Result<BilanCapture, ErreurCapture>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture (horodatage = heure de dépilement du flux, pas de réception sur le bus, JRN-27) ; `synchronous = FULL`. Strict = échec à la première perte (`Err(Perte { cause, bilan })`, session `echouee`) ; télémétrie = la capture continue ; chaque perte est une ligne de `trous`. `ReglagesCapture { niveau, tentatives }` (`tentatives` ≥ 1, essais d'écriture d'un lot en strict ; 0 = `ErreurCapture::Reglage`). `BilanCapture { session, etat, compteurs, trous, fin_incomplete, fusions_en_echec }` + `complet()` ; `observees = commitees + perdues`. `ErreurCapture` : `Reglage`, `Ouverture(ErreurJournal)`, `Perte { cause, bilan }` (aussi pour une panique de la tâche d'écriture, cause `PaniqueEcriture`). Une session par fichier du jour. Au démarrage : fusion des `-wal`, session `ouverte` laissée par un arrêt brutal passée à `interrompue`, trou `relance` après une session `echouee`. `Journal::derniere_trame(flux)` rend `(id, horodatage)` de la dernière trame.
 - `enregistrer` et `ecrire_lot` n'enregistrent pas une trame FD ou distante : `ecrire_lot` rend `ErreurJournal::NonRepresentable` sans rien écrire, `enregistrer` l'écarte et la compte perdue (Q-21).
 - `async fn rejouer(chemin: PathBuf, flux: &'static str, tx: Sender<CanFrame>, facteur: f64) -> Result<(), String>` : rejoue avec les écarts réels / `facteur` ; pause plafonnée à `ECART_MAX` (10 s) ; facteur ≤ 0 ou NaN → `Err` ; `chemin` = base sans date (`donnees/enregistreur.db`) : lit tous les fichiers `<nom>-AAAA-MM-JJ.db` dans l'ordre, trou entre jours compris ; aucun fichier → `Err` (ne crée rien) ; lit trame par trame (pas de chargement complet).
 - `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::Delai` (seule variante ; la fermeture du flux est impossible, `tx` étant emprunté). Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
@@ -61,7 +61,8 @@ let _ = tokio::join!(fin_bus, fin_ui);   // attendre tous les JoinHandle, jamais
 ```rust
 let dossier = journal::Dossier::ouvrir("donnees")?;   // ou .expect
 let fichier = dossier.fichier("enregistreur")?;
-superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journal::enregistrer(fichier.clone(), "bus", rx) }),
+let reglages = journal::ReglagesCapture { niveau: journal::Niveau::Telemetrie, tentatives: 1 };
+superviser("enregistrement", move || { let rx = pour_journal.subscribe(); let (f, r) = (fichier.clone(), reglages); async move { journal::enregistrer(f, "bus", r, rx).await.map(|_| ()).map_err(|e| e.to_string()) } }),
 ```
 **Rejouer** : `journal::rejouer(fichier.clone(), "bus", tx.clone(), 1.0)` dans un `superviser`. Ne pas rejouer sur le flux qu'on enregistre en même temps (doublons).
 
@@ -79,7 +80,7 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journa
 - Reproductibilité du bus virtuel = même nom, même graine, mêmes réglages, mêmes appels, horloge en pause, runtime à un seul thread ⇒ mêmes trames aux mêmes instants ; rien n'est garanti en multi-thread.
 
 ## 8. Pièges connus
-- `enregistrer` s'abonne dans la fabrique : une relance re-souscrit, les trames entre-temps sont perdues. Les erreurs d'écriture ne relancent pas le module ; une erreur d'ouverture, si.
+- `enregistrer` s'abonne dans la fabrique : une relance re-souscrit, les trames entre-temps sont perdues. Il ne rend plus `Result<(), String>` : pour `superviser`, convertir (`.map(|_| ()).map_err(|e| e.to_string())`). Télémétrie : une erreur d'écriture ne relance pas le module ; une erreur d'ouverture, si. Strict : la première perte rend `Err`, donc le superviseur relance et un trou `relance` est écrit.
 - `suivant` saute les pertes (`Lagged`) : ne jamais lire avec `recv()` + `?`.
 - Pour relire un enregistrement, passer par `lire_par` (une trame à la fois), jamais un `Vec` de tout le fichier.
 - Après Ctrl+C, les dernières trames peuvent être dans `-wal` : copier `.db`, `-wal`, `-shm` ensemble. Le démarrage suivant fusionne le `-wal` (point de contrôle). Un arrêt propre reste à faire (§9).
@@ -87,7 +88,7 @@ superviser("enregistrement", move || { let rx = pour_journal.subscribe(); journa
 - `Dossier::fichier` ne contrôle pas quel module écrit quel fichier : c'est le système de fichiers qui décide des droits.
 - Tests exécutés ici en root : les refus de droits ne sont pas testés.
 - Pilote SocketCAN (banc) sans `SO_RCVBUF` : 6 à 24 % de trames perdues sur `vcan0`, même à 10 Mbit/s. Un plafond de débit seul ne suffit pas. Avec `SO_RCVBUF` 4 Mio : 0 perte (détail §11).
-- Une trame FD ou distante n'est pas enregistrée par le journal actuel (comptée perdue dans `trames_perdues()`).
+- Une trame FD ou distante n'est pas enregistrée par le journal actuel (comptée perdue, trou `non_representable`).
 
 ## 9. Non fait / hors périmètre actuel
 Bus virtuel en mémoire (B-10, non fait) · pilote d'interface (hors périmètre, C-01) · configuration depuis fichier · arrêt propre sur Ctrl+C · mesure de débit sous charge · chiffrement des données enregistrées.

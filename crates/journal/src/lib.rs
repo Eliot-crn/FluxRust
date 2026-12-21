@@ -1,26 +1,16 @@
 //! Aide pour les modules d'enregistrement, de rejeu et de handshake.
 //! Tout est local : un fichier SQLite, aucun serveur, aucun réseau.
 
-use fluxrust_core::{signaler_pertes, suivant, suivant_avec, CanFrame, DriverError};
+use fluxrust_core::{suivant, CanFrame, DriverError};
 use rusqlite::ffi::ErrorCode;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 /// Trames écrites en une seule transaction.
 const LOT: usize = 256;
-
-/// Trames perdues depuis le démarrage (tous modules confondus) : erreurs d'écriture, trames sautées
-/// faute de place dans la file d'`enregistrer`, trames FD ou distantes écartées (Q-21).
-static TRAMES_PERDUES: AtomicU64 = AtomicU64::new(0);
-
-/// Nombre de trames perdues par `enregistrer`.
-pub fn trames_perdues() -> u64 {
-    TRAMES_PERDUES.load(Ordering::Relaxed)
-}
 
 /// Le format actuel ne garde ni les drapeaux FD ni la trame distante (Q-21).
 fn non_representable(trame: &CanFrame) -> bool {
@@ -402,6 +392,11 @@ impl Journal {
         Ok(())
     }
 
+    /// `id` et horodatage de la dernière trame du flux, s'il y en a une.
+    pub fn derniere_trame(&self, flux: &str) -> Result<Option<(i64, i64)>, ErreurJournal> {
+        derniere_trame_de(&self.conn, flux)
+    }
+
     /// Passe les trames du flux une à une, dans l'ordre d'écriture, sans tout charger.
     /// `voir` renvoie `false` pour arrêter la lecture.
     pub fn lire_par(
@@ -521,14 +516,7 @@ impl Journal {
             .ok_or_else(|| {
                 ErreurJournal::Base(format!("session {session} absente ou déjà close"))
             })?;
-        let derniere: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT id, horodatage_us FROM trames WHERE flux = ?1 ORDER BY id DESC LIMIT 1",
-                params![flux],
-                |l| Ok((l.get(0)?, l.get(1)?)),
-            )
-            .optional()
-            .map_err(base)?;
+        let derniere = derniere_trame_de(&tx, &flux)?;
         tx.execute(
             "UPDATE sessions SET etat = 'interrompue', fin_us = ?2 WHERE id = ?1",
             params![session, maintenant_us],
@@ -652,6 +640,16 @@ impl Journal {
     }
 }
 
+fn derniere_trame_de(conn: &Connection, flux: &str) -> Result<Option<(i64, i64)>, ErreurJournal> {
+    conn.query_row(
+        "SELECT id, horodatage_us FROM trames WHERE flux = ?1 ORDER BY id DESC LIMIT 1",
+        params![flux],
+        |l| Ok((l.get(0)?, l.get(1)?)),
+    )
+    .optional()
+    .map_err(base)
+}
+
 fn ajouter_trou(conn: &Connection, trou: &Trou) -> Result<(), ErreurJournal> {
     conn.execute(
         "INSERT INTO trous (session, flux, apres_trame, debut_us, fin_us, nombre, cause)
@@ -706,9 +704,6 @@ fn controler(conn: &Connection) -> Result<i64, ErreurJournal> {
     Ok(version)
 }
 
-/// Fichier ouvert pour un jour UTC (nombre de jours depuis 1970-01-01).
-type Ouvert = (i64, Journal);
-
 /// Jour UTC d'un horodatage en microsecondes.
 fn jour_de(horodatage_us: i64) -> i64 {
     horodatage_us.div_euclid(86_400_000_000)
@@ -748,93 +743,718 @@ fn finir(j: Journal) -> Result<(), ErreurJournal> {
     Ok(())
 }
 
-/// Écrit `lot` dans le fichier de chaque jour (UTC). Un lot qui passe minuit est coupé en deux.
-/// Ouvre le fichier du jour au besoin et referme le précédent. `ecrites` compte les trames validées.
-fn ecrire_par_jour(
-    base: &Path,
-    flux: &str,
-    courant: &mut Option<Ouvert>,
-    lot: &[(i64, CanFrame)],
-    ecrites: &mut usize,
-) -> Result<(), ErreurJournal> {
-    let mut debut = 0;
-    while debut < lot.len() {
-        let jour = jour_de(lot[debut].0);
-        let fin = debut
-            + lot[debut..]
-                .iter()
-                .take_while(|(h, _)| jour_de(*h) == jour)
-                .count();
-        if courant.as_ref().map(|(j, _)| *j) != Some(jour) {
-            if let Some((_, ancien)) = courant.take() {
-                finir(ancien)?;
-            }
-            *courant = Some((jour, Journal::ouvrir(fichier_du_jour(base, jour))?));
-        }
-        if let Some((_, j)) = courant.as_mut() {
-            j.ecrire_lot(flux, &lot[debut..fin])?;
-            *ecrites += fin - debut;
-        }
-        debut = fin;
-    }
-    Ok(())
+/// Réglages d'une capture. Aucune valeur par défaut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReglagesCapture {
+    pub niveau: Niveau,
+    /// En strict : nombre total d'essais d'écriture d'un lot avant l'échec (au moins 1 ; 1 = aucun nouvel essai).
+    /// Ignoré en télémétrie.
+    pub tentatives: u32,
 }
 
-/// Module supervisé : écrit chaque trame du flux dans la base, par lots.
-/// Un fichier par jour UTC : `<nom>-AAAA-MM-JJ.db`, à côté de `chemin`.
-/// S'arrête proprement (`Ok`) quand le flux est fermé.
+/// Ce qu'une capture a fait. Compteurs sur toute la capture, tous fichiers du jour confondus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BilanCapture {
+    /// `id` de la dernière session ouverte (dans le dernier fichier du jour écrit).
+    pub session: i64,
+    /// État de cette session à la fin.
+    pub etat: EtatSession,
+    pub compteurs: Compteurs,
+    /// Nombre de lignes écrites dans `trous` par cette capture.
+    pub trous: u64,
+    /// Vrai si la fin n'a pas pu être écrite en entier : trou resté non écrit, session non close,
+    /// ou sortie du mode WAL en échec.
+    pub fin_incomplete: bool,
+    /// Fichiers dont la fusion du `-wal` a échoué au démarrage.
+    pub fusions_en_echec: u64,
+}
+
+impl BilanCapture {
+    /// Aucune perte dans cette capture et fin écrite en entier.
+    /// Un trou `relance` écrit au démarrage ne la rend pas incomplète.
+    pub fn complet(&self) -> bool {
+        self.compteurs.perdues == 0 && !self.fin_incomplete
+    }
+}
+
+/// Échec d'une capture.
+#[derive(Debug)]
+pub enum ErreurCapture {
+    /// Réglage refusé (`tentatives` nul).
+    Reglage(&'static str),
+    /// Le fichier du jour n'a pas pu être ouvert, ou la session n'a pas pu être ouverte.
+    Ouverture(ErreurJournal),
+    /// Perte en niveau strict, ou panique de la tâche d'écriture (les deux niveaux).
+    Perte { cause: Cause, bilan: BilanCapture },
+}
+
+impl std::fmt::Display for ErreurCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reglage(m) => write!(f, "réglage de capture refusé : {m}"),
+            Self::Ouverture(e) => write!(f, "ouverture de la capture impossible : {e}"),
+            Self::Perte { cause, bilan } => write!(
+                f,
+                "capture arrêtée sur une perte ({}) : {} trames observées, {} perdues",
+                cause.texte(),
+                bilan.compteurs.observees,
+                bilan.compteurs.perdues
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ErreurCapture {}
+
+const ZERO: Compteurs = Compteurs {
+    observees: 0,
+    commitees: 0,
+    perdues: 0,
+};
+
+fn plus(a: Compteurs, b: Compteurs) -> Compteurs {
+    Compteurs {
+        observees: a.observees.saturating_add(b.observees),
+        commitees: a.commitees.saturating_add(b.commitees),
+        perdues: a.perdues.saturating_add(b.perdues),
+    }
+}
+
+/// Cause du trou écrit après l'échec d'une écriture.
+fn cause_de(e: &ErreurJournal) -> Cause {
+    match e {
+        ErreurJournal::Occupee => Cause::BaseOccupee,
+        ErreurJournal::Plein => Cause::DisquePlein,
+        _ => Cause::EcritureEchec,
+    }
+}
+
+/// Une perte à écrire dans `trous`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Marque {
+    cause: Cause,
+    nombre: u64,
+    debut_us: i64,
+    fin_us: i64,
+}
+
+impl Marque {
+    /// Ajoute `autre` (même cause) à cette marque.
+    fn absorber(&mut self, autre: &Marque) {
+        self.nombre = self.nombre.saturating_add(autre.nombre);
+        self.debut_us = self.debut_us.min(autre.debut_us);
+        self.fin_us = self.fin_us.max(autre.fin_us);
+    }
+}
+
+/// Un élément du lot, dans l'ordre d'arrivée.
+#[derive(Debug, Clone, Copy)]
+enum Element {
+    Trame(i64, CanFrame),
+    Perte(Marque),
+}
+
+impl Element {
+    fn instant(&self) -> i64 {
+        match self {
+            Self::Trame(h, _) => *h,
+            Self::Perte(m) => m.debut_us,
+        }
+    }
+
+    fn nombre(&self) -> u64 {
+        match self {
+            Self::Trame(..) => 1,
+            Self::Perte(m) => m.nombre,
+        }
+    }
+}
+
+/// Ajoute une perte au lot ; deux pertes de même cause qui se suivent fusionnent.
+fn noter_perte(lot: &mut Vec<Element>, cause: Cause, nombre: u64, instant: i64) {
+    let marque = Marque {
+        cause,
+        nombre,
+        debut_us: instant,
+        fin_us: instant,
+    };
+    match lot.last_mut() {
+        Some(Element::Perte(m)) if m.cause == cause => m.absorber(&marque),
+        _ => lot.push(Element::Perte(marque)),
+    }
+}
+
+/// État d'une capture côté écriture. Copiable sans la connexion : si la tâche d'écriture panique,
+/// la dernière copie connue sert à finir la capture.
+#[derive(Debug, Clone)]
+struct Suivi {
+    /// Jour UTC du fichier courant ; `None` : aucun fichier ouvert.
+    jour: Option<i64>,
+    /// Session courante ; 0 : aucune.
+    session: i64,
+    etat: EtatSession,
+    /// Compteurs décidés depuis la dernière session close.
+    compteurs: Compteurs,
+    /// Compteurs des sessions déjà closes de la capture.
+    total: Compteurs,
+    trous: u64,
+    /// Trous non écrits, au plus un par cause (JRN-11).
+    attente: Vec<Marque>,
+    fin_incomplete: bool,
+    fusions_en_echec: u64,
+    /// Une série d'échecs d'écriture est en cours (un seul log à l'entrée, un à la sortie, JRN-12).
+    en_panne: bool,
+    perdues_serie: u64,
+}
+
+impl Suivi {
+    fn neuf() -> Self {
+        Self {
+            jour: None,
+            session: 0,
+            etat: EtatSession::Ouverte,
+            compteurs: ZERO,
+            total: ZERO,
+            trous: 0,
+            attente: Vec::new(),
+            fin_incomplete: false,
+            fusions_en_echec: 0,
+            en_panne: false,
+            perdues_serie: 0,
+        }
+    }
+
+    fn bilan(&self) -> BilanCapture {
+        BilanCapture {
+            session: self.session,
+            etat: self.etat,
+            compteurs: plus(self.total, self.compteurs),
+            trous: self.trous,
+            fin_incomplete: self.fin_incomplete,
+            fusions_en_echec: self.fusions_en_echec,
+        }
+    }
+
+    /// Échec d'écriture de `n` trames. Vrai au premier échec d'une série : c'est lui qu'on logue.
+    fn entrer_en_panne(&mut self, n: u64) -> bool {
+        self.perdues_serie = self.perdues_serie.saturating_add(n);
+        let premier = !self.en_panne;
+        self.en_panne = true;
+        premier
+    }
+
+    /// Écriture réussie. Rend le nombre de trames perdues pendant la série qui se termine, s'il y en avait une.
+    fn sortir_de_panne(&mut self) -> Option<u64> {
+        if !self.en_panne {
+            return None;
+        }
+        self.en_panne = false;
+        Some(std::mem::take(&mut self.perdues_serie))
+    }
+
+    /// Garde un trou non écrit, fusionné avec celui de même cause.
+    fn mettre_en_attente(&mut self, marque: Marque) {
+        match self.attente.iter_mut().find(|m| m.cause == marque.cause) {
+            Some(m) => m.absorber(&marque),
+            None => self.attente.push(marque),
+        }
+    }
+}
+
+/// La partie bloquante d'une capture : fichier du jour, session, écriture, trous.
+struct Ecrivain {
+    base: PathBuf,
+    flux: &'static str,
+    reglages: ReglagesCapture,
+    journal: Option<Journal>,
+    suivi: Suivi,
+}
+
+impl Ecrivain {
+    fn nouveau(base: PathBuf, flux: &'static str, reglages: ReglagesCapture) -> Self {
+        Self {
+            base,
+            flux,
+            reglages,
+            journal: None,
+            suivi: Suivi::neuf(),
+        }
+    }
+
+    /// Connexion du fichier courant, rouverte si elle a été abandonnée (JRN-20).
+    fn connexion(&mut self) -> Result<&mut Journal, ErreurJournal> {
+        if self.journal.is_none() {
+            let jour = self
+                .suivi
+                .jour
+                .ok_or_else(|| ErreurJournal::Base("aucun fichier du jour ouvert".into()))?;
+            self.journal = Some(Journal::ouvrir(fichier_du_jour(&self.base, jour))?);
+        }
+        self.journal
+            .as_mut()
+            .ok_or_else(|| ErreurJournal::Base("connexion absente".into()))
+    }
+
+    /// Passe au fichier de `jour` : close la session du fichier quitté, ouvre une session dans le nouveau.
+    fn changer_de_jour(&mut self, jour: i64) -> Result<(), ErreurJournal> {
+        if self.suivi.jour == Some(jour) {
+            return Ok(());
+        }
+        if self.suivi.jour.is_some() {
+            self.quitter_le_jour();
+        }
+        let mut j = Journal::ouvrir(fichier_du_jour(&self.base, jour))?;
+        let id = j.ouvrir_session(self.flux, self.reglages.niveau, maintenant_us())?;
+        self.journal = Some(j);
+        self.suivi.jour = Some(jour);
+        self.suivi.session = id;
+        self.suivi.etat = EtatSession::Ouverte;
+        Ok(())
+    }
+
+    fn quitter_le_jour(&mut self) {
+        if self.suivi.session != 0 {
+            if let Err(e) = self.clore(EtatSession::Close) {
+                eprintln!("[enregistrement] {} : session non close : {e}", self.flux);
+                self.suivi.fin_incomplete = true;
+            }
+        }
+        self.suivi.total = plus(self.suivi.total, self.suivi.compteurs);
+        self.suivi.compteurs = ZERO;
+        self.sortir_du_wal();
+        self.suivi.jour = None;
+        self.suivi.session = 0;
+    }
+
+    /// Referme le fichier courant hors du mode WAL ; un échec est loggé et marque la fin incomplète.
+    fn sortir_du_wal(&mut self) {
+        let resultat = match self.connexion() {
+            Ok(_) => match self.journal.take() {
+                Some(j) => finir(j),
+                None => Ok(()),
+            },
+            Err(e) => Err(e),
+        };
+        self.journal = None;
+        if let Err(e) = resultat {
+            eprintln!("[enregistrement] {} : sortie du mode WAL : {e}", self.flux);
+            self.suivi.fin_incomplete = true;
+        }
+    }
+
+    fn clore(&mut self, etat: EtatSession) -> Result<(), ErreurJournal> {
+        let (session, compteurs) = (self.suivi.session, self.suivi.compteurs);
+        let resultat = self
+            .connexion()
+            .and_then(|j| j.clore_session(session, etat, maintenant_us(), compteurs));
+        match resultat {
+            Ok(()) => {
+                self.suivi.etat = etat;
+                Ok(())
+            }
+            Err(e) => {
+                self.journal = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Écrit un groupe de trames, avec les essais du niveau strict. La connexion est rouverte à chaque essai.
+    fn ecrire_groupe(&mut self, groupe: &[(i64, CanFrame)]) -> Result<(), ErreurJournal> {
+        let flux = self.flux;
+        let essais = match self.reglages.niveau {
+            Niveau::Strict => self.reglages.tentatives.max(1),
+            Niveau::Telemetrie => 1,
+        };
+        let mut resultat = Err(ErreurJournal::Base("aucun essai d'écriture".into()));
+        for _ in 0..essais {
+            resultat = self.connexion().and_then(|j| j.ecrire_lot(flux, groupe));
+            if resultat.is_ok() {
+                break;
+            }
+            self.journal = None;
+        }
+        resultat
+    }
+
+    /// Écrit un trou à sa place : `apres_trame` = dernière trame du flux dans le fichier courant.
+    fn ecrire_marque(&mut self, m: &Marque) -> Result<(), ErreurJournal> {
+        let (flux, session) = (self.flux, self.suivi.session);
+        let resultat = self.connexion().and_then(|j| {
+            let apres = j.derniere_trame(flux)?.map(|(id, _)| id);
+            j.ecrire_trou(&Trou {
+                session,
+                flux: flux.to_string(),
+                apres_trame: apres,
+                debut_us: m.debut_us,
+                fin_us: m.fin_us,
+                nombre: Some(m.nombre),
+                cause: m.cause,
+            })
+        });
+        match resultat {
+            Ok(()) => {
+                self.suivi.trous += 1;
+                Ok(())
+            }
+            Err(e) => {
+                self.journal = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Écrit un trou, ou le garde en attente s'il ne peut pas l'être.
+    fn ecrire_ou_attendre(&mut self, m: Marque) {
+        if let Err(e) = self.ecrire_marque(&m) {
+            let premier = self.suivi.attente.is_empty();
+            if premier {
+                eprintln!(
+                    "[enregistrement] {} : trou {} non écrit, gardé en attente : {e}",
+                    self.flux,
+                    m.cause.texte()
+                );
+            }
+            self.suivi.mettre_en_attente(m);
+        }
+    }
+
+    /// Écrit les trous en attente ; au premier échec, le reste attend encore.
+    fn vider_attente(&mut self) {
+        let en_attente = std::mem::take(&mut self.suivi.attente);
+        let mut reste = en_attente.into_iter();
+        while let Some(m) = reste.next() {
+            if self.ecrire_marque(&m).is_err() {
+                self.suivi.mettre_en_attente(m);
+                for autre in reste {
+                    self.suivi.mettre_en_attente(autre);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Écrit les éléments dans l'ordre : trames par groupes, trous à leur place.
+    /// Rend la cause de la première trame que l'écriture n'a pas pu enregistrer.
+    fn ecrire(&mut self, elements: &[Element]) -> Option<Cause> {
+        self.vider_attente();
+        let mut premiere = None;
+        let mut i = 0;
+        while i < elements.len() {
+            match elements[i] {
+                Element::Trame(h, _) => {
+                    let jour = jour_de(h);
+                    let groupe: Vec<(i64, CanFrame)> = elements[i..]
+                        .iter()
+                        .map_while(|e| match e {
+                            Element::Trame(h, t) if jour_de(*h) == jour => Some((*h, *t)),
+                            _ => None,
+                        })
+                        .collect();
+                    i += groupe.len();
+                    let n = groupe.len() as u64;
+                    let resultat = self
+                        .changer_de_jour(jour)
+                        .and_then(|()| self.ecrire_groupe(&groupe));
+                    self.suivi.compteurs.observees += n;
+                    match resultat {
+                        Ok(()) => {
+                            self.suivi.compteurs.commitees += n;
+                            if let Some(p) = self.suivi.sortir_de_panne() {
+                                eprintln!(
+                                    "[enregistrement] {} : écriture rétablie, {p} trames perdues pendant la panne",
+                                    self.flux
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let cause = cause_de(&e);
+                            self.suivi.compteurs.perdues += n;
+                            if self.suivi.entrer_en_panne(n) {
+                                eprintln!(
+                                    "[enregistrement] {} : écriture en panne : {e}",
+                                    self.flux
+                                );
+                            }
+                            premiere.get_or_insert(cause);
+                            let debut = groupe.first().map_or(0, |(h, _)| *h);
+                            let fin = groupe.last().map_or(0, |(h, _)| *h);
+                            self.ecrire_ou_attendre(Marque {
+                                cause,
+                                nombre: n,
+                                debut_us: debut,
+                                fin_us: fin,
+                            });
+                        }
+                    }
+                }
+                Element::Perte(m) => {
+                    i += 1;
+                    if let Err(e) = self.changer_de_jour(jour_de(m.debut_us)) {
+                        eprintln!("[enregistrement] {} : fichier du jour : {e}", self.flux);
+                    }
+                    self.suivi.compteurs.observees += m.nombre;
+                    self.suivi.compteurs.perdues += m.nombre;
+                    self.ecrire_ou_attendre(m);
+                }
+            }
+        }
+        premiere
+    }
+
+    /// Fin de capture : trous restants, session, sortie du mode WAL (§4.5, §4.8).
+    /// `echec` : la session finit `echouee` ; sinon `close`, sauf s'il reste un trou non écrit.
+    fn terminer(&mut self, echec: bool) {
+        self.vider_attente();
+        let reste = !self.suivi.attente.is_empty();
+        if reste {
+            self.suivi.fin_incomplete = true;
+        }
+        // JRN-11 : avec un trou non écrit, la session reste `ouverte` (le démarrage suivant la marque `interrompue`).
+        if !reste && self.suivi.session != 0 {
+            let etat = if echec {
+                EtatSession::Echouee
+            } else {
+                EtatSession::Close
+            };
+            if let Err(e) = self.clore(etat) {
+                eprintln!("[enregistrement] {} : session non close : {e}", self.flux);
+                self.suivi.fin_incomplete = true;
+            }
+        }
+        self.sortir_du_wal();
+    }
+}
+
+/// Démarrage (§4.1), dans une tâche bloquante : fusion des `-wal`, reprise des sessions
+/// laissées par la capture précédente, ouverture du fichier d'aujourd'hui et de sa session.
+fn demarrer(
+    base: &Path,
+    flux: &'static str,
+    reglages: ReglagesCapture,
+) -> Result<Ecrivain, ErreurCapture> {
+    let mut ecrivain = Ecrivain::nouveau(base.to_path_buf(), flux, reglages);
+    for (fichier, e) in fusionner_wal(base) {
+        eprintln!(
+            "[enregistrement] {flux} : fusion du -wal de {} en échec : {e}",
+            fichier.display()
+        );
+        ecrivain.suivi.fusions_en_echec += 1;
+    }
+    let aujourdhui = jour_de(maintenant_us());
+    let fichier_d_aujourdhui = fichier_du_jour(base, aujourdhui);
+    let mut relance_depuis = None;
+    match fichiers_du_flux(base) {
+        Ok(fichiers) => {
+            if let Some(dernier) = fichiers.last() {
+                match reprendre(dernier, &fichier_d_aujourdhui, flux) {
+                    Ok(echouee) => relance_depuis = echouee,
+                    Err(e) => eprintln!(
+                        "[enregistrement] {flux} : reprise de {} impossible : {e}",
+                        dernier.display()
+                    ),
+                }
+            }
+        }
+        Err(ErreurJournal::Dossier(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("[enregistrement] {flux} : fichiers existants illisibles : {e}"),
+    }
+    ecrivain
+        .changer_de_jour(aujourdhui)
+        .map_err(ErreurCapture::Ouverture)?;
+    if let Some(debut_us) = relance_depuis {
+        let (session, flux_nom) = (ecrivain.suivi.session, ecrivain.flux);
+        let j = ecrivain.connexion().map_err(ErreurCapture::Ouverture)?;
+        let apres = j
+            .derniere_trame(flux_nom)
+            .map_err(ErreurCapture::Ouverture)?
+            .map(|(id, _)| id);
+        j.ecrire_trou(&Trou {
+            session,
+            flux: flux_nom.to_string(),
+            apres_trame: apres,
+            debut_us,
+            fin_us: maintenant_us(),
+            nombre: None,
+            cause: Cause::Relance,
+        })
+        .map_err(ErreurCapture::Ouverture)?;
+        ecrivain.suivi.trous += 1;
+    }
+    Ok(ecrivain)
+}
+
+/// Reprise dans le dernier fichier du jour : une session `ouverte` devient `interrompue` ;
+/// pour une session `echouee`, rend sa fin (un trou `relance` sera écrit). Hors d'aujourd'hui,
+/// le fichier est refermé hors du mode WAL.
+fn reprendre(fichier: &Path, aujourdhui: &Path, flux: &str) -> Result<Option<i64>, ErreurJournal> {
+    let mut j = Journal::ouvrir(fichier)?;
+    let mut echouee = None;
+    match j.derniere_session(flux)? {
+        Some(s) if s.etat == EtatSession::Ouverte => {
+            j.interrompre_session(s.id, maintenant_us())?
+        }
+        Some(s) if s.etat == EtatSession::Echouee => echouee = Some(s.fin_us.unwrap_or(s.debut_us)),
+        _ => {}
+    }
+    if fichier.file_name() != aujourdhui.file_name() {
+        finir(j)?;
+    }
+    Ok(echouee)
+}
+
+/// Fin d'une capture dont la tâche d'écriture a paniqué (§4.6) : le lot en cours est perdu
+/// (`n` éléments, depuis `debut_us`), le trou est écrit, la session finit `echouee`.
+fn apres_panique(
+    base: PathBuf,
+    flux: &'static str,
+    reglages: ReglagesCapture,
+    mut suivi: Suivi,
+    n: u64,
+    debut_us: i64,
+) -> BilanCapture {
+    suivi.compteurs.observees += n;
+    suivi.compteurs.perdues += n;
+    let mut ecrivain = Ecrivain::nouveau(base, flux, reglages);
+    ecrivain.suivi = suivi;
+    ecrivain.ecrire_ou_attendre(Marque {
+        cause: Cause::PaniqueEcriture,
+        nombre: n,
+        debut_us,
+        fin_us: maintenant_us(),
+    });
+    ecrivain.terminer(true);
+    ecrivain.suivi.bilan()
+}
+
+/// Ce que le flux a donné à l'instant.
+enum Recu {
+    Trame(CanFrame),
+    Retard(u64),
+    Ferme,
+    /// Rien de disponible (lecture sans attente seulement).
+    Vide,
+}
+
+/// Range ce que le flux a donné dans le lot : trame, ou perte (retard, trame FD ou distante).
+/// En strict, la première perte arrête la lecture.
+fn accueillir(
+    recu: Recu,
+    lot: &mut Vec<Element>,
+    strict: bool,
+    lecture: &mut bool,
+    premiere_perte: &mut Option<Cause>,
+) {
+    let maintenant = maintenant_us();
+    let perte = match recu {
+        Recu::Trame(t) if non_representable(&t) => Some((Cause::NonRepresentable, 1)),
+        Recu::Trame(t) => {
+            lot.push(Element::Trame(maintenant, t));
+            None
+        }
+        Recu::Retard(n) => Some((Cause::AbonneLent, n)),
+        Recu::Ferme => {
+            *lecture = false;
+            None
+        }
+        Recu::Vide => None,
+    };
+    if let Some((cause, n)) = perte {
+        noter_perte(lot, cause, n, maintenant);
+        if strict {
+            premiere_perte.get_or_insert(cause);
+            *lecture = false;
+        }
+    }
+}
+
+/// Module supervisé : écrit chaque trame du flux dans la base, par lots, et chaque perte connue dans `trous`.
+/// Un fichier par jour UTC : `<nom>-AAAA-MM-JJ.db`, à côté de `chemin` ; chaque fichier a sa session.
+/// Télémétrie : la capture continue après une perte. Strict : elle s'arrête à la première perte
+/// (`Err(ErreurCapture::Perte)`, session `echouee`). Un flux fermé se termine par `Ok(bilan)`.
 /// La lecture continue pendant qu'un lot s'écrit : l'heure d'une trame est celle où l'enregistreur la sort du flux (pas la réception sur le bus), comprimée sous charge.
-/// Une erreur d'écriture est signalée et le lot perdu ; le module ne redémarre pas pour cela.
-/// Un message perdu (abonné trop lent) n'est pas enregistré : voir `suivant`.
+/// `observees = commitees + perdues` à la fin, et chaque perte est une ligne de `trous`
+/// (ou, si elle n'a pas pu être écrite, `fin_incomplete`).
 pub async fn enregistrer(
     chemin: PathBuf,
     flux: &'static str,
+    reglages: ReglagesCapture,
     mut rx: broadcast::Receiver<CanFrame>,
-) -> Result<(), String> {
-    let aujourdhui = jour_de(maintenant_us());
+) -> Result<BilanCapture, ErreurCapture> {
+    if reglages.tentatives == 0 {
+        return Err(ErreurCapture::Reglage("tentatives : au moins 1"));
+    }
+    let strict = reglages.niveau == Niveau::Strict;
     // Ouverture hors du thread async : SQLite peut attendre 5 s un autre processus.
-    // Le point de contrôle fusionne les trames restées dans le fichier annexe après un arrêt brutal (Ctrl+C).
-    let racine = chemin.clone();
-    let mut journal: Option<Ouvert> = Some(
-        tokio::task::spawn_blocking(move || -> Result<Ouvert, ErreurJournal> {
-            let j = Journal::ouvrir(fichier_du_jour(&racine, aujourdhui))?;
-            j.conn
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                .map_err(base)?;
-            Ok((aujourdhui, j))
-        })
+    let base = chemin.clone();
+    let demarre = tokio::task::spawn_blocking(move || demarrer(&base, flux, reglages))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?,
-    );
-    let mut lot: Vec<(i64, CanFrame)> = Vec::new();
-    // Une écriture en cours : rend le fichier ouvert, le nombre de trames perdues et le résultat.
-    type Ecriture = JoinHandle<(Option<Ouvert>, usize, Result<(), ErreurJournal>)>;
+        .map_err(|e| ErreurCapture::Ouverture(ErreurJournal::Base(e.to_string())))??;
+    let mut connu = demarre.suivi.clone();
+    let mut ecrivain = Some(demarre);
+    let mut lot: Vec<Element> = Vec::new();
+    // Une écriture en cours, et ce qu'elle porte (nombre d'éléments, premier instant) si elle panique.
+    type Ecriture = JoinHandle<(Ecrivain, Option<Cause>)>;
     let mut ecriture: Option<Ecriture> = None;
-    let mut ouvert = true;
+    let mut en_cours = (0u64, 0i64);
+    let mut lecture = true;
+    let mut premiere_perte: Option<Cause> = None;
     loop {
-        // Une seule écriture à la fois (SQLite est bloquant, elle tourne hors de l'async).
-        if ecriture.is_none() && !lot.is_empty() {
-            let a_ecrire = std::mem::take(&mut lot);
-            let mut courant = journal.take();
-            let base = chemin.clone();
-            ecriture = Some(tokio::task::spawn_blocking(move || {
-                let mut ecrites = 0;
-                let resultat = ecrire_par_jour(&base, flux, &mut courant, &a_ecrire, &mut ecrites);
-                // Seules les trames non écrites sont perdues (un lot qui passe minuit peut être écrit en partie).
-                (courant, a_ecrire.len() - ecrites, resultat)
-            }));
-        }
-        if ecriture.is_none() && !ouvert {
-            // Sortie du mode WAL : le fichier se relit ensuite sans fichier annexe, même hors d'un dossier écrivable.
-            if let Some((_, j)) = journal.take() {
-                // SQLite peut attendre 5 s un autre processus : hors du thread async.
-                tokio::task::spawn_blocking(move || finir(j))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+        // Ce qui est déjà disponible entre dans le lot sans attendre : les pertes qui se suivent fusionnent.
+        while lecture && lot.len() < LOT {
+            let recu = match rx.try_recv() {
+                Ok(t) => Recu::Trame(t),
+                Err(broadcast::error::TryRecvError::Lagged(n)) => Recu::Retard(n),
+                Err(broadcast::error::TryRecvError::Closed) => Recu::Ferme,
+                Err(broadcast::error::TryRecvError::Empty) => Recu::Vide,
+            };
+            if matches!(recu, Recu::Vide) {
+                break;
             }
-            return Ok(());
+            accueillir(recu, &mut lot, strict, &mut lecture, &mut premiere_perte);
+        }
+        // Une seule écriture à la fois (SQLite est bloquant, elle tourne hors de l'async).
+        if ecriture.is_none() {
+            if let Some(mut ec) = ecrivain.take() {
+                if !lot.is_empty() {
+                    let a_ecrire = std::mem::take(&mut lot);
+                    connu = ec.suivi.clone();
+                    en_cours = (
+                        a_ecrire.iter().map(Element::nombre).sum(),
+                        a_ecrire.first().map_or(0, Element::instant),
+                    );
+                    ecriture = Some(tokio::task::spawn_blocking(move || {
+                        #[cfg(test)]
+                        if ec.flux == "panique-ecriture" {
+                            panic!("panique simulée");
+                        }
+                        let cause = ec.ecrire(&a_ecrire);
+                        (ec, cause)
+                    }));
+                } else if !lecture {
+                    // Fin : plus rien à lire ni à écrire.
+                    let echec = premiere_perte.is_some();
+                    connu = ec.suivi.clone();
+                    en_cours = (0, maintenant_us());
+                    let fini = tokio::task::spawn_blocking(move || {
+                        ec.terminer(echec);
+                        ec.suivi.bilan()
+                    })
+                    .await;
+                    let bilan = match fini {
+                        Ok(b) => b,
+                        Err(_) => {
+                            apres_panique_async(&chemin, flux, reglages, &connu, en_cours).await
+                        }
+                    };
+                    return match premiere_perte {
+                        Some(cause) => Err(ErreurCapture::Perte { cause, bilan }),
+                        None => Ok(bilan),
+                    };
+                } else {
+                    ecrivain = Some(ec);
+                }
+            }
         }
         tokio::select! {
             // La branche est désactivée sans écriture : `pending` ne sert jamais.
@@ -846,24 +1466,55 @@ pub async fn enregistrer(
             },
                 if ecriture.is_some() => {
                 ecriture = None;
-                let (j, perdues, resultat) = fini.map_err(|e| e.to_string())?;
-                journal = j;
-                if let Err(e) = resultat {
-                    TRAMES_PERDUES.fetch_add(perdues as u64, Ordering::Relaxed);
-                    eprintln!("[enregistrement] {flux} : {perdues} trames perdues : {e}");
+                match fini {
+                    Ok((ec, cause)) => {
+                        connu = ec.suivi.clone();
+                        ecrivain = Some(ec);
+                        if let (true, Some(c)) = (strict, cause) {
+                            premiere_perte.get_or_insert(c);
+                            lecture = false;
+                        }
+                    }
+                    Err(_) => {
+                        let bilan =
+                            apres_panique_async(&chemin, flux, reglages, &connu, en_cours).await;
+                        return Err(ErreurCapture::Perte { cause: Cause::PaniqueEcriture, bilan });
+                    }
                 }
             }
-            trame = suivant_avec(&mut rx, |n| {
-                TRAMES_PERDUES.fetch_add(n, Ordering::Relaxed);
-                signaler_pertes(n);
-            }), if ouvert && lot.len() < LOT => match trame {
-                Some(t) if non_representable(&t) => {
-                    TRAMES_PERDUES.fetch_add(1, Ordering::Relaxed);
-                    signaler_pertes(1);
-                }
-                Some(t) => lot.push((maintenant_us(), t)),
-                None => ouvert = false,
-            },
+            recu = rx.recv(), if lecture && lot.len() < LOT => {
+                let recu = match recu {
+                    Ok(t) => Recu::Trame(t),
+                    Err(broadcast::error::RecvError::Lagged(n)) => Recu::Retard(n),
+                    Err(broadcast::error::RecvError::Closed) => Recu::Ferme,
+                };
+                accueillir(recu, &mut lot, strict, &mut lecture, &mut premiere_perte);
+            }
+        }
+    }
+}
+
+async fn apres_panique_async(
+    chemin: &Path,
+    flux: &'static str,
+    reglages: ReglagesCapture,
+    connu: &Suivi,
+    (n, debut_us): (u64, i64),
+) -> BilanCapture {
+    let (base, suivi) = (chemin.to_path_buf(), connu.clone());
+    match tokio::task::spawn_blocking(move || {
+        apres_panique(base, flux, reglages, suivi, n, debut_us)
+    })
+    .await
+    {
+        Ok(bilan) => bilan,
+        Err(_) => {
+            // Même la reprise a paniqué : bilan de ce qui était connu, fin non écrite.
+            let mut suivi = connu.clone();
+            suivi.compteurs.observees += n;
+            suivi.compteurs.perdues += n;
+            suivi.fin_incomplete = true;
+            suivi.bilan()
         }
     }
 }
@@ -909,8 +1560,6 @@ fn fichiers_du_flux(base: &Path) -> Result<Vec<PathBuf>, ErreurJournal> {
 /// Fusionne le `-wal` de chaque fichier du jour de `base` qui en a un, puis le sort du mode WAL (JRN-17).
 /// Rend les fichiers en échec ; un échec n'arrête pas les autres. Aucun fichier : liste vide.
 /// Connexion directe : un fichier ancien n'est pas migré ici.
-// Appelée par ses tests seulement dans D-07a1 : le démarrage la branchera ensuite.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fusionner_wal(base: &Path) -> Vec<(PathBuf, ErreurJournal)> {
     let fichiers = match fichiers_du_flux(base) {
         Ok(f) => f,
@@ -1066,6 +1715,13 @@ mod tests {
         }
     }
 
+    fn telemetrie() -> ReglagesCapture {
+        ReglagesCapture {
+            niveau: Niveau::Telemetrie,
+            tentatives: 1,
+        }
+    }
+
     fn chemin_test(nom: &str) -> PathBuf {
         std::env::temp_dir().join(format!("journal-test-{}-{nom}.db", std::process::id()))
     }
@@ -1132,7 +1788,9 @@ mod tests {
         }
         // Émetteur fermé : `enregistrer` lit les trames déjà en file, puis s'arrête.
         drop(tx);
-        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
+        enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
 
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
         rejouer(chemin.clone(), "bus", sortie, 1.0).await.unwrap();
@@ -1188,11 +1846,12 @@ mod tests {
         tx.send(trame(1)).unwrap();
         tx.send(trame(2)).unwrap();
         drop(tx);
-        let avant = trames_perdues();
         // Les erreurs sont signalées, mais le module ne tombe pas : il s'arrête à la fermeture.
-        assert!(enregistrer(chemin.clone(), "bus", rx).await.is_ok());
-        // Les deux trames perdues sont comptées (>= car le compteur est global aux tests).
-        assert!(trames_perdues() >= avant + 2);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        // Les deux trames perdues sont comptées, exactement.
+        assert_eq!((bilan.compteurs.observees, bilan.compteurs.perdues), (2, 2));
         // Le déclencheur a bien bloqué les écritures : aucune ligne.
         assert_eq!(
             Journal::ouvrir_lecture(du_jour(&chemin))
@@ -1211,14 +1870,14 @@ mod tests {
         effacer(&chemin);
         // File de 2 : 5 trames envoyées d'un coup, donc 3 sautées avant que le module lise.
         let (tx, rx) = canal::<CanFrame>(2);
-        let avant = trames_perdues();
         for i in 1..=5 {
             tx.send(trame(i)).unwrap();
         }
         drop(tx);
-        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
-        // `>=` : d'autres tests peuvent aussi compter des pertes en même temps.
-        assert!(trames_perdues() >= avant + 3);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        assert_eq!(bilan.compteurs.perdues, 3);
         assert_eq!(
             Journal::ouvrir(du_jour(&chemin))
                 .unwrap()
@@ -1272,6 +1931,11 @@ mod tests {
         effacer(&chemin);
     }
 
+    /// Écrivain de test sur `base`, sans fichier ouvert.
+    fn ecrivain(base: &Path) -> Ecrivain {
+        Ecrivain::nouveau(base.to_path_buf(), "bus", telemetrie())
+    }
+
     #[test]
     fn ecriture_compte_seulement_les_trames_non_ecrites() {
         let base = chemin_test("compte-minuit");
@@ -1280,10 +1944,21 @@ mod tests {
         }
         // Le fichier du lendemain est un dossier : son ouverture échoue après l'écriture de la veille.
         std::fs::create_dir_all(fichier_du_jour(&base, 1)).unwrap();
-        let lot = [(1_000i64, trame(1)), (86_400_000_000, trame(2))];
-        let (mut courant, mut ecrites) = (None, 0);
-        assert!(ecrire_par_jour(&base, "bus", &mut courant, &lot, &mut ecrites).is_err());
-        assert_eq!(ecrites, 1);
+        let lot = [
+            Element::Trame(1_000, trame(1)),
+            Element::Trame(86_400_000_000, trame(2)),
+        ];
+        let mut ec = ecrivain(&base);
+        assert_eq!(ec.ecrire(&lot), Some(Cause::EcritureEchec));
+        let bilan = ec.suivi.bilan();
+        assert_eq!(
+            (
+                bilan.compteurs.observees,
+                bilan.compteurs.commitees,
+                bilan.compteurs.perdues
+            ),
+            (2, 1, 1)
+        );
         let _ = std::fs::remove_dir(fichier_du_jour(&base, 1));
         effacer(&fichier_du_jour(&base, 0));
     }
@@ -1303,10 +1978,13 @@ mod tests {
             effacer(&fichier_du_jour(&base, jour));
         }
         // 1 µs avant minuit UTC, puis minuit : deux jours différents.
-        let lot = [(86_399_999_999i64, trame(1)), (86_400_000_000, trame(2))];
-        let mut courant = None;
-        ecrire_par_jour(&base, "bus", &mut courant, &lot, &mut 0).unwrap();
-        drop(courant);
+        let lot = [
+            Element::Trame(86_399_999_999, trame(1)),
+            Element::Trame(86_400_000_000, trame(2)),
+        ];
+        let mut ec = ecrivain(&base);
+        assert_eq!(ec.ecrire(&lot), None);
+        ec.terminer(false);
         for (jour, attendue) in [(0, trame(1)), (1, trame(2))] {
             let lus = Journal::ouvrir_lecture(fichier_du_jour(&base, jour))
                 .unwrap()
@@ -1337,7 +2015,9 @@ mod tests {
         let (tx, rx) = canal::<CanFrame>(4);
         tx.send(trame(1)).unwrap();
         drop(tx);
-        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
+        enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
         let mode: String = Connection::open(du_jour(&chemin))
             .unwrap()
             .query_row("PRAGMA journal_mode", [], |l| l.get(0))
@@ -1410,7 +2090,9 @@ mod tests {
             tx.send(CanFrame::new(i, false, &[]).unwrap()).unwrap();
         }
         drop(tx);
-        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
+        enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
         let ids: Vec<u32> = Journal::ouvrir_lecture(du_jour(&chemin))
             .unwrap()
             .lire("bus")
@@ -1530,7 +2212,6 @@ mod tests {
         let chemin = chemin_test("fd-distante");
         effacer(&chemin);
         let (tx, rx) = canal::<CanFrame>(16);
-        let avant = trames_perdues();
         tx.send(trame(1)).unwrap();
         tx.send(CanFrame::new_fd(0x1, false, &[2], true, false).unwrap())
             .unwrap();
@@ -1538,9 +2219,10 @@ mod tests {
             .unwrap();
         tx.send(trame(4)).unwrap();
         drop(tx);
-        enregistrer(chemin.clone(), "bus", rx).await.unwrap();
-        // `>=` : le compteur est global au processus.
-        assert!(trames_perdues() >= avant + 2);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        assert_eq!(bilan.compteurs.perdues, 2);
         let relues: Vec<CanFrame> = Journal::ouvrir(du_jour(&chemin))
             .unwrap()
             .lire("bus")
@@ -2013,5 +2695,543 @@ mod tests {
         );
         effacer(&mauvais);
         effacer(&bon);
+    }
+
+    // ---- Capture : niveaux, trous, compteurs, bilan (D-07a2) ----
+
+    fn strict(tentatives: u32) -> ReglagesCapture {
+        ReglagesCapture {
+            niveau: Niveau::Strict,
+            tentatives,
+        }
+    }
+
+    /// Fait échouer chaque insertion dans `table` du fichier.
+    fn piege(fichier: &Path, table: &str) {
+        Connection::open(fichier)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER panne BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'panne simulée'); END;"
+            ))
+            .unwrap();
+    }
+
+    fn trous_de(fichier: &Path, flux: &str) -> Vec<Trou> {
+        let mut trous = Vec::new();
+        Journal::ouvrir_lecture(fichier)
+            .unwrap()
+            .trous_par(flux, |t| {
+                trous.push(t);
+                true
+            })
+            .unwrap();
+        trous
+    }
+
+    fn sessions_de(fichier: &Path, flux: &str) -> Vec<Session> {
+        Journal::ouvrir_lecture(fichier)
+            .unwrap()
+            .sessions(flux)
+            .unwrap()
+    }
+
+    fn fd(id: u32) -> CanFrame {
+        CanFrame::new_fd(id, false, &[1], false, false).unwrap()
+    }
+
+    #[tokio::test]
+    async fn capture_sans_perte_rend_un_bilan_complet() {
+        let chemin = chemin_test("cap-complete");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(16);
+        for i in 1..=3 {
+            tx.send(trame(i)).unwrap();
+        }
+        drop(tx);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        assert_eq!(bilan.etat, EtatSession::Close);
+        assert_eq!(
+            (
+                bilan.compteurs.observees,
+                bilan.compteurs.commitees,
+                bilan.compteurs.perdues
+            ),
+            (3, 3, 0)
+        );
+        assert_eq!(bilan.trous, 0);
+        assert!(bilan.complet());
+        let sessions = sessions_de(&du_jour(&chemin), "bus");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, bilan.session);
+        assert_eq!(sessions[0].etat, EtatSession::Close);
+        assert_eq!(sessions[0].compteurs, Some(bilan.compteurs));
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn reglage_sans_tentative_est_refuse() {
+        let chemin = chemin_test("cap-reglage");
+        effacer(&chemin);
+        let (_tx, rx) = canal::<CanFrame>(4);
+        let reglages = ReglagesCapture {
+            niveau: Niveau::Strict,
+            tentatives: 0,
+        };
+        let r = enregistrer(chemin.clone(), "bus", reglages, rx).await;
+        assert!(matches!(r, Err(ErreurCapture::Reglage(_))));
+        assert!(!du_jour(&chemin).exists());
+    }
+
+    /// File de 2 et 5 trames d'un coup : 3 sautées avant la lecture.
+    fn flux_en_retard() -> broadcast::Receiver<CanFrame> {
+        let (tx, rx) = canal::<CanFrame>(2);
+        for i in 1..=5 {
+            tx.send(trame(i)).unwrap();
+        }
+        rx
+    }
+
+    #[tokio::test]
+    async fn telemetrie_ecrit_un_trou_pour_un_abonne_lent() {
+        let chemin = chemin_test("cap-lent");
+        effacer(&chemin);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), flux_en_retard())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                bilan.compteurs.observees,
+                bilan.compteurs.commitees,
+                bilan.compteurs.perdues
+            ),
+            (5, 2, 3)
+        );
+        assert_eq!((bilan.etat, bilan.trous), (EtatSession::Close, 1));
+        assert!(!bilan.complet());
+        let trous = trous_de(&du_jour(&chemin), "bus");
+        assert_eq!(trous.len(), 1);
+        assert_eq!(
+            (trous[0].cause, trous[0].nombre),
+            (Cause::AbonneLent, Some(3))
+        );
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn strict_echoue_a_la_premiere_perte() {
+        let chemin = chemin_test("cap-strict");
+        effacer(&chemin);
+        let r = enregistrer(chemin.clone(), "bus", strict(1), flux_en_retard()).await;
+        let Err(ErreurCapture::Perte { cause, bilan }) = r else {
+            panic!("une perte stricte doit échouer : {r:?}");
+        };
+        assert_eq!(cause, Cause::AbonneLent);
+        assert_eq!(bilan.etat, EtatSession::Echouee);
+        assert!(!bilan.fin_incomplete);
+        let sessions = sessions_de(&du_jour(&chemin), "bus");
+        assert_eq!(sessions[0].etat, EtatSession::Echouee);
+        let trous = trous_de(&du_jour(&chemin), "bus");
+        assert_eq!((trous.len(), trous[0].cause), (1, Cause::AbonneLent));
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn trou_est_place_apres_la_bonne_trame() {
+        let chemin = chemin_test("cap-place");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(16);
+        for t in [trame(1), trame(2), fd(0x5), trame(3)] {
+            tx.send(t).unwrap();
+        }
+        drop(tx);
+        enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        let j = Journal::ouvrir_lecture(du_jour(&chemin)).unwrap();
+        let octets: Vec<u8> = j
+            .lire("bus")
+            .unwrap()
+            .iter()
+            .map(|e| e.trame.data()[0])
+            .collect();
+        assert_eq!(octets, vec![1, 2, 3]);
+        let ids: Vec<i64> = j
+            .conn
+            .prepare("SELECT id FROM trames ORDER BY id")
+            .unwrap()
+            .query_map([], |l| l.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let trous = trous_de(&du_jour(&chemin), "bus");
+        assert_eq!(trous.len(), 1);
+        assert_eq!(trous[0].cause, Cause::NonRepresentable);
+        assert_eq!(trous[0].apres_trame, Some(ids[1]));
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn pertes_consecutives_de_meme_cause_fusionnent() {
+        let chemin = chemin_test("cap-fusion");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(16);
+        tx.send(fd(1)).unwrap();
+        tx.send(fd(2)).unwrap();
+        drop(tx);
+        enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        let trous = trous_de(&du_jour(&chemin), "bus");
+        assert_eq!(trous.len(), 1);
+        assert_eq!(trous[0].nombre, Some(2));
+        // Même règle sur le lot lui-même.
+        let mut lot = Vec::new();
+        noter_perte(&mut lot, Cause::AbonneLent, 2, 10);
+        noter_perte(&mut lot, Cause::AbonneLent, 3, 20);
+        noter_perte(&mut lot, Cause::NonRepresentable, 1, 30);
+        assert_eq!(lot.len(), 2);
+        assert!(
+            matches!(lot[0], Element::Perte(m) if m.nombre == 5 && m.debut_us == 10 && m.fin_us == 20)
+        );
+        effacer(&chemin);
+    }
+
+    /// Prépare le fichier du jour avec un déclencheur sur `table`.
+    fn jour_piege(chemin: &Path, table: &str) {
+        effacer(chemin);
+        drop(Journal::ouvrir(du_jour(chemin)).unwrap());
+        piege(&du_jour(chemin), table);
+    }
+
+    #[tokio::test]
+    async fn telemetrie_continue_apres_une_ecriture_en_echec() {
+        let chemin = chemin_test("cap-echec");
+        jour_piege(&chemin, "trames");
+        let (tx, rx) = canal::<CanFrame>(16);
+        tx.send(trame(1)).unwrap();
+        tx.send(trame(2)).unwrap();
+        drop(tx);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        assert_eq!(bilan.etat, EtatSession::Close);
+        assert!(!bilan.complet());
+        assert_eq!(bilan.compteurs.perdues, 2);
+        let trous = trous_de(&du_jour(&chemin), "bus");
+        assert!(trous.iter().all(|t| t.cause == Cause::EcritureEchec));
+        assert_eq!(trous.iter().filter_map(|t| t.nombre).sum::<u64>(), 2);
+        assert_eq!(bilan.trous, trous.len() as u64);
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn strict_reessaie_puis_echoue() {
+        let chemin = chemin_test("cap-essais");
+        jour_piege(&chemin, "trames");
+        let (tx, rx) = canal::<CanFrame>(16);
+        tx.send(trame(1)).unwrap();
+        drop(tx);
+        let r = enregistrer(chemin.clone(), "bus", strict(3), rx).await;
+        let Err(ErreurCapture::Perte { cause, bilan }) = r else {
+            panic!("l'échec d'écriture strict doit échouer : {r:?}");
+        };
+        assert_eq!(cause, Cause::EcritureEchec);
+        assert_eq!(bilan.etat, EtatSession::Echouee);
+        assert_eq!(
+            sessions_de(&du_jour(&chemin), "bus")[0].etat,
+            EtatSession::Echouee
+        );
+        effacer(&chemin);
+    }
+
+    /// Repli prévu par le cahier : une base occupée ou pleine ne s'injecte pas sans attendre 5 s,
+    /// on teste donc la conversion d'erreur en cause, que `enregistrer` applique à chaque échec.
+    #[test]
+    fn base_occupee_et_disque_plein_ont_leur_cause() {
+        assert_eq!(cause_de(&ErreurJournal::Occupee), Cause::BaseOccupee);
+        assert_eq!(cause_de(&ErreurJournal::Plein), Cause::DisquePlein);
+        assert_eq!(
+            cause_de(&ErreurJournal::Base("x".into())),
+            Cause::EcritureEchec
+        );
+    }
+
+    #[tokio::test]
+    async fn trou_non_ecrivable_laisse_la_session_ouverte() {
+        let chemin = chemin_test("cap-trou-perdu");
+        jour_piege(&chemin, "trous");
+        let (tx, rx) = canal::<CanFrame>(16);
+        tx.send(fd(1)).unwrap();
+        drop(tx);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        assert!(bilan.fin_incomplete);
+        assert_eq!(bilan.etat, EtatSession::Ouverte);
+        assert_eq!(bilan.trous, 0);
+        assert_eq!(bilan.compteurs.perdues, 1);
+        assert_eq!(
+            sessions_de(&du_jour(&chemin), "bus")[0].etat,
+            EtatSession::Ouverte
+        );
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn strict_avec_trou_non_ecrivable_laisse_la_session_ouverte() {
+        let chemin = chemin_test("cap-strict-trou");
+        jour_piege(&chemin, "trous");
+        let r = enregistrer(chemin.clone(), "bus", strict(1), flux_en_retard()).await;
+        let Err(ErreurCapture::Perte { cause, bilan }) = r else {
+            panic!("une perte stricte doit échouer : {r:?}");
+        };
+        assert_eq!(cause, Cause::AbonneLent);
+        assert!(bilan.fin_incomplete);
+        assert_eq!(bilan.etat, EtatSession::Ouverte);
+        assert_eq!(
+            sessions_de(&du_jour(&chemin), "bus")[0].etat,
+            EtatSession::Ouverte
+        );
+        effacer(&chemin);
+    }
+
+    #[test]
+    fn trou_en_attente_s_ecrit_quand_la_panne_cesse() {
+        let chemin = chemin_test("cap-attente");
+        effacer(&chemin);
+        let mut ec = demarrer(&chemin, "bus", telemetrie()).unwrap();
+        piege(&du_jour(&chemin), "trous");
+        let maintenant = maintenant_us();
+        let perte = Element::Perte(Marque {
+            cause: Cause::AbonneLent,
+            nombre: 4,
+            debut_us: maintenant,
+            fin_us: maintenant,
+        });
+        ec.ecrire(&[perte, perte]);
+        // Une seule entrée par cause, fusionnée.
+        assert_eq!(ec.suivi.attente.len(), 1);
+        assert_eq!(ec.suivi.attente[0].nombre, 8);
+        assert_eq!(ec.suivi.trous, 0);
+        Connection::open(du_jour(&chemin))
+            .unwrap()
+            .execute_batch("DROP TRIGGER panne;")
+            .unwrap();
+        ec.ecrire(&[]);
+        assert!(ec.suivi.attente.is_empty());
+        assert_eq!(ec.suivi.trous, 1);
+        ec.terminer(false);
+        let trous = trous_de(&du_jour(&chemin), "bus");
+        assert_eq!((trous.len(), trous[0].nombre), (1, Some(8)));
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn panique_d_ecriture_est_comptee_et_marquee() {
+        let chemin = chemin_test("cap-panique");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(16);
+        tx.send(trame(1)).unwrap();
+        tx.send(trame(2)).unwrap();
+        drop(tx);
+        let r = enregistrer(chemin.clone(), "panique-ecriture", telemetrie(), rx).await;
+        let Err(ErreurCapture::Perte { cause, bilan }) = r else {
+            panic!("une panique d'écriture doit échouer : {r:?}");
+        };
+        assert_eq!(cause, Cause::PaniqueEcriture);
+        assert_eq!(bilan.etat, EtatSession::Echouee);
+        assert_eq!(
+            (
+                bilan.compteurs.observees,
+                bilan.compteurs.commitees,
+                bilan.compteurs.perdues
+            ),
+            (2, 0, 2)
+        );
+        let trous = trous_de(&du_jour(&chemin), "panique-ecriture");
+        assert_eq!(trous.len(), 1);
+        assert_eq!(
+            (trous[0].cause, trous[0].nombre),
+            (Cause::PaniqueEcriture, Some(2))
+        );
+        let sessions = sessions_de(&du_jour(&chemin), "panique-ecriture");
+        assert_eq!(sessions[0].etat, EtatSession::Echouee);
+        effacer(&chemin);
+    }
+
+    /// Capture vide sur un flux déjà fermé.
+    async fn capture_vide(chemin: &Path, reglages: ReglagesCapture) -> BilanCapture {
+        let (tx, rx) = canal::<CanFrame>(4);
+        drop(tx);
+        enregistrer(chemin.to_path_buf(), "bus", reglages, rx)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_restee_ouverte_devient_interrompue_au_demarrage() {
+        let chemin = chemin_test("cap-reprise");
+        effacer(&chemin);
+        let ancienne = {
+            let mut j = Journal::ouvrir(du_jour(&chemin)).unwrap();
+            j.ouvrir_session("bus", Niveau::Telemetrie, 1_000).unwrap()
+        };
+        let bilan = capture_vide(&chemin, telemetrie()).await;
+        let sessions = sessions_de(&du_jour(&chemin), "bus");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(
+            (sessions[0].id, sessions[0].etat),
+            (ancienne, EtatSession::Interrompue)
+        );
+        assert_eq!(
+            (sessions[1].id, sessions[1].etat),
+            (bilan.session, EtatSession::Close)
+        );
+        let trous = trous_de(&du_jour(&chemin), "bus");
+        assert_eq!((trous.len(), trous[0].cause), (1, Cause::ArretNonPropre));
+        assert_eq!(trous[0].session, ancienne);
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn session_echouee_donne_un_trou_relance() {
+        let chemin = chemin_test("cap-relance");
+        effacer(&chemin);
+        let r = enregistrer(chemin.clone(), "bus", strict(1), flux_en_retard()).await;
+        assert!(matches!(r, Err(ErreurCapture::Perte { .. })));
+        let bilan = capture_vide(&chemin, strict(1)).await;
+        assert_eq!(bilan.trous, 1);
+        let trous = trous_de(&du_jour(&chemin), "bus");
+        let relance = trous.iter().find(|t| t.cause == Cause::Relance).unwrap();
+        assert_eq!((relance.session, relance.nombre), (bilan.session, None));
+        assert!(bilan.complet());
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn reprise_dans_un_fichier_d_un_jour_passe() {
+        let chemin = chemin_test("cap-jour-passe");
+        effacer(&chemin);
+        let passe = fichier_du_jour(&chemin, jour_de(maintenant_us()) - 3);
+        effacer(&passe);
+        let ancienne = {
+            let mut j = Journal::ouvrir(&passe).unwrap();
+            j.ouvrir_session("bus", Niveau::Strict, 1_000).unwrap()
+        };
+        capture_vide(&chemin, telemetrie()).await;
+        let sessions = sessions_de(&passe, "bus");
+        assert_eq!(
+            (sessions[0].id, sessions[0].etat),
+            (ancienne, EtatSession::Interrompue)
+        );
+        assert_eq!(mode_brut(&passe), "delete");
+        effacer(&passe);
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn demarrage_fusionne_les_wal_des_jours_passes() {
+        let chemin = chemin_test("cap-wal");
+        let source = chemin_test("cap-wal-src");
+        effacer(&chemin);
+        let passe = fichier_du_jour(&chemin, 0);
+        effacer(&passe);
+        fichier_avec_wal(&source, &passe, 1);
+        assert!(passe.with_extension("db-wal").exists());
+        let bilan = capture_vide(&chemin, telemetrie()).await;
+        assert_eq!(bilan.fusions_en_echec, 0);
+        assert!(!passe.with_extension("db-wal").exists());
+        effacer(&passe);
+        effacer(&chemin);
+    }
+
+    #[test]
+    fn changement_de_jour_clot_et_rouvre_une_session() {
+        let base = chemin_test("cap-jours");
+        let jours = [fichier_du_jour(&base, 0), fichier_du_jour(&base, 1)];
+        for f in &jours {
+            effacer(f);
+        }
+        let mut ec = ecrivain(&base);
+        let lot = [
+            Element::Trame(1_000, trame(1)),
+            Element::Trame(86_400_000_005, trame(2)),
+            Element::Perte(Marque {
+                cause: Cause::NonRepresentable,
+                nombre: 2,
+                debut_us: 86_400_000_010,
+                fin_us: 86_400_000_010,
+            }),
+        ];
+        assert_eq!(ec.ecrire(&lot), None);
+        ec.terminer(false);
+        let bilan = ec.suivi.bilan();
+        assert_eq!(
+            (
+                bilan.compteurs.observees,
+                bilan.compteurs.commitees,
+                bilan.compteurs.perdues
+            ),
+            (4, 2, 2)
+        );
+        let (s0, s1) = (sessions_de(&jours[0], "bus"), sessions_de(&jours[1], "bus"));
+        assert_eq!((s0.len(), s1.len()), (1, 1));
+        assert_eq!(
+            (s0[0].etat, s1[0].etat),
+            (EtatSession::Close, EtatSession::Close)
+        );
+        assert_eq!(
+            s0[0]
+                .compteurs
+                .map(|c| (c.observees, c.commitees, c.perdues)),
+            Some((1, 1, 0))
+        );
+        assert_eq!(
+            s1[0]
+                .compteurs
+                .map(|c| (c.observees, c.commitees, c.perdues)),
+            Some((3, 1, 2))
+        );
+        assert_eq!(bilan.session, s1[0].id);
+        for f in &jours {
+            effacer(f);
+        }
+    }
+
+    #[tokio::test]
+    async fn invariant_des_compteurs() {
+        let chemin = chemin_test("cap-invariant");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(4);
+        // 8 envois dans une file de 4 : 4 sautés, puis des trames dont une FD.
+        for i in 1..=7 {
+            tx.send(trame(i)).unwrap();
+        }
+        tx.send(fd(9)).unwrap();
+        drop(tx);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        let c = bilan.compteurs;
+        assert_eq!(c.observees, 8);
+        assert_eq!(c.observees, c.commitees + c.perdues);
+        assert_eq!((c.commitees, c.perdues), (3, 5));
+        effacer(&chemin);
+    }
+
+    /// Repli prévu par le cahier : la sortie d'erreur n'est pas capturable simplement, on teste
+    /// les transitions de panne que `enregistrer` utilise pour décider de loguer.
+    #[test]
+    fn un_log_par_panne() {
+        let mut suivi = Suivi::neuf();
+        let entrees = (0..5).filter(|_| suivi.entrer_en_panne(3)).count();
+        assert_eq!(entrees, 1);
+        assert_eq!(suivi.sortir_de_panne(), Some(15));
+        assert_eq!(suivi.sortir_de_panne(), None);
+        // Une nouvelle série logue de nouveau à son entrée.
+        assert!(suivi.entrer_en_panne(1));
     }
 }

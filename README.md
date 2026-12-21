@@ -161,7 +161,7 @@ Le crate `journal` fournit les briques pour les modules d'enregistrement, de rej
 
 Format v1 : tables `sessions` et `trous`, `PRAGMA user_version` = 1 ; un fichier v0 est migré à l'ouverture en écriture et lu tel quel en lecture seule. Un fichier d'une version plus récente est refusé sans être modifié.
 
-- **Enregistrer** : `enregistrer(chemin, "bus", rx)` écrit chaque trame du flux dans la base. Lancer avec `superviser`. Un fichier par jour UTC : `chemin` = `donnees/enregistreur.db` donne `donnees/enregistreur-2026-12-19.db` pour le 19 décembre 2026. Une trame est écrite dans le fichier de son propre jour, même si un lot passe minuit.
+- **Enregistrer** : `enregistrer(chemin, "bus", reglages, rx)` écrit chaque trame du flux dans la base et rend un `BilanCapture` (trames observées, écrites, perdues, trous, fin complète ou non). `reglages` est un `ReglagesCapture { niveau, tentatives }` : en niveau strict la capture échoue à la première perte (`ErreurCapture::Perte`, session `echouee`), en télémétrie elle continue ; dans les deux cas chaque perte connue est une ligne de la table `trous`. Lancer avec `superviser`. Un fichier par jour UTC : `chemin` = `donnees/enregistreur.db` donne `donnees/enregistreur-2026-12-19.db` pour le 19 décembre 2026. Une trame est écrite dans le fichier de son propre jour, même si un lot passe minuit.
 - **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. `chemin` est la base sans date (`donnees/enregistreur.db`) : le rejeu lit tous ses fichiers du jour, dans l'ordre. Aucun fichier : une erreur, et le rejeu ne crée jamais de fichier. Une pause entre deux trames est plafonnée à 10 s : un saut d'horloge ne bloque pas le rejeu. Les trames sont lues une à une, sans tout charger en mémoire. Une ligne invalide arrête le rejeu après les trames précédentes, avec une erreur.
 - **Handshake** : `handshake(&tx, &mut rx, demande, |t| t.id() == 0x11, délai)` envoie une demande et attend la réponse qui satisfait le prédicat, avec une limite de temps. Créer `rx` juste avant l'appel. Les échanges passent par le flux : un module `enregistrer` abonné au même flux les enregistre aussi. Sous charge, la capacité du canal doit couvrir les trames reçues pendant le délai ; sinon la réponse peut être sautée et l'appel renvoie `Delai` (voir les limites).
 - **Lire** : `Journal::ouvrir_lecture(fichier)?.lire_par("bus", |e| { ...; true })?` passe les `Enregistrement` (flux, horodatage en µs, trame) un à un. Le fichier est un fichier du jour, par exemple `donnees/enregistreur-2026-12-19.db`.
@@ -178,16 +178,23 @@ let pour_enregistrer = tx.clone();
 tokio::join!(
     superviser("enregistrement", move || {
         let rx = pour_enregistrer.subscribe();
-        journal::enregistrer(chemin.clone(), "bus", rx)
+        // `superviser` attend `Result<(), String>` : on convertit le bilan.
+        let reglages = journal::ReglagesCapture { niveau: journal::Niveau::Telemetrie, tentatives: 1 };
+        async move {
+            journal::enregistrer(chemin.clone(), "bus", reglages, rx)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
     }),
 );
 ```
 
 Limites connues :
-- `enregistrer` n'écrit pas les trames perdues quand le module est trop lent (voir « Échanger des données entre modules »). Elles sont comptées dans `trames_perdues()`, avec les erreurs d'écriture. Une erreur d'écriture fait perdre le lot en cours, signalée dans les logs, sans relancer le module.
+- `enregistrer` n'écrit pas les trames perdues quand le module est trop lent (voir « Échanger des données entre modules ») : elles sont comptées dans le bilan et inscrites dans `trous` avec leur cause. Une erreur d'écriture fait perdre le lot en cours : en télémétrie la capture continue, en strict elle échoue après les essais prévus. Un trou qui ne peut pas lui-même être écrit est gardé en mémoire (un par cause) et réessayé ; s'il en reste un à la fin, la session reste `ouverte` et le bilan le dit (`fin_incomplete`).
 - La capacité du canal fixe la taille de rafale absorbée : avec 256, une rafale de 300 000 trames ne garde que 256 trames (mesuré) ; l'exemple utilise 65 536.
 - L'index `trames_flux` est créé à l'ouverture en écriture : un fichier ancien l'obtient à sa prochaine écriture. Une ouverture en lecture seule ne le crée pas.
-- Une trame FD ou distante n'est pas enregistrée (Q-21) : `enregistrer` l'écarte et la compte dans `trames_perdues()` ; `ecrire_lot` refuse le lot entier par une erreur.
+- Une trame FD ou distante n'est pas enregistrée (Q-21) : `enregistrer` l'écarte, la compte perdue et écrit un trou `non_representable` ; `ecrire_lot` refuse le lot entier par une erreur.
 - Les trames sont écrites par lots (jusqu'à 256 par transaction), hors de la tâche async.
 - Un processus qui attend une base occupée par un autre processus patiente jusqu'à 5 s, puis renvoie une erreur.
 - Chaque lot est validé sur disque (`synchronous = FULL`) : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.
@@ -331,7 +338,13 @@ async fn main() {
         }),
         superviser("enregistrement", move || {
             let rx = pour_journal.subscribe();
-            journal::enregistrer(fichier.clone(), "bus", rx)
+            let reglages = journal::ReglagesCapture { niveau: journal::Niveau::Telemetrie, tentatives: 1 };
+            async move {
+                journal::enregistrer(fichier.clone(), "bus", reglages, rx)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
         }),
     );
     println!("arrêt normal");
