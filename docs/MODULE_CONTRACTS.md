@@ -444,7 +444,7 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - `EvenementRefus` : service, rôle pris au manifeste (jamais le texte du module), erreur, instant ; 32 événements par module. Un contexte d'un lancement mort compte ses refus sans les tracer.
 - Les poignées meurent à la fin du lancement qui les a obtenues et restent vivantes pendant `delai_arret`. Émettre sur une poignée morte : `DroitRefuse`, `refus_droits` compté ; lire : `Ferme`. Une émission déjà commencée quand le témoin s'éteint va au bout (bornée par `travaux`).
 - Pas d'écho (un module ne relit jamais ses émissions), pas de filtre accordé (`accordes` vide, Q-35). `superviser` seul donne un contexte sans aucun droit.
-- Frontière d'API, pas de sécurité : un module Rust du même processus peut la contourner par `unsafe`, un statique, `std::fs`, `std::net` ou `exit`. Elle ne vaut que si chaque pack est audité (Q-35, liste de onze points de l'analyse de menace).
+- Frontière d'API, pas de sécurité : un module Rust du même processus peut la contourner par `unsafe`, un statique, `std::fs`, `std::net` ou `exit`. Elle ne vaut que si chaque pack est audité (Q-35, Q-49 : « Liste d'audit des packs », en fin de document).
 
 ## Précisions de la phase D (D-05d, 22/12/2026)
 
@@ -454,4 +454,26 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
 - `can_lire` garde son contrat : il attend tant que la file de commandes du bus est pleine, rend `Fermee` si le bus tombe pendant l'attente. Un `can_lire` oublié laisse un abonnement ouvert jusqu'à la purge et garde sa `session` : il ne pénalise que son module.
 - Un module dont un `Waker` panique perd son abonnement ou sa réponse, sans toucher le bus ni les autres modules.
 - Reste : aucun contrôle de la somme des `travaux` contre `capacite_emission` ; aucun budget de débit ; une demande morte garde sa place et sa part jusqu'à son tour ; `std::mem::forget` du futur d'`emettre` perd la part du module pour toujours (lui seul).
-- Proposition pour la liste d'audit des packs (Q-35), en attente de décision du propriétaire : aucun `Waker` écrit à la main ; aucun `Drop` qui panique ni charge de panique (`panic_any`) ; aucun futur de `can_lire` ou d'`emettre` gardé sans être sondé ; aucun `std::process::{abort, exit}`.
+- Liste d'audit des packs : points 12 à 15 ajoutés (Q-49), voir « Liste d'audit des packs ».
+
+## Liste d'audit des packs (Q-35, Q-49)
+
+La frontière des droits est une frontière d'API : un module Rust du même processus peut la contourner. Elle ne vaut que si chaque pack est relu avec cette liste, obligatoire dès `packs/modele` (D-08a). Tout point non tenu est un refus de l'audit, sauf accord écrit du propriétaire.
+
+1. `#![forbid(unsafe_code)]` en tête du crate. Aucun `extern`, `#[no_mangle]`, `#[link]`, ni `build.rs`.
+2. Dépendances du `Cargo.toml` : `fluxrust-core`, `fluxrust-runtime`, `tokio`, et les packs déclarés en `dependances` du manifeste. Rien d'autre sans accord (aucune macro procédurale tierce).
+3. Aucun état global : pas de `static` mutable ou à mutabilité intérieure (`Atomic*`, `Mutex`, `OnceLock`, `thread_local!`), pas de `Box::leak`, pas de `std::mem::forget` sur une poignée.
+4. Aucun accès direct au système : `std::fs`, `std::net`, `std::process`, `std::env`, `std::thread`, `tokio::fs`, `tokio::net`, `tokio::process`. Les fichiers passent par le dossier de `ctx.stockage`.
+5. Aucune tâche détachée : pas de `tokio::spawn` ni `spawn_blocking` dont la poignée n'est pas tenue et attendue par la tâche du module (un `JoinSet` lâché avec lui convient).
+6. Aucun usage de `Fabric`, `Orchestre`, `superviser`, `lien_memoire`, `lien_virtuel` : un module ne reçoit ses ressources que de son `ModuleContext`.
+7. Chaque rôle du manifeste est utilisé, chaque service appelé a son rôle : pas de droit demandé « au cas où ».
+8. Budgets du manifeste justifiés par le code (nombre d'abonnements, tailles de files, émissions simultanées).
+9. Aucune trame, aucun message, aucune valeur de configuration dans `ctx.log`, dans un texte d'`ErreurModule` ni dans un `Bilan`.
+10. Toute attente a une échéance ; aucune boucle sans `.await` ; aucun appel bloquant.
+11. Le module appelle `pret()` quand il est vraiment prêt, répond à `ctx.arret()`, et rend ses poignées en finissant (il ne les range nulle part).
+12. Aucun `Waker` écrit à la main (`impl Wake`, `RawWaker`) ni futur sondé à la main : on attend par `.await` (D-05d, N1–N4, P1).
+13. Aucun `Drop` qui panique ni charge de panique choisie (`std::panic::panic_any`) : une double panique fait avorter le processus, aucune garde ne l'arrête (D05D-15, P2).
+14. Aucun futur de `can_lire` ou d'`emettre` gardé sans être attendu jusqu'au bout ou lâché : ni `std::mem::forget`, ni futur rangé sans être sondé (V1, N6).
+15. Aucun `std::process::abort` ni `std::process::exit` (déjà couvert par le point 4 pour `std::process`, rappelé ici parce qu'il fait tomber tous les modules).
+
+Outils possibles, non décidés (point ouvert §13) : lints clippy `disallowed_methods` et `disallowed_types`, recherche de motifs. Aucun ne remplace la relecture : `unsafe` peut se cacher dans une dépendance.

@@ -64,6 +64,7 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | Q-46 | D-05b2 / D-05b3 : bornes de `delai_demarrage`, version d'API, doublons | `delai_demarrage` nul refusé par `DureeHorsBornes` ; plafond décidé en D-09. `API` reste 0.1.0 tant qu'aucun pack n'existe hors du dépôt. Doublon d'espace ou de réglage de lien refusé par `RessourceExclusive` existante, écart de message documenté dans les précisions. | DECIDED (phase D, 21/12/2026) |
 | Q-47 | ADR-0006 : délai de démarrage dépassé pendant une relance | Le module est arrêté définitivement ; ses dépendants déjà lancés passent en `Degrade` et y restent jusqu'à une action de l'opérateur (pas d'arrêt en chaîne, Q-28). ADR-0006 et ADR-0007 « Accepté » (Q-39). | DECIDED (phase D, 21/12/2026) |
 | Q-48 | D-05d après quatre tours de relecture : V1 (un module immobilise les places de la file de commandes d'un bus partagé) | Corriger V1 dans D-05d (borne de places propre à chaque module), puis fusionner D-05d sur accord du propriétaire. | DECIDED (phase D, 22/12/2026) |
+| Q-49 | Liste d'audit des packs : classe « réveils piégés et avortement » (D-05d) | Quatre points ajoutés à la liste de Q-35, désormais dans `MODULE_CONTRACTS.md` « Liste d'audit des packs » : aucun `Waker` écrit à la main ; aucun `Drop` qui panique ni `panic_any` ; aucun futur de `can_lire` ou d'`emettre` gardé sans être sondé ; aucun `std::process::{abort, exit}`. | DECIDED (phase D, 22/12/2026) |
 
 ## Contradictions relevées en phase A
 
