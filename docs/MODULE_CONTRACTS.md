@@ -550,8 +550,8 @@ Les 29 scénarios du plan §8.3 (MOD-44 n'exige que les neuf ci-dessus ; noms ho
 | 23 | hors programme (Q-10) |
 | 24 | D-08b |
 | 26 | reporté (MOD-18 : révoquer = arrêter) |
-| 28 | `registre.rs` : `refuse_une_dependance_incompatible`, `refuse_un_cycle_de_dependances` ; D-08c |
-| 29 | harnais : `liens_du_banc_relient_deux_modules` ; `contexte.rs` : `lien_virtuel_remplace_le_lien_memoire_sans_changer_le_module` ; D-08c |
+| 28 | `registre.rs` : `refuse_une_dependance_incompatible`, `refuse_un_cycle_de_dependances` ; `pico-requete` : `dependance_de_version_trop_haute_est_refusee`, `manifeste_d_api_incompatible_est_refuse` |
+| 29 | harnais : `liens_du_banc_relient_deux_modules` ; `contexte.rs` : `lien_virtuel_remplace_le_lien_memoire_sans_changer_le_module` ; `pico-requete` : `meme_scenario_sur_deux_liens`, `meme_pack_sur_un_lien_virtuel_sans_liaison` |
 
 ## Précisions de la phase D (D-08a, pack modèle, niveau 1 et liste d'audit, 21/12/2026)
 
@@ -587,14 +587,30 @@ Les 29 scénarios du plan §8.3 (MOD-44 n'exige que les neuf ci-dessus ; noms ho
 - Limites sous perte et duplication : ADR-0004 §9.2.
 - Liste d'audit : quinze points tenus (registre d'audit, D-08b). Les tests du pack sont dans `src/tests.rs` (codec privé, `#[cfg(test)]`) ; la recherche de motifs porte sur `src/lib.rs`.
 - Preuve d'OWN-04 : le paquet n'a modifié aucun fichier sous `crates/`.
-- Non essayé : reprise de l'extrémité par `ctx.lien` sans relance du consommateur (D08B-08, à couvrir en D-08c) ; lien `GenreLien::Virtuel` ; compteur des messages jetés sans extrémité ou sur `Ferme`.
+- Non essayé : reprise de l'extrémité par `ctx.lien` sans relance du consommateur (D08B-08 : couverte en D-08c, essai `demandeur_reprend_un_lien_dans_le_meme_lancement`) ; lien `GenreLien::Virtuel` ; compteur des messages jetés sans extrémité ou sur `Ferme`.
+
+## Précisions de la phase D (D-08c, `packs/pico-requete`, niveau 2 et liste d'audit, 21/12/2026)
+
+- Forme d'un pack d'application : il consomme un lien (rôle `lien`, `flux.publier` et `flux.abonner`) et ne voit ni trame ni bus. Aucune capacité `can.*` : `ctx.can_emettre(ROLE_LIEN)` rend `DroitRefuse`.
+- Un manifeste, deux rôles d'exécution : `MANIFESTE` sert au répondeur (point d'entrée `repondeur(ReglagesRepondeur)`) et à tout module demandeur, qui construit une `Session` sur `ctx.lien(ROLE_LIEN)` sous un autre nom d'instance (MOD-03).
+- Le pack ne dépend d'aucun autre pack : `dependances` vide, `[dependencies]` sans `pico-liaison`. La liaison se fait à l'assemblage, par le lien. `pico-liaison` n'est qu'en `[dev-dependencies]`, pour l'essai `chaine_complete_sur_le_bus` (liste d'audit, point 2).
+- Budgets : `sessions` 1, `file_entree` 1, `travaux` 1 (exigé par le registre pour `flux.publier`, non consommé par un lien). Un lien réglé à plus d'un message en file est refusé (`BudgetEpuise`).
+- `ReglagesRepondeur` (`ecoute`, `echeance_reponse`) vient de l'assemblage, sans valeur par défaut (Q-43). Refusés en `Configuration`, avant `ctx.lien`, sans relance : `ecoute` nulle ; `echeance_reponse` qui n'est pas plus courte que `delai_arret` du manifeste (5 s). L'envoi d'une réponse en cours ne se coupe qu'à son échéance (D08C-01).
+- Répondeur : lien fermé, à la lecture ou à l'envoi d'une réponse : `Dependance` ; le superviseur relance, le compte de `Compter` repart de zéro. Droit absent vu dans la boucle : `Configuration`. Une réponse que le lien ne prend pas (`Echeance`) est jetée, comptée, tracée par un texte fixe ; la boucle continue et le `Bilan` est incomplet. `Bilan` : deux nombres (messages reçus, réponses non remises).
+- Demandeur : `Session::demander` borne par une seule durée le vidage, l'envoi et l'attente. Abandonné, il ne laisse ni tâche ni attente. Après `Ferme` : lâcher la `Session`, rappeler `ctx.lien(role)`, en construire une autre. Ce chemin est prouvé dans le même lancement, avec `pico-liaison` comme fournisseur (essai `demandeur_reprend_un_lien_dans_le_meme_lancement`, ferme D08B-08).
+- Limite gardée, sans identifiant de corrélation : une réponse tardive arrivée après l'envoi de la requête suivante est prise pour sa réponse (ADR-0004 §7.3).
+- La borne de temps de `demander` suppose un lien du runtime, qui rend la main (budget coopératif de tokio). Un `PointAcces` étranger et toujours prêt bloquerait le vidage (D08C-03).
+- Format des octets, sens de `Compter`, ce que le répondeur et le demandeur ne contrôlent pas : ADR-0004 §7.3.
+- Liste d'audit : quinze points tenus (registre d'audit, D-08c) ; le point 14 est sans objet. Les tests du pack sont dans `src/tests.rs` ; la recherche de motifs porte sur `src/lib.rs`.
+- Preuve d'OWN-04 : le paquet n'a modifié aucun fichier sous `crates/` ; de la fusion de D-08a à celle de D-08c, `git diff --stat 3446587 a2b9e2a -- crates/` est vide. Elle ne dit rien d'un appareil réel.
+- Non essayé : la place du vidage sous la borne commune (il faudrait du temps réel ; mesuré à la relecture) ; l'échange de `ecoute` et `echeance_reponse` ; `pret()` appelé avant `lien`.
 
 ## Liste d'audit des packs (Q-35, Q-49)
 
 La frontière des droits est une frontière d'API : un module Rust du même processus peut la contourner. Elle ne vaut que si chaque pack est relu avec cette liste, obligatoire dès `packs/modele` (D-08a). Tout point non tenu est un refus de l'audit, sauf accord écrit du propriétaire.
 
 1. `#![forbid(unsafe_code)]` en tête du crate. Aucun `extern`, `#[no_mangle]`, `#[link]`, ni `build.rs`.
-2. Dépendances du `Cargo.toml` : `fluxrust-core`, `fluxrust-runtime`, `tokio`, et les packs déclarés en `dependances` du manifeste. Rien d'autre sans accord (aucune macro procédurale tierce).
+2. Dépendances du `Cargo.toml`, section `[dependencies]` : `fluxrust-core`, `fluxrust-runtime`, `tokio`, et les packs déclarés en `dependances` du manifeste. Rien d'autre sans accord (aucune macro procédurale tierce). Section `[dev-dependencies]` : `tokio` avec `test-util`, et, pour un essai d'assemblage, un autre pack du dépôt donné par `path`. Elle n'entre dans aucune application : `cargo tree -p <paquet> -e normal` ne doit montrer ni cet autre pack ni rien de plus. Aucune `[build-dependencies]`.
 3. Aucun état global : pas de `static` mutable ou à mutabilité intérieure (`Atomic*`, `Mutex`, `OnceLock`, `thread_local!`), pas de `Box::leak`, pas de `std::mem::forget` sur une poignée.
 4. Aucun accès direct au système : `std::fs`, `std::net`, `std::process`, `std::env`, `std::thread`, `tokio::fs`, `tokio::net`, `tokio::process`. Les fichiers passent par le dossier de `ctx.stockage`.
 5. Aucune tâche détachée : pas de `tokio::spawn` ni `spawn_blocking` dont la poignée n'est pas tenue et attendue par la tâche du module (un `JoinSet` lâché avec lui convient).
@@ -609,6 +625,6 @@ La frontière des droits est une frontière d'API : un module Rust du même proc
 14. Aucun futur de `can_lire` ou d'`emettre` gardé sans être attendu jusqu'au bout ou lâché : ni `std::mem::forget`, ni futur rangé sans être sondé (V1, N6).
 15. Aucun `std::process::abort` ni `std::process::exit` (déjà couvert par le point 4 pour `std::process`, rappelé ici parce qu'il fait tomber tous les modules).
 
-La liste porte sur le code du module (`src/`). Les essais (`tests/`) ne sont jamais compilés dans le module : ils peuvent fuir un manifeste d'essai `'static` par `Box::leak` (D08A-05).
+La liste porte sur le code compilé dans le module : tout `src/` hors `#[cfg(test)]`. Les essais (`tests/`, ou un module `#[cfg(test)]` comme `src/tests.rs`) ne sont jamais compilés dans le module : ils peuvent fuir un manifeste d'essai `'static` par `Box::leak` et utiliser `Orchestre`, `verifier`, `lien_memoire`, `lien_virtuel`, `tokio::spawn` (D08A-05, D08C-05). La recherche de motifs se lance sur les fichiers hors essais.
 
 Outils possibles, non décidés (point ouvert §13) : lints clippy `disallowed_methods` et `disallowed_types`, recherche de motifs. Aucun ne remplace la relecture : `unsafe` peut se cacher dans une dépendance.

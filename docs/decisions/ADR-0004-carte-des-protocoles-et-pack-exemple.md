@@ -199,7 +199,7 @@ service CAN sans rapport.
 
 Le protocole d'exemple s'appelle **Pico**. Il est fictif et sans rapport avec une norme ou un protocole
 existant ; il n'est pas une version réduite de l'un des sept. Il n'a aucun usage hors des essais du SDK. Deux
-crates : `packs/pico-liaison` et `packs/pico-requete`. Aucun des deux n'est écrit : seule la forme est fixée ici.
+crates : `packs/pico-liaison` (écrit en D-08b) et `packs/pico-requete` (écrit en D-08c).
 
 ### 7.2 Couche liaison (`pico-liaison`)
 
@@ -225,7 +225,8 @@ fournit un lien de messages (`PointAcces`, bloc de `docs/MODULE_CONTRACTS.md`).
 - **Identifiants CAN** : `0x600` du côté A vers le côté B, `0x601` du côté B vers le côté A ; identifiants standard 11 bits pris
   dans la plage `0x600` à `0x60F` réservée à la démonstration (Q-42) ; valeurs d'exemple, sans lien avec un protocole réel.
   Le côté d'une instance (`Cote::A` ou `Cote::B`) est un réglage du point d'entrée ; le manifeste est le même des deux côtés.
-  `0x602` à `0x60F` restent libres.
+  `0x602` à `0x60F` restent libres. Quand le demandeur de `pico-requete` est du côté A, les requêtes voyagent sous `0x600`
+  et les réponses sous `0x601` ; `pico-requete` n'en connaît aucun.
 - **Un message à la fois par sens** : pas de multiplexage ; deux messages simultanés dans le même sens ne sont pas pris en charge.
 - Les erreurs du lien sont celles de `ErreurTransport` (`Echeance`, `Ferme`, `TropGrand`, `Refus`).
 - **Entrées non prévues, fixées à l'implémentation (D-08b)** : une trame vide, FD ou distante, ou un début dont le numéro
@@ -238,16 +239,29 @@ Rôle : pack d'application. Il consomme un lien (rôle `lien`) ; il ne voit ni t
 
 - **Deux requêtes typées** :
   - `Echo` : le répondeur renvoie les octets reçus ;
-  - `Compter` : le répondeur renvoie le nombre de requêtes qu'il a traitées depuis son démarrage.
+  - `Compter` : le répondeur renvoie le nombre de messages qu'il a reçus depuis son démarrage, celui-ci compris, refus
+    compris. Entier de 64 bits, grand-boutiste. Il repart de zéro à chaque relance.
 - Une réponse est soit un succès typé, soit un refus explicite (type de requête inconnu, corps invalide).
 - **Échéance** : chaque requête porte une échéance ; passé ce délai, l'appelant reçoit `Echeance` et la requête
   est considérée abandonnée.
 - **Annulation** : l'appelant peut annuler une requête en cours ; l'annulation libère l'attente sans laisser de
   tâche ni d'état en suspens (annulation sûre aux points d'attente ; limite d'ADR-0001 D2).
 - **Une requête en cours à la fois** par session : la réponse est associée à la requête sans identifiant de
-  corrélation. Le format exact des octets applicatifs est à fixer à l'implémentation.
+  corrélation.
+- **Format** (fixé en D-08c). Requête : un octet de type (`0x01` Echo, `0x02` Compter), puis le corps (0 à 447 octets pour
+  Echo, vide pour Compter). Réponse : un octet d'état (`0x00` succès, `0x01` refus « type inconnu », `0x02` refus « corps
+  invalide »), puis le corps (Echo : les octets reçus ; Compter : 8 octets ; refus : vide). Un message vide ou d'un autre
+  type reçoit `0x01` ; un `Compter` avec un corps reçoit `0x02`. Une réponse vide, d'un autre état, un refus avec un corps,
+  ou un compte qui n'a pas 8 octets : `ReponseInvalide` chez l'appelant.
+- Une seule durée, donnée par l'appelant, borne le vidage du lien, l'envoi et l'attente de la réponse. Elle n'est pas
+  transmise au répondeur.
+- **Réponse tardive, limite gardée** : après une requête sans réponse (échéance, annulation), la session vide son lien avant
+  la requête suivante. Une réponse tardive arrivée **après** l'envoi de la requête suivante est prise pour sa réponse (essai
+  `reponse_tardive_apres_l_envoi_suivant_est_prise_pour_sa_reponse`). La fermer demande un identifiant de corrélation, donc
+  un nouvel ADR (§7.4).
 - **Taille** : un octet de type de requête précède le corps. Avec la limite de 448 octets de la liaison, le corps
-  maximal d'un `Echo` est de 447 octets.
+  maximal d'un `Echo` est de 447 octets. Cette limite est tenue par l'appelant (`TropGrand`, rien ne part). Le répondeur
+  renvoie ce qu'il reçoit ; l'appelant ne compare pas l'écho à sa requête.
 - Droits : `flux.publier:<lien>` pour envoyer, `flux.abonner:<lien>` pour recevoir (ADR-0001 D5). Aucune capacité
   `can.*`.
 
@@ -269,14 +283,14 @@ Une demande d'ajout sort du périmètre : elle passe par un nouvel ADR.
 
 ### 7.5 Ce que la preuve doit montrer
 
-| Preuve | Source du plan | Ce qu'elle établit |
-|---|---|---|
-| Un pack s'ajoute, se compose et se découvre sans modifier l'orchestration du runtime, `fluxrust-core` ni un service CAN sans rapport | §8.3 n° 27 ; §16.4 point 3 | `pico-liaison` et `pico-requete` sont de nouveaux crates dans `packs/` ; le diff du cœur est vide |
-| Le graphe de dépendances du pack est validé ; un conflit de version est refusé de façon déterministe ; une dépendance optionnelle n'entraîne aucun autre protocole | §8.3 n° 28 | `pico-requete` ne dépend pas de `pico-liaison` par crate ; un manifeste incompatible est refusé |
-| Un point d'accès virtuel remplace la liaison sans changer le pack ni l'orchestration | §8.3 n° 29 ; §16.4 point 4 | `pico-requete` tourne à l'identique sur le lien de `pico-liaison` et sur un lien virtuel en mémoire |
-| Requête et réponse typées, filtrage, échéances, annulation, par le transport virtuel | §16.4 point 4 | essais de l'§7.3 |
-| Un module sans droit déclaré n'accède pas au bus ni au lien | §16.4 point 7 | essais de droits du §6 |
-| Un modèle de pack, des essais de conformité et un guide court existent ; un second pack d'exemple pourrait s'ajouter sans changer le runtime | §16.4 point 8 | `packs/modele`, harnais, guide |
+| Preuve | Source du plan | Ce qu'elle établit | Essais qui la portent (D-08a à D-08c) |
+|---|---|---|---|
+| Un pack s'ajoute, se compose et se découvre sans modifier l'orchestration du runtime, `fluxrust-core` ni un service CAN sans rapport | §8.3 n° 27 ; §16.4 point 3 | `pico-liaison` et `pico-requete` sont de nouveaux crates dans `packs/` ; le diff du cœur est vide | `chaine_complete_sur_le_bus` ; `git diff --stat 3446587 a2b9e2a -- crates/` vide (fusion de D-08a à fusion de D-08c) |
+| Le graphe de dépendances du pack est validé ; un conflit de version est refusé de façon déterministe ; une dépendance optionnelle n'entraîne aucun autre protocole | §8.3 n° 28 | `pico-requete` ne dépend pas de `pico-liaison` par crate ; un manifeste incompatible est refusé | `dependance_de_version_trop_haute_est_refusee`, `manifeste_d_api_incompatible_est_refuse` ; `cargo tree -p fluxrust-pack-pico-requete -e normal` sans `pico-liaison` |
+| Un point d'accès virtuel remplace la liaison sans changer le pack ni l'orchestration | §8.3 n° 29 ; §16.4 point 4 | `pico-requete` tourne à l'identique sur le lien de `pico-liaison` et sur un lien virtuel en mémoire | `meme_scenario_sur_deux_liens`, `meme_pack_sur_un_lien_virtuel_sans_liaison` |
+| Requête et réponse typées, filtrage, échéances, annulation, par le transport virtuel | §16.4 point 4 | essais de l'§7.3 | `echo_rend_les_octets`, `compter_compte_tous_les_messages_recus`, `refus_du_repondeur_est_type`, `echeance_sans_repondeur_a_l_instant_exact`, `echeance_borne_l_envoi_et_l_attente_ensemble`, `annulation_ne_laisse_rien` ; filtrage : trames `0x123`, `0x602`, `0x700` dans `chaine_complete_sur_le_bus` (filtre de `pico-liaison` ; `pico-requete` ne filtre rien) |
+| Un module sans droit déclaré n'accède pas au bus ni au lien | §16.4 point 7 | essais de droits du §6 | `repondeur_sans_droit_est_refuse`, `le_pack_n_a_aucun_droit_sur_le_bus` |
+| Un modèle de pack, des essais de conformité et un guide court existent ; un second pack d'exemple pourrait s'ajouter sans changer le runtime | §16.4 point 8 | `packs/modele`, harnais, guide | `packs/modele` (D-08a) ; `pico-requete` est le second pack ajouté sans changer le runtime |
 
 Cette preuve ne montre aucune interopérabilité avec un ECU ou un appareil réel (plan §16.4, dernier paragraphe).
 
