@@ -18,6 +18,8 @@ Spécifications et décisions (les fichier:ligne cités dans les documents des p
 - `decisions/ADR-0004-carte-des-protocoles-et-pack-exemple.md` — carte des 7 familles de protocoles, protocole d'exemple Pico (tient lieu de `PROTOCOL_MODULES.md`).
 - `DEMONSTRATOR_AND_BENCHMARKS.md` — démonstrateur SDK et méthode de mesure.
 - `decisions/ADR-0005-api-du-journal-v1.md` — API publique du journal v1 (erreurs sans SQLite, capture, sessions, trous).
+- `decisions/ADR-0006-delai-de-demarrage-et-cascade.md` — délai de démarrage au manifeste et cascade `Degrade`.
+- `decisions/ADR-0007-fin-abonnement-panne.md` — fin d'un abonnement : distinguer la panne du bus de son arrêt.
 
 Guides :
 - `ARCHITECTURE.md` — carte des crates, couches, trajets d'une trame et d'un message, domaines de panne.
@@ -26,6 +28,9 @@ Guides :
 Rapports :
 - `reports/PHASE_A_BASELINE.md` — état de départ vérifié et défaillances du journal.
 - `reports/audits/` — registre des audits.
-- `reports/mesures/` — relevés de mesure (`2026-12-19-mesures-anterieures.md` : mesures du banc externe et de l'ancien code, non refaites).
+- `reports/mesures/` — relevés de mesure, chacun avec sa sortie brute :
+  - `2026-12-21-d09a-premiere-courbe.md` — outillage et première courbe (D-09a), machine non isolée ;
+  - `2026-12-21-d09a-campagne-calme.md` — la même campagne, machine au calme ;
+  - `2026-12-19-mesures-anterieures.md` — mesures du banc externe et de l'ancien code, non refaites (sans sortie brute).
 
 Doc humaine : `../README.md`. CI (non exécutée, dépôt local) : `../.github/workflows/ci.yml`.

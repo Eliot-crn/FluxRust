@@ -8,7 +8,7 @@
 
 Ce document décrit comment on montrera que l'architecture tient (démonstrateur) et comment on mesurera
 ses limites (campagnes). Il ne contient aucune valeur chiffrée de performance : toutes sont « à mesurer (Q-06/Q-07) »
-puis proposées au propriétaire. Le §1 est codé depuis D-08d (`crates/app`) ; le reste ne l'est pas ; les mots « doit » et « prouve » désignent
+puis proposées au propriétaire. Le §1 est codé depuis D-08d (`crates/app`) ; une partie de l'outillage du §6 l'est depuis D-09a (`crates/app/tests/mesures.rs`, §8) ; le reste ne l'est pas ; les mots « doit » et « prouve » désignent
 l'état visé en phase D.
 
 ## 1. Démonstrateur (plan §16.4)
@@ -159,5 +159,7 @@ campagne 7 vient en dernier parce qu'elle réutilise les profils validés.
 
 ## 8. Points ouverts
 
-- Les parts proposées pour lourd, nominal et léger relativement au stress : à proposer après la première courbe (§4).
+- Première courbe faite en D-09a (`reports/mesures/2026-12-21-d09a-premiere-courbe.md`, machine non isolée), puis campagne au calme (`reports/mesures/2026-12-21-d09a-campagne-calme.md`). Outil : `crates/app/tests/mesures.rs` ; commandes : `AGENTS.md` §5.
+- Les parts proposées pour lourd, nominal et léger relativement au stress, et toute autre valeur : à proposer en D-09b, puis à faire valider par le propriétaire (§4).
+- M1 réception n'est pas exploitable en l'état pour un profil (D09A-01 ; suite : D09A-10 du registre `reports/audits/2026-12-21-phase-d.md`).
 - Durée des campagnes d'endurance : choisie par l'agent de performance selon le risque (plan §8.5).

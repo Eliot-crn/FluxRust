@@ -54,10 +54,21 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo +1.85 check --workspace --locked
 ```
 
-Attendu : 624 tests (5 app, 19 core, 7 pack-modele, 40 pack-pico-liaison, 32 pack-pico-requete, 389 runtime, 132 journal).
+Attendu : 626 tests (7 app, 19 core, 7 pack-modele, 40 pack-pico-liaison, 32 pack-pico-requete, 389 runtime, 132 journal), plus 10 ignorés : les mesures de `crates/app/tests/mesures.rs`.
 `cargo run -p fluxrust --locked` se termine seul (moins d'une seconde sur ce poste, ce n'est pas une mesure). Contrôle : dernière ligne de la sortie standard « démonstration complète », code 0. Un écart à l'un des quatre constats donne « démonstration en échec », l'écart sur la sortie d'erreur et le code 1. Ctrl+C donne « arrêt demandé », code 0. Il écrit un dossier neuf `donnees/demonstration/run-<secondes>-<pid>/` sous le dossier courant (ignoré par git depuis la racine) et ne supprime rien : les dossiers s'accumulent, à retirer par le propriétaire. Les lignes `bus N : Actif -> Arrete` de la sortie d'erreur viennent de la `Fabric` : ne rien en exiger.
 Un contrôle non lancé se déclare « NON EXÉCUTÉ » avec la raison, jamais « OK ».
 Le job Windows de `ci.yml` (compilation seulement) n'est pas repris ici : aucun support Windows promis.
+
+Mesures (D-09a) : hors contrôles, machine au repos, jamais en débogage.
+
+```
+cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite
+cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --exact m5_registre_profondeur_limite
+```
+
+La seconde ligne lance M5b seul. Il est destructif : il finit par SIGABRT avec le code 101, c'est attendu.
+`MESURE_REDUITE=1` devant la commande : essai de bout en bout en une vingtaine de secondes. Les lignes portent `reduit=1` et ne sont pas des mesures.
+Écrire une mesure : [`readmeIA.md`](readmeIA.md) §7. Rapports : [`docs/reports/mesures/`](docs/reports/mesures/).
 
 ## 6. Format d'une tâche (plan §5.1)
 

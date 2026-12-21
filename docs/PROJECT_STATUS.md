@@ -1,6 +1,8 @@
 # État du projet
 
-Mis à jour : 21/12/2026. Branche : `docs/phase-a` (base `c19e65f`).
+Mis à jour : 21/12/2026, après la fusion de D-09a (`095d743`) et de D-10 (`9b88efb`). Branche : `docs/phase-a` (base `c19e65f`).
+
+En bref : phases A à C terminées. Phase D : étapes 1 à 7 et 9 du backlog ci-dessous livrées ; étape 8 en cours (D-09a fait, D-09b à venir) ; étape 10 non commencée. Contrôles et compte de tests attendus : `../AGENTS.md` §5.
 
 ## Phase A — reconnaissance (terminée)
 
@@ -9,7 +11,7 @@ Mis à jour : 21/12/2026. Branche : `docs/phase-a` (base `c19e65f`).
 | Inspection du dépôt, historique, crates, tests | fait |
 | Portée confirmée par le propriétaire (OWN-01 à 07) | enregistrée dans `SDK_REQUIREMENTS.md` |
 | Contrôles de base fmt/check/test/clippy/doc | fait, tous verts (voir rapport) |
-| Reproduction des mesures du README | non faisable ici (banc absent, pas de benchmark) |
+| Reproduction des mesures du README | non faisable en phase A (banc absent, pas de benchmark). Depuis : ces mesures sont recopiées, non refaites, dans `reports/mesures/2026-12-19-mesures-anterieures.md` (D-10) ; les mesures du SDK actuel sont dans `reports/mesures/` (D-09a) |
 | Inventaire des défaillances du journal | fait (`reports/PHASE_A_BASELINE.md` §3) |
 | Questions au propriétaire (§16) | posées ; réponses reçues le 21/12/2026 (`SDK_REQUIREMENTS.md`) |
 | Pipeline CI minimal | écrit (`.github/workflows/ci.yml`), jamais exécuté : le dépôt reste en local |
@@ -25,16 +27,16 @@ Mis à jour : 21/12/2026. Branche : `docs/phase-a` (base `c19e65f`).
 | B-03 | `AGENTS.md`, conventions de branches, registre des tâches et des audits — rédigé, relu (`MANUAL_FALLBACK`), corrigé | B | 0 | — |
 | B-04 | Spécifier la durabilité du journal (`JOURNAL_STORAGE_SPEC.md`) — rédigé, relu (`MANUAL_FALLBACK`), corrigé | B | 2 | Q-08, Q-09 |
 | B-05 | Tests de reproduction : E1, E4, L2/R5 (disque plein simulé), A1, A4, K1 (liste : `JOURNAL_STORAGE_SPEC.md` §14) | B/D | 2 | B-04 |
-| B-06 | Arrêt propre : Ctrl+C, drain borné, checkpoint | D | 2 | B-04 |
+| B-06 | Arrêt propre : Ctrl+C, drain borné, checkpoint — fait : Ctrl+C et arrêt ordonné (D-03b, Q-25/Q-26) ; arrêt de l'enregistreur sur signal sous délai, sortie du WAL (D-07b2, D-07b3, JRN-23 à JRN-25). Suivis ouverts : D07B2-03, D07B2-06 | D | 2 | B-04 |
 | B-07 | Modèle de domaines de panne et de droits (ADR-0001) — rédigé, relu (`MANUAL_FALLBACK`), corrigé ; accepté par le propriétaire le 21/12/2026 — fait | B | 3 | Q-10, Q-11 |
-| B-14 | — fait, relu (`MANUAL_FALLBACK`). Retirer du README et de `readmeIA.md` les promesses SocketCAN contraires à C-01 ; corriger « heure de réception » (J:278, readmeIA §5). Passages : `README.md`:3, :5 (« parle à des adaptateurs CAN via des pilotes », « isolée » sans domaine), :36, :219, :341, :362-369, :381 ; `readmeIA.md`:6, :66, :86 (numéros du README au 21/12/2026). | B | 0 | — |
+| B-14 | — fait, relu (`MANUAL_FALLBACK`) ; `README.md` et `readmeIA.md` ont été récrits depuis (D-10), les numéros de ligne ci-après ne valent plus. Retirer du README et de `readmeIA.md` les promesses SocketCAN contraires à C-01 ; corriger « heure de réception » (J:278, readmeIA §5). Passages : `README.md`:3, :5 (« parle à des adaptateurs CAN via des pilotes », « isolée » sans domaine), :36, :219, :341, :362-369, :381 ; `readmeIA.md`:6, :66, :86 (numéros du README au 21/12/2026). | B | 0 | — |
 | B-08 | Contrat de module (`MODULE_CONTRACTS.md`, ADR-0003) — rédigé, relu (`MANUAL_FALLBACK`), corrigé ; accepté le 21/12/2026 (Q-22) | C | 3 | B-07 |
 | B-09 | `CanFrame` CAN FD et enveloppe (ADR-0002) — rédigé, relu, corrigé ; accepté le 21/12/2026 (Q-24) | C | 2 | — |
-| B-10 | Bus CAN logiciel + bus virtuel déterministe (`CAN_FABRIC_SPEC.md`) — spécifié, relu, corrigé ; accepté le 21/12/2026 (Q-24) ; code en phase D | C/D | 2 | B-08, B-09, C-01 |
+| B-10 | Bus CAN logiciel + bus virtuel déterministe (`CAN_FABRIC_SPEC.md`) — spécifié, relu, corrigé ; accepté le 21/12/2026 (Q-24) ; code fait en phase D (D-04a, D-04b1, D-04b2, D-05c, D-05d ; étape 3 ci-dessous) | C/D | 2 | B-08, B-09, C-01 |
 | B-11 | Carte des 7 protocoles et pack d'exemple Pico (ADR-0004) — rédigé, relu, corrigé ; accepté le 21/12/2026 (Q-24) | C | 2 | Q-14 |
-| B-12 | Premier pack de protocole de référence (preuve d'extension) | D | 2 | B-08, B-10, B-11 |
-| B-13 | Superviseur : limite de relances, quarantaine, santé | D | 2 | B-08 |
-| B-15 | Démonstrateur SDK et méthode de mesure (`DEMONSTRATOR_AND_BENCHMARKS.md`) — rédigé, relu, corrigé ; accepté le 21/12/2026 (Q-24) ; campagnes en phase D | C | 0 | — |
+| B-12 | Premier pack de protocole de référence (preuve d'extension) — fait : D-08a à D-08c, OWN-04 prouvé, démonstrateur D-08d (étape 7 ci-dessous) | D | 2 | B-08, B-10, B-11 |
+| B-13 | Superviseur : limite de relances, quarantaine, santé — fait : D-03a, D-03b, D-05a (étape 4 ci-dessous) | D | 2 | B-08 |
+| B-15 | Démonstrateur SDK et méthode de mesure (`DEMONSTRATOR_AND_BENCHMARKS.md`) — rédigé, relu, corrigé ; accepté le 21/12/2026 (Q-24) ; campagnes en phase D : première courbe faite (D-09a), propositions à venir (D-09b ; étape 8 ci-dessous) | C | 0 | — |
 
 ## Phase B — gouvernance et contrats (commencée le 21/12/2026)
 
@@ -58,13 +60,13 @@ Décisions Q-15 à Q-24 (`SDK_REQUIREMENTS.md`). Documents : ADR-0002, ADR-0003,
 5. Journal porté sur le bus logiciel, format v1, cause `non_representable` (B-05, B-06) — en cours : D-07a1 (format v1, stockage), D-07a2 (enregistrer : niveaux, trous, bilan) et D-07c (rejeu avec bilan) faits et fusionnés le 21/12/2026 ; D-07b1 (enregistreur sur le bus logiciel, horodatage de l'enveloppe) fait et fusionné le 21/12/2026 ; D-07b2 (`FinAbonnement::Panne`, ADR-0007 ; arrêt de l'enregistreur sur signal sous délai, JRN-23 à JRN-25 ; rejeu sur `EmetteurCan` ; `AbonnementCan::fin_constatee`, Q-51 ; niveau 2, fusion autonome Q-50, commit `48691d8`) fait et fusionné le 22/12/2026 : 450 tests (0 app, 19 core, 324 runtime, 107 journal). D-07b3 (enregistreur et rejeu comme modules supervisés, branchés dans `app` sur deux bus virtuels ; `AbonnementModule::fin_constatee`, Q-52 ; niveau 2, relu par Fable, commit `4e6b72c`, fusion `bb83a8b`) fait et fusionné le 21/12/2026 : 516 tests (0 app, 19 core, 365 runtime, 132 journal). Suivis ouverts : essais du délai d'arrêt sans borne en temps réel (D07B2-03) ; abonnement gardé pendant le drain d'arrêt (D07B2-06). L'emplacement réel des bases de `app` et le scénario complet sont faits (D-08d).
 6. Liens de messages et harnais de conformité — fait : D-06a (liens bornés en mémoire et virtuels, `PointAcces` dans `core`) fait et fusionné le 21/12/2026 ; droits des liens faits en D-05b2 ; D-06b (harnais `fluxrust_runtime::harnais` : banc d'essai sur le vrai `Orchestre`, rapport de fin, `ecarts_de_conformite`, essais MOD-39 à MOD-44, table des scénarios liée à la compilation ; niveau 2, commits `58674bc` et `3f63d73`, fusion `9823489`) fait et fusionné le 22/12/2026 : 24 tests ajoutés au runtime (389).
 7. `packs/modele`, `pico-liaison`, `pico-requete` (B-12) — fait : D-08a (`packs/modele`, crate modèle de pack, première application de la liste d'audit des packs, aucun fichier de `crates/` modifié) fait et fusionné (`3446587`) ; D-08b (`packs/pico-liaison` : découpage et réassemblage en trames `0x600` et `0x601`, lien `pico`, liste d'audit des packs tenue, aucun fichier de `crates/` modifié) fait, relu niveau 2 et fusionné (`731c2fe`), 587 tests ; D-08c (`packs/pico-requete` : requêtes `Echo` et `Compter` sur un lien, répondeur et `Session`, liste d'audit des packs tenue) fait, relu niveau 2 et fusionné (`a2b9e2a`), 619 tests dont 32 dans le pack. **OWN-04 prouvé, relativement à la fusion de D-08a** : `git diff --stat 3446587 a2b9e2a -- crates/` est vide ; hors `packs/`, seuls `Cargo.toml` (une entrée de `members` par pack) et `Cargo.lock` (un bloc par pack) ont changé ; `pico-requete` et `pico-liaison` ne se connaissent pas par le code. La preuve ne dit rien d'un appareil réel ; les services utilisés (`ctx.lien`, `ctx.lien_fourni`) datent de D-05b2, avant les packs. D-08d (démonstrateur dans `crates/app` : deux phases sur une `Fabric`, `pico-liaison` A et B, répondeur, demandeur écrit dans `app`, enregistreur, puis rejeu sur un autre bus ; compteurs affichés, quatre constats vérifiés par le binaire ; `module_exemple` retiré, Q-43 ; bases sous `donnees/demonstration/`, D07B3-06 fermé ; niveau 1, relu par Fable, commit `01f5fa7`, corrections `f0db27b`) fait et fusionné (`05da04f`) : 624 tests dont 5 dans `app`. Étape 7 du backlog faite.
-8. Campagnes de mesure (B-15).
-9. Guide court du développeur.
+8. Campagnes de mesure (B-15) — en cours : D-09a (outillage `crates/app/tests/mesures.rs`, mesures M1 à M5b en `--release`, `#[ignore]` ; première courbe sur machine non isolée, `reports/mesures/2026-12-21-d09a-premiere-courbe.md` ; niveau 1, relu par Fable, commits `16e33ae`, `4099fd2`, `dba70b3`, fusion `095d743`) fait et fusionné le 21/12/2026. Campagne au calme : `reports/mesures/2026-12-21-d09a-campagne-calme.md`. D07A1-04 et D02-05 mesurés, non décidés. D-09b (profils et valeurs proposés, statut « Proposé », Q-43) à venir ; ses valeurs attendent la validation du propriétaire (Q-06, Q-07, Q-09).
+9. Guide court du développeur — fait : D-10 (`GUIDE_DEVELOPPEUR.md`, `ARCHITECTURE.md`, `README.md` et `readmeIA.md` remis à plat, mesures antérieures recopiées ; niveau 0, relu par Fable, commits `766568a`, `cb72287`, fusion `9b88efb`) fait et fusionné le 21/12/2026.
 10. Migration v2 du journal pour le CAN FD : par ADR, pas avant l'étape 1.
 
 ## Bloquants
 
-Aucun. Valeurs chiffrées (Q-06, Q-07, Q-09) : à proposer après les campagnes de mesure (B-15).
+Aucun. Valeurs chiffrées (Q-06, Q-07, Q-09) : à proposer en D-09b à partir des mesures de D-09a, puis à valider par le propriétaire.
 
 ## Estimation
 

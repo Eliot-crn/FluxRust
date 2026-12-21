@@ -396,10 +396,10 @@ Essai : une table scénario → essai du harnais, sans ligne vide.
   runtime ; à étudier (ADR-0001 §5).
 - Contrôle de D6 (un module n'appelle pas `std::fs`, `std::net`, `rusqlite`) : lints clippy
   `disallowed_types` et `disallowed_methods`, contrôle des dépendances des crates de modules.
-- Forme exacte de `Budgets`, de `Besoin` et de `Dependance` : fixée en phase D, après mesures.
+- Forme exacte de `Budgets`, de `Besoin` et de `Dependance` : **fermé** pour la forme (D-02, `crates/core/src/manifeste.rs` ; `Budgets` : voir « Précisions de la phase D (D-02) » ci-dessous). Les valeurs des budgets restent à proposer après mesures (D-09b, Q-43).
 - Échéance de `pret()` : **fermé** (Q-27, ADR-0006 D1, D-05b3) : champ `delai_demarrage` du manifeste.
 - Nettoyage des ressources d'un module interrompu : le contrat repose sur `Drop` ; à vérifier avec le journal.
-- Fonctionnalité `signal` de tokio pour Ctrl+C (B-06) : à valider par le coordinateur.
+- Fonctionnalité `signal` de tokio pour Ctrl+C (B-06) : **fermé** (Q-25) : acceptée ; le `Cargo.toml` racine la porte.
 
 ## Précisions de la phase D (D-02, relu par Fable, 21/12/2026)
 

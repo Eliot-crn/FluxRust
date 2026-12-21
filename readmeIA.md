@@ -38,12 +38,17 @@ Dépendances : `tokio` (workspace, option `signal` pour Ctrl+C : elle ajoute `si
 Les lignes de contrôle complètes (CI locale, MSRV, doc) sont dans `AGENTS.md` §5.
 ```
 cargo build
-cargo test --workspace            # attendu : 624 tests OK (5 app, 19 core, 7 pack-modele, 40 pack-pico-liaison, 32 pack-pico-requete, 389 runtime, 132 journal)
+cargo test --workspace            # attendu : 626 tests OK et 10 ignorés, les mesures (détail par crate : AGENTS.md §5)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # se termine seul par "démonstration complète", code 0 (contrôle : AGENTS.md §5)
 ```
 Avant de committer : fmt + clippy + tests doivent passer.
+
+Mesures, hors contrôles (machine au repos ; M5b seul et `MESURE_REDUITE` : `AGENTS.md` §5) :
+```
+cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite
+```
 
 ## 5. API par crate
 
@@ -284,6 +289,16 @@ Ajouter à `members` du `Cargo.toml` racine ; `fluxrust-core.workspace = true`, 
 - Essai d'un module sur le banc : `#[tokio::test(start_paused = true)]` ; `let banc = Banc::monter(PlanEssai { bus: vec![BusEssai::neutre("a", 1)], espaces, liens, modules: vec![module_essai("m", &MANIFESTE, &[("role", "a")], entree)] }).await?` ; `banc.pair("a")` donne un nœud du « monde extérieur », à créer avant le trafic à observer ; `banc.attendre("m", EtatModule::EnMarche, limite).await` ; `let r = banc.demonter().await` ; `assert!(ecarts_de_conformite(&r, "m").is_empty())`.
 - Essai d'un module sur le banc, suite : une panne s'injecte par `banc.reseau("a")`. Aucun port, aucun fichier : les dossiers d'espaces sont des chemins fictifs absolus.
 
+### Écrire une mesure (D-09a)
+Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
+- Dans `crates/app/tests/mesures.rs`, un essai `#[ignore]` qui commence par `let _g = garde("nom");`. `garde` refuse le débogage et imprime `VmHWM`.
+- Un résultat, un appel `ligne("nom", &[c("champ_unite", valeur)])` ; l'unité est dans le nom du champ.
+- Un montage neuf par point.
+- Chaque attente passe par `borne(..)`. Une mesure abandonnée imprime `etat=non_terminee`.
+- Les bases vont sous `dossier("etiquette")` (`CARGO_TARGET_TMPDIR`) et sont effacées par `effacer` (raison : §8.8).
+- Émetteur et abonné ont des identités différentes.
+- Aucune valeur proposée (Q-43).
+
 ## 8. Pièges connus
 
 ### 8.1 Flux et journal
@@ -306,6 +321,8 @@ Ajouter à `members` du `Cargo.toml` racine ; `fluxrust-core.workspace = true`, 
 - Modules du journal (D-07b3) : ne jamais lier le rejeu au bus enregistré (rien ne le contrôle) ; un `static` de manifeste par module, pas par instance.
 - Modules du journal (D-07b3) : deux enregistreurs sur le même espace sont refusés (`RessourceExclusive`) ; `capacite` au-dessus de `file_entree` : `BudgetEpuise`, relancé jusqu'à la quarantaine.
 - Modules du journal (D-07b3) : le rejeu relit depuis le début à chaque lancement.
+- Pour une capture complète, la finir par l'arrêt de la `Fabric`, pas par le signal (JRN-23, D-09a).
+- Base ouverte, la taille du `.db` ne dit rien, car le `-wal` n'est pas tronqué : lire la taille après fermeture (D-09a).
 
 ### 8.2 Modules, superviseur, orchestre
 - Orchestre : un module qui n'appelle pas `pret()` dans son `delai_demarrage` est arrêté pour de bon (pas de relance) et ses dépendants sont écartés avec la raison ; cela vaut à chaque relance.
@@ -327,6 +344,7 @@ Ajouter à `members` du `Cargo.toml` racine ; `fluxrust-core.workspace = true`, 
 - Bus relancé : les trames reçues pendant la panne sont perdues sans être comptées.
 - `Instantane.abonnements` peut compter des abonnements lâchés (purge amortie, plancher 16).
 - `reveils_en_panique` non nul = un module a un `Waker` qui panique : à chercher à l'audit du pack. `abonner` s'appelle dans le runtime tokio.
+- Bus virtuel en horloge réelle : `recv` passe par la minuterie tokio même à latence nulle, jusqu'à 1 ms par réception (D09A-01, `virtuel.rs:388-393`).
 - `filtrees` d'un bus compte un refus par abonné : 3 trames de bruit refusées par les deux liaisons donnent 6. L'enregistreur, sans filtre, les prend (138 observées) (D-08d).
 
 ### 8.4 Liens
@@ -378,6 +396,8 @@ Ajouter à `members` du `Cargo.toml` racine ; `fluxrust-core.workspace = true`, 
 - `RapportBanc::modules` est dans l'ordre de lancement, pas celui du plan d'essai : lire par `rapport.module(nom)`.
 - `ecarts_de_conformite` ne voit ni une fin spontanée (« fin normale »), ni un passage par `Degrade`, ni une tâche détachée.
 - Pour compter les tâches restantes dans un test : `Handle::current().metrics().num_alive_tasks()`, sans `yield_now` avant.
+- `/tmp` est en mémoire sur ce poste : les bases de mesure vont sous `CARGO_TARGET_TMPDIR` (D-09a).
+- `VmHWM` vaut pour le processus entier et se lit de façon approchée (D-09a).
 - Les essais tournent ici sans être root (`id -u` = 1000 le 21/12/2026) ; aucun essai ne provoque un refus de droits du système de fichiers (le seul essai de droits, `fichier_neuf_est_prive` dans `crates/journal/src/lib.rs`, lit le mode 0600 d'un fichier neuf).
 
 ### 8.9 `app` (démonstrateur, D-08d)
@@ -400,7 +420,7 @@ Ajouter à `members` du `Cargo.toml` racine ; `fluxrust-core.workspace = true`, 
 - Configuration depuis fichier.
 - Quota disque du journal (Q-41).
 - Contrôle « bus du rejeu ≠ bus enregistré ».
-- Mesure de débit sous charge (D-09a).
+- Valeurs chiffrées et profils (D-09b).
 - Chiffrement des données enregistrées.
 - Le démonstrateur ne prouve rien sur du matériel (tout est en mémoire) ni sur les performances (les durées observées ne sont pas des mesures, D-09a).
 - Les étapes 6 à 8 du plan §16.4 (pannes injectées, module sans droit, conformité) sont prouvées par des essais, pas par le binaire.
