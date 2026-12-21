@@ -29,7 +29,7 @@ Dépendances : `tokio` (workspace), `rusqlite` 0.32 `bundled` (journal seulement
 ## 4. Commandes (depuis la racine)
 ```
 cargo build
-cargo test --workspace            # attendu : 47 tests OK (6 app, 15 core, 26 journal)
+cargo test --workspace            # attendu : 62 tests OK (6 app, 15 core, 41 journal)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # affiche "N trames reçues" si un bus existe ; "arrêt normal" à la fin
@@ -38,9 +38,12 @@ Avant de committer : fmt + clippy + tests doivent passer.
 
 ## 5. Crate `journal` — API
 - `Dossier::ouvrir(racine)` crée le dossier. `dossier.fichier("nom")` → `<racine>/nom.db`. Nom : `[A-Za-z0-9_-]+` seulement, sinon `ErreurJournal::Nom`.
-- `Journal::ouvrir(chemin)` (crée + WAL + table `trames`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire_par(&self, flux, voir)` → `Enregistrement{flux, horodatage_us, trame}` trame par trame (`voir` renvoie `false` pour arrêter). Pas de `ecrire` ni `lire` seuls : retirés de l'API, les tests ont leurs aides.
+- `Journal::ouvrir(chemin)` (crée + WAL + tables `trames`, `sessions`, `trous`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire_par(&self, flux, voir)` → `Enregistrement{flux, horodatage_us, trame}` trame par trame (`voir` renvoie `false` pour arrêter). Pas de `ecrire` ni `lire` seuls : retirés de l'API, les tests ont leurs aides.
+- `ErreurJournal` (aucun type SQLite exposé) : `Base(String)`, `Occupee` (base tenue par un autre processus au-delà de l'attente), `Plein`, `Trame(DriverError)` (ligne relue invalide), `NonRepresentable`, `Dossier(io::Error)`, `Nom(String)`, `Version(i64)` (fichier plus récent que la version connue), `Schema(String)` (colonnes de `trames` inattendues, ou texte d'état ou de cause inconnu).
+- Format v1 : tables `sessions` et `trous`, `PRAGMA user_version` = 1 ; un fichier v0 est migré à l'ouverture en écriture et lu tel quel en lecture seule. Une version plus récente ou une table `trames` inattendue est refusée avant toute écriture.
+- Sessions et trous : `version()` ; `ouvrir_session(flux, Niveau, debut_us) -> id` ; `clore_session(id, EtatSession, fin_us, Compteurs)` (refuse `Ouverte` et une session déjà close) ; `ecrire_trou(&Trou)` ; `derniere_session(flux)` ; `sessions(flux)` ; `trous_par(flux, voir)` ; `interrompre_session(id, maintenant_us)` (passe une session `ouverte` à `interrompue` et écrit le trou `arret_non_propre`, en une transaction). Types : `Niveau`, `EtatSession`, `Cause` (méthode `texte()`), `Compteurs`, `Session`, `Trou`. Fichier v0 en lecture : `sessions` vide, `trous_par` sans appel, `version()` = 0.
 - `async fn enregistrer(chemin: PathBuf, flux: &'static str, rx) -> Result<(), String>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture (horodatage = heure de dépilement du flux, pas de réception sur le bus, JRN-27) ; `Ok` quand le flux est fermé ; erreur d'écriture = lot perdu, loggé, pas de relance ; `synchronous = FULL`.
-- `enregistrer` et `ecrire_lot` n'enregistrent pas une trame FD ou distante : `ecrire_lot` rend `ErreurJournal::Trame` sans rien écrire, `enregistrer` l'écarte et la compte perdue (Q-21).
+- `enregistrer` et `ecrire_lot` n'enregistrent pas une trame FD ou distante : `ecrire_lot` rend `ErreurJournal::NonRepresentable` sans rien écrire, `enregistrer` l'écarte et la compte perdue (Q-21).
 - `async fn rejouer(chemin: PathBuf, flux: &'static str, tx: Sender<CanFrame>, facteur: f64) -> Result<(), String>` : rejoue avec les écarts réels / `facteur` ; pause plafonnée à `ECART_MAX` (10 s) ; facteur ≤ 0 ou NaN → `Err` ; `chemin` = base sans date (`donnees/enregistreur.db`) : lit tous les fichiers `<nom>-AAAA-MM-JJ.db` dans l'ordre, trou entre jours compris ; aucun fichier → `Err` (ne crée rien) ; lit trame par trame (pas de chargement complet).
 - `async fn handshake(&tx, &mut rx, demande, prédicat, délai) -> Result<CanFrame, ErreurHandshake>` : `ErreurHandshake::Delai` (seule variante ; la fermeture du flux est impossible, `tx` étant emprunté). Saute une seule copie de sa propre demande (elle revient par le flux) ; un écho identique ensuite est accepté.
 

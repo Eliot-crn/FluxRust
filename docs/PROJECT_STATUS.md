@@ -55,7 +55,7 @@ Décisions Q-15 à Q-24 (`SDK_REQUIREMENTS.md`). Documents : ADR-0002, ADR-0003,
 2. Crate `fluxrust-runtime` : registre et manifeste (ADR-0003, `MODULE_CONTRACTS.md`).
 3. Bus CAN logiciel et bus virtuel (`CAN_FABRIC_SPEC.md`).
 4. Superviseur : états, limite de relances, quarantaine (B-13).
-5. Journal porté sur le bus logiciel, format v1, cause `non_representable` (B-05, B-06).
+5. Journal porté sur le bus logiciel, format v1, cause `non_representable` (B-05, B-06) — en cours : D-07a1 (format v1, stockage) fait et fusionné le 21/12/2026 ; D-07a2 (enregistrer), D-07c (rejeu), D-07b (bus logiciel) à venir.
 6. Liens de messages et harnais de conformité.
 7. `packs/modele`, `pico-liaison`, `pico-requete` (B-12).
 8. Campagnes de mesure (B-15).

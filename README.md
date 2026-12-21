@@ -50,7 +50,7 @@ cargo test
 cargo run -p fluxrust
 ```
 
-Résultat attendu : les tests passent (47 au total : 6 app, 15 core, 26 journal) et le programme affiche `arrêt normal`.
+Résultat attendu : les tests passent (62 au total : 6 app, 15 core, 41 journal) et le programme affiche `arrêt normal`.
 
 Contrôles avant de committer :
 
@@ -155,6 +155,8 @@ Après une relance, le module repart sur les messages suivants, sans rattrapage.
 ## Enregistrer, rejouer, handshake (crate `journal`)
 
 Le crate `journal` fournit les briques pour les modules d'enregistrement, de rejeu et d'échange requête/réponse. Tout est local : un fichier SQLite (embarqué, compilé avec le projet grâce à `rusqlite` en mode `bundled`), aucun serveur, aucun port réseau. La compilation demande un compilateur C (`cc`).
+
+Format v1 : tables `sessions` et `trous`, `PRAGMA user_version` = 1 ; un fichier v0 est migré à l'ouverture en écriture et lu tel quel en lecture seule. Un fichier d'une version plus récente est refusé sans être modifié.
 
 - **Enregistrer** : `enregistrer(chemin, "bus", rx)` écrit chaque trame du flux dans la base. Lancer avec `superviser`. Un fichier par jour UTC : `chemin` = `donnees/enregistreur.db` donne `donnees/enregistreur-2026-12-19.db` pour le 19 décembre 2026. Une trame est écrite dans le fichier de son propre jour, même si un lot passe minuit.
 - **Rejouer** : `rejouer(chemin, "bus", tx, 1.0)` republie les trames sur un flux, avec les mêmes écarts de temps (`facteur` : 1.0 = temps réel, 2.0 = deux fois plus vite). Le module se termine après la dernière trame. `chemin` est la base sans date (`donnees/enregistreur.db`) : le rejeu lit tous ses fichiers du jour, dans l'ordre. Aucun fichier : une erreur, et le rejeu ne crée jamais de fichier. Une pause entre deux trames est plafonnée à 10 s : un saut d'horloge ne bloque pas le rejeu. Les trames sont lues une à une, sans tout charger en mémoire. Une ligne invalide arrête le rejeu après les trames précédentes, avec une erreur.
