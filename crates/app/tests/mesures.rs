@@ -245,18 +245,20 @@ fn effacer(d: &Path) {
     let _ = std::fs::remove_dir(d);
 }
 
-/// Taille cumulée des fichiers `.db`, présence d'un `-wal` et d'un `-shm`.
-fn tailles(d: &Path) -> (u64, bool, bool) {
-    let (mut db, mut wal, mut shm) = (0, false, false);
+/// Taille cumulée des fichiers `.db`, taille du `-wal` s'il existe, présence d'un `-shm`.
+/// Base ouverte, le `-wal` n'est pas tronqué après un repli : `.db` + `-wal` majore l'espace occupé.
+fn tailles(d: &Path) -> (u64, Option<u64>, bool) {
+    let (mut db, mut wal, mut shm) = (0, None, false);
     if let Ok(entrees) = std::fs::read_dir(d) {
         for e in entrees.flatten() {
             let nom = e.file_name().to_string_lossy().to_string();
+            let octets = e.metadata().map_or(0, |m| m.len());
             if nom.ends_with("-wal") {
-                wal = true;
+                wal = Some(wal.unwrap_or(0) + octets);
             } else if nom.ends_with("-shm") {
                 shm = true;
             } else if nom.ends_with(".db") {
-                db += e.metadata().map_or(0, |m| m.len());
+                db += octets;
             }
         }
     }
@@ -724,7 +726,8 @@ async fn point_journal(
         c("cloture_ns", (t2 - t1).as_nanos()),
         c("total_ns", (t2 - t0).as_nanos()),
         c("taille_db_octets", db),
-        c("wal_present", wal),
+        c("wal_present", wal.is_some()),
+        c("taille_wal_octets", wal.unwrap_or(0)),
         c("shm_present", shm),
     ];
     let (etat, compteurs, trous): (String, Option<Compteurs>, u64) = match bilan {
@@ -778,7 +781,12 @@ async fn m2_enregistreur_debit_et_taille() {
         if !chauffes.contains(&niveau) {
             // Échauffement, une fois par niveau, non compté.
             chauffes.push(niveau);
-            let _ = borne(point_journal(niveau, echelle(10_000), 8, "m2-chauffe")).await;
+            if borne(point_journal(niveau, echelle(10_000), 8, "m2-chauffe"))
+                .await
+                .is_none()
+            {
+                effacer(&dossier("m2-chauffe"));
+            }
         }
         for rep in 0..reps {
             match borne(point_journal(niveau, n, octets, "m2")).await {
@@ -1340,12 +1348,26 @@ fn m4_derniere_session_selon_le_nombre_de_sessions() {
                 c("sessions_p50_ns", v.p50),
                 c("sessions_max_ns", v.max),
                 c("taille_db_octets", db),
-                c("wal_present", wal),
+                c("wal_present", wal.is_some()),
+                c("taille_wal_octets", wal.unwrap_or(0)),
                 c("shm_present", shm),
             ],
         );
     }
     drop(j);
+    // Base close : le `-wal` est replié dans le `.db`, dont la taille est alors l'espace occupé.
+    let (db, wal, shm) = tailles(&dos);
+    ligne(
+        mesure,
+        &[
+            c("sessions", creees),
+            c("base_close", true),
+            c("taille_db_octets", db),
+            c("wal_present", wal.is_some()),
+            c("taille_wal_octets", wal.unwrap_or(0)),
+            c("shm_present", shm),
+        ],
+    );
     effacer(&dos);
 }
 
