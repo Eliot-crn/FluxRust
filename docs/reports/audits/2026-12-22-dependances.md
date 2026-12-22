@@ -10,7 +10,7 @@ Aucun fichier de code n'a été modifié. Rien n'a été supprimé.
 
 | ID | Gravité | Constat (résumé) | Statut |
 |---|---|---|---|
-| DEP-01 | Moyenne | SQLite embarqué en **3.46.0** (mai 2024), antérieur aux corrections d'au moins cinq CVE connues du relecteur. Exposition : seulement si un fichier `.db` fabriqué par un tiers est ouvert (capture ou rejeu). Notre SQL n'appelle aucune fonction touchée | OPEN (correction : monter `rusqlite`, réseau requis) |
+| DEP-01 | Moyenne — FIXED par D-16 (SQLite 3.54.1, §9) | SQLite embarqué en **3.46.0** (mai 2024), antérieur aux corrections d'au moins cinq CVE connues du relecteur. Exposition : seulement si un fichier `.db` fabriqué par un tiers est ouvert (capture ou rejeu). Notre SQL n'appelle aucune fonction touchée | OPEN (correction : monter `rusqlite`, réseau requis) |
 | DEP-02 | Moyenne | Aucun contrôle outillé des avis de sécurité, ni ici ni dans la CI. Les versions récentes (tokio 1.54.2, libc 0.2.191, mio 1.2.6, syn 3…) dépassent la connaissance du relecteur | OPEN (réseau requis) |
 | DEP-03 | Basse | Actions GitHub épinglées par étiquette mobile (`@v4`, `@v2`) ou par branche (`dtolnay/rust-toolchain@stable`), pas par hash | OPEN |
 | DEP-04 | Basse | Les fonctions publiques du journal qui prennent un chemin libre (`Journal::ouvrir`, `ouvrir_lecture`, `enregistrer`, `rejouer`, `rejouer_bus`) ne valident pas le nom, suivent les liens symboliques et acceptent un chemin `file:` (URI SQLite). Seuls les modules passent par `nom_valide` | OPEN (à documenter ou à durcir) |
@@ -265,7 +265,7 @@ Faits :
 - La CI n'a jamais tourné (dépôt local, voir `docs/INDEX.md`).
 
 Constats :
-- **DEP-03.** `actions/checkout@v4` et `Swatinem/rust-cache@v2` sont des étiquettes mobiles ; `dtolnay/rust-toolchain@stable` et `@1.85` sont des **branches**. Aucune n'est épinglée par hash. Un dépôt d'action compromis changerait le code exécuté sans changement chez nous. Risque borné par `contents: read` et l'absence de secret.
+- **DEP-03.** `actions/checkout@v4` et `Swatinem/rust-cache@v2` sont des étiquettes mobiles ; `dtolnay/rust-toolchain@stable` et `@1.89` sont des **branches**. Aucune n'est épinglée par hash. Un dépôt d'action compromis changerait le code exécuté sans changement chez nous. Risque borné par `contents: read` et l'absence de secret.
 - **DEP-02.** Aucune étape `cargo audit` ni `cargo deny` ; pas de `deny.toml`.
 
 ### 4.7 DEP-10 — `ahash` sans graine aléatoire
@@ -345,3 +345,15 @@ Le propriétaire a autorisé le téléchargement le 22/12/2026. Les sections 1 �
 - ne pas déposer de fichiers étrangers dans le dossier des bases.
 
 **DEP-02 est partiellement levé.** Le contrôle a été fait une fois. Il reste à l'ajouter à la CI : une étape `cargo audit`, ou `rustsec/audit-check` épinglé par hash (voir DEP-03).
+
+## 9. Suite : D-16 (22/12/2026)
+
+Le propriétaire a demandé la correction (« monte à Rust 1.89 et corrige la faille SQLite »). D-16 monte la version minimale à Rust 1.89 et `rusqlite` à 0.41.1. `libsqlite3-sys` passe ainsi en 0.39.1 et SQLite embarqué en 3.54.1. Le paquet a été relu par Fable, avec une exigence de niveau 3 sur le journal, et accepté.
+
+Effets sur les constats :
+- **RUSTSEC-2026-0459 et DEP-01 : FIXED.** `cargo audit` ne signale plus aucune vulnérabilité, sur 39 crates. Les consignes « en attendant » de la §8 ne sont plus nécessaires.
+- **Compatibilité des fichiers :** un essai croisé du relecteur, hors dépôt, montre que les fichiers v0, v1 et v2 se lisent dans les deux sens entre SQLite 3.46 et 3.54, WAL non fusionné compris.
+- **DEP-02 :** toujours partiel. Aucune étape `cargo audit` n'existe encore dans la CI.
+- **DEP-03 :** toujours ouvert.
+- **DEP-04 :** inchangé.
+- **D16-05 (note) :** `default-features = false, features = ["bundled", "cache"]` retirerait du lock les quatre crates wasm. Non essayé.

@@ -432,7 +432,7 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Dans `bus.rs`, ne jamais lâcher à la main un `Sender` qui mène à un module (passer par `Enveloppe`) : sinon le réveil du module tourne dans la tâche du bus (P1).
 - Dans `bus.rs`, ne jamais faire attendre un futur de module sur un canal borné ou un sémaphore dont la tâche du bus rend les places (passer par le relais, qui dépose lui-même la commande) : sinon un module oublieux vole les places des autres (V1).
 - Dans `contexte.rs` : ne jamais rendre `true` depuis un `send_if_modified` appelé dans un `Drop` (réveil non gardé) ; tout réveil d'une table de lien passe par `gardee`.
-- `fetch_update` des atomiques est déprécié sur la chaîne récente et `try_update` n'existe pas en 1.85 : écrire la boucle `compare_exchange_weak`.
+- `fetch_update` des atomiques est déprécié sur la chaîne récente et `try_update` n'est pas stable en 1.89 (version minimale) : écrire la boucle `compare_exchange_weak`.
 
 ## 9. Non fait / hors périmètre actuel
 - Pilote d'interface (hors périmètre, C-01).

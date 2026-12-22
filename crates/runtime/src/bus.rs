@@ -1301,7 +1301,7 @@ impl<D> Drop for Tache<D> {
         }
         self.emissions.close();
         while self.emissions.try_recv().is_ok() {}
-        // `fetch_update` est déprécié sur la chaîne récente, `try_update` absent de la 1.85 : boucle à la main.
+        // `fetch_update` est déprécié sur la chaîne récente, `try_update` instable en 1.89 : boucle à la main.
         let mut v = self.cpt.abonnements.load(Relaxed);
         while let Err(vu) =
             self.cpt
@@ -4185,7 +4185,7 @@ mod tests {
     impl Drop for Piege {
         fn drop(&mut self) {
             assert!(
-                !(self.au_drop && !std::thread::panicking()),
+                !self.au_drop || std::thread::panicking(),
                 "piège du module : drop"
             );
         }

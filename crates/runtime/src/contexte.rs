@@ -130,7 +130,7 @@ impl Budget {
     }
 
     /// Réserve `n` sous la limite, ou compte un refus. Boucle de comparaison-échange : `fetch_update`
-    /// existe en 1.85 mais est déprécié sur la chaîne récente (renommé `try_update`, absent en 1.85).
+    /// existe en 1.85 mais est déprécié sur la chaîne récente (renommé `try_update`, instable en 1.89).
     fn reserver(&self, n: u64) -> bool {
         let mut c = self.courant.load(Relaxed);
         loop {
