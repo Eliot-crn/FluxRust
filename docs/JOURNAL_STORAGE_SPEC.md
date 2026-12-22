@@ -88,7 +88,7 @@ Comportement attendu par niveau :
 | Échec d'écriture | tentatives bornées, puis trou `ecriture_echec`, `echouee`, erreur | pas de nouvelle tentative, trou `ecriture_echec`, suite |
 | Base occupée (`SQLITE_BUSY`) | comme échec d'écriture, cause `base_occupee` | trou `base_occupee`, suite |
 | Disque plein | échec, cause `disque_plein` | trou gardé en mémoire (JRN-11), nouvelle tentative avec attente bornée |
-| Trame CAN FD ou RTR non représentable au format v1 (Q-21) | trou `non_representable`, capture `echouee` à la première, erreur | trou `non_representable` compté, capture poursuivie |
+| Trame CAN FD ou RTR | enregistrée depuis le format v2 (ADR-0008). Fichiers v1 seulement : trou `non_representable` (Q-21), plus jamais écrit | idem |
 | Arrêt au délai | reste compté, trou `arret_delai`, bilan incomplet | idem |
 
 ## 4. Trous
@@ -148,7 +148,7 @@ Causes : `abonne_lent`, `ecriture_echec`, `base_occupee`, `disque_plein`, `paniq
 
 `drapeaux` et `dlc_rtr` : une trame classique vaut `drapeaux` 0 et `dlc_rtr` NULL (c'est aussi la valeur de toute ligne écrite avant la v2). Une trame FD porte le bit 1 (et 2, 4 selon BRS, ESI). Une trame distante porte le bit 8, `donnees` vide et `dlc_rtr`. Les bits 4 et suivants sont réservés, écrits à 0 ; une relecture refuse toute combinaison incohérente (`ErreurJournal::Trame`), rien n'est corrigé.
 
-`non_representable` : fichiers v1 seulement (trame CAN FD ou RTR que le format v1 ne pouvait pas garder, Q-21, ADR-0002 §7). Elle est toujours lue, plus jamais écrite par le format v2 (ADR-0008 D3) ; la capture de D-13a écrit encore ce trou, D-13b le retire. `bus_en_panne` : panne du bus pendant une capture (ADR-0008 D4, écrite par D-13b) ; les trous `relance` déjà écrits ne sont pas réécrits. La colonne `cause` est du texte : le schéma de `trous` ne change pas.
+`non_representable` : fichiers v1 seulement (trame CAN FD ou RTR que le format v1 ne pouvait pas garder, Q-21, ADR-0002 §7). Elle est toujours lue, plus jamais écrite par le format v2 (ADR-0008 D3) ; la capture n'écrit plus ce trou depuis D-13b. `bus_en_panne` : panne du bus pendant une capture (ADR-0008 D4, écrite depuis D-13b) ; les trous `relance` déjà écrits ne sont pas réécrits. La colonne `cause` est du texte : le schéma de `trous` ne change pas.
 
 `corruption` ne figure qu'au bilan du rejeu (JRN-36) ; elle n'est jamais écrite dans `trous` par le rejeu.
 
@@ -177,7 +177,7 @@ Essai : démarrage puis arrêt propre : une ligne `close`, `fin_us` renseigné.
 Doit : au démarrage, on regarde la dernière session du flux dans le fichier du jour le plus récent. `ouverte` : elle passe à `interrompue` et un trou `arret_non_propre` de nombre inconnu est écrit, de la dernière trame commitée à l'heure de reprise (kill, coupure, panique). `echouee` : un trou `relance` de nombre inconnu est écrit, de son `fin_us` à l'heure de reprise (relance par le superviseur après une erreur). `close` : aucun trou.
 État : acquis (D-07a1/D-07a2), `reprendre` (J:1290-1306) et `Journal::interrompre_session` (J:502-539), trou `relance` écrit dans `demarrer` (J:1262-1282) ; tests J:3275, J:3300, J:3315.
 Essai : kill pendant une écriture, redémarrage : session `interrompue`, trou `arret_non_propre` ; relance par le superviseur : trou `relance`.
-Précision (D-07b2, ADR-0007 N5, Q-45) : `relance` est aussi la cause du trou écrit quand le bus tombe en panne pendant la capture (nombre inconnu, une perte comptée). Un fichier écrit après une panne porte donc deux trous `relance` de nombre inconnu à la suite : fin de la session `echouee`, puis démarrage suivant. Une cause dédiée `bus_en_panne` est à décider avec la migration v2 (D-11).
+Précision (D-07b2, ADR-0007 N5, Q-45) : `relance` est aussi la cause du trou écrit quand le bus tombe en panne pendant la capture (nombre inconnu, une perte comptée). Depuis le format v2 (ADR-0008 D4, D-13b), la panne écrit `bus_en_panne` et seul le démarrage suivant écrit `relance` : un fichier écrit après une panne porte `bus_en_panne`, puis `relance`. Les fichiers v1 gardent deux trous `relance` à la suite, non réécrits.
 
 **JRN-17 : fusion de tous les `-wal` du jour.**
 Doit : au démarrage, tous les fichiers du jour de la base qui ont un `-wal` sont fusionnés (`wal_checkpoint(TRUNCATE)`) puis passés hors WAL. L'opération est bornée ; un échec est signalé et n'empêche pas l'enregistrement.
@@ -244,6 +244,7 @@ Essai : horodatages décroissants insérés : le rejeu suit l'ordre d'écriture.
 Doit : la documentation dit que l'horodatage actuel est l'heure de dépilement, pas de réception, comprimé sous charge. L'horodatage à la source est défini par `docs/decisions/ADR-0002-trame-can-fd-et-enveloppe.md` §3 et `docs/CAN_FABRIC_SPEC.md` FAB-16 ; reste à coder.
 État : écart de fond (R3), `maintenant_us()` est appelé à la sortie de `suivant_avec` (J:350). La documentation est corrigée (B-14 : J:59, J:278, `readmeIA.md` §5, `README.md`). L'horodatage à la source reste à coder.
 Mise à jour D-07b1 (21/12/2026) : acquis sur le bus logiciel, `enregistrer_bus` écrit `TrameBus.horodatage_us` (test `bus_garde_l_horodatage_de_l_enveloppe`). L'entrée `enregistrer` (flux `broadcast`) garde l'heure de dépilement.
+Mise à jour D-13b (format v2) : `enregistrer_bus` et `module_enregistreur` écrivent aussi `seq` (séquence de l'enveloppe, FAB-16, sans calcul : un saut n'est pas un trou) ; toute capture écrit `session` (l'`id` de la session du fichier où la ligne est écrite). `enregistrer` (flux `broadcast`) écrit `seq` NULL. Essais B3 à B6, B11.
 Essai : contrôle documentaire : J:278 et `readmeIA.md` §5 disent « heure de dépilement » (B-14).
 
 **JRN-28 : le jour ne recule jamais.**
@@ -390,7 +391,7 @@ Les tests tournent en root sur ce poste (`readmeIA.md` §8) : « permission refu
 - **JRN-42** : acquis pour le module. `module_enregistreur` n'appelle `pret()` qu'après l'ouverture du fichier et de la session ; l'abonnement est pris avant, donc les trames arrivées pendant l'ouverture attendent dans sa file. Test `module_enregistreur_est_pret_apres_l_ouverture`. Le `delai_demarrage` du manifeste doit dépasser l'ouverture, faite de plusieurs appels bornés chacun par `ATTENTE_BASE` (reprise, puis ouverture) ; sinon une base occupée arrête le module pour de bon (délai de démarrage dépassé) au lieu de le faire relancer (constat D07B3-02 ; `app` donne 30 s, valeur de démonstration). Non acquis : aucun essai automatique sous base verrouillée.
 - **JRN-23** : acquis pour le module. L'arrêt vient de `ctx.arret()` : test `module_enregistreur_s_arrete_sur_demande`. Au signal, une panne ou un débordement déjà survenus sont constatés sans lire la file, comme dans `enregistrer_bus` (`AbonnementModule::fin_constatee`, Q-52) : test `module_panne_avant_le_signal_cachee_par_un_lot_plein`. Les trames encore en file au signal ne sont ni lues ni comptées. Le `delai_arret` des réglages (JRN-24) doit être plus court que celui du manifeste, sinon le superviseur coupe la capture avant sa clôture.
 - **JRN-22** : le `Bilan` du module porte `complet` et les compteurs (« N observées, N écrites, N perdues, N trous » ; rejeu : « N rejouées, N non émises, N trous »). Ni trame ni chemin dans un `Bilan` ou une erreur ; les deux traces de l'ouverture (fusion du `-wal`, reprise) nomment le fichier sans son dossier (D07B3-03).
-- **Erreurs de l'enregistreur** : `Reglage` → `Configuration` ; `Ouverture` → `Ressource` (relançable) ; `Perte` → `Transitoire` (la relance écrit le trou `relance`, JRN-16). Nom de fichier invalide ou espace sans droit d'écrire : `Configuration`, rien n'est ouvert.
+- **Erreurs de l'enregistreur** : `Reglage` → `Configuration` ; `Ouverture` → `Ressource` (relançable) ; `Perte` → `Transitoire` (la panne écrit `bus_en_panne`, la relance le trou `relance`, JRN-16). Nom de fichier invalide ou espace sans droit d'écrire : `Configuration`, rien n'est ouvert.
 - **Erreurs du rejeu** : `Facteur` → `Configuration` ; `Fichiers` → `Permanente` (pas de relance : elle ne crée pas de fichier) ; `Interne` → `Transitoire`. Un `Ok` incomplet est une fin définitive : une erreur ferait recommencer le rejeu depuis le début. `BusArrete` ou `DroitRefuse` à l'émission : fin, bilan incomplet ; tout autre refus : trame comptée `non émise`, sans nouvel essai.
 - **Budget disque (A7)** : `declarer_occupation` n'est pas appelé, `disque_octets.courant` reste 0 ; le quota vient après les mesures (Q-41, JRN-31).
 - **Non contrôlé** : rien n'empêche de lier le rejeu au bus enregistré (FAB-25, Q-23) ; la règle est à l'assembleur. Deux enregistreurs sur le même espace sont refusés (`RessourceExclusive`).

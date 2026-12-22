@@ -20,10 +20,6 @@ use tokio::task::JoinHandle;
 /// Trames écrites en une seule transaction.
 const LOT: usize = 256;
 
-/// Le format actuel ne garde ni les drapeaux FD ni la trame distante (Q-21).
-fn non_representable(trame: &CanFrame) -> bool {
-    trame.is_fd() || trame.is_remote()
-}
 /// Attente maximale quand un autre processus tient la base.
 const ATTENTE_BASE: Duration = Duration::from_secs(5);
 /// Pause maximale entre deux trames au rejeu : un saut d'horloge ne bloque pas le rejeu.
@@ -387,16 +383,28 @@ impl Journal {
     }
 
     /// Ajoute un lot de trames (horodatage en µs, trame) en une seule transaction.
+    /// Toute `CanFrame` s'écrit (classique, FD, distante) ; `seq` et `session` restent NULL.
     pub fn ecrire_lot(&mut self, flux: &str, lot: &[(i64, CanFrame)]) -> Result<(), ErreurJournal> {
+        let lignes: Vec<_> = lot.iter().map(|(h, t)| (*h, None, *t)).collect();
+        self.ecrire_lignes(flux, None, &lignes)
+    }
+
+    /// Seule requête `INSERT` sur `trames` : porte la séquence de l'enveloppe et la session de la capture.
+    fn ecrire_lignes(
+        &mut self,
+        flux: &str,
+        session: Option<i64>,
+        lot: &[(i64, Option<u64>, CanFrame)],
+    ) -> Result<(), ErreurJournal> {
         let tx = self.conn.transaction().map_err(base)?;
         {
             let mut insertion = tx
                 .prepare_cached(
-                    "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees, drapeaux, dlc_rtr)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees, drapeaux, dlc_rtr, seq, session)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )
                 .map_err(base)?;
-            for (horodatage_us, trame) in lot {
+            for (horodatage_us, seq, trame) in lot {
                 insertion
                     .execute(params![
                         flux,
@@ -405,7 +413,9 @@ impl Journal {
                         trame.is_extended(),
                         trame.data(),
                         drapeaux_de(trame),
-                        trame.is_remote().then(|| trame.dlc())
+                        trame.is_remote().then(|| trame.dlc()),
+                        seq.map(vers_i64),
+                        session
                     ])
                     .map_err(base)?;
             }
@@ -421,6 +431,8 @@ impl Journal {
 
     /// Passe les trames du flux une à une, dans l'ordre d'écriture, sans tout charger.
     /// `voir` renvoie `false` pour arrêter la lecture.
+    /// La lecture tient une transaction sur la connexion : un appel imbriqué à `lire_par` depuis `voir`,
+    /// sur le même `Journal`, rend `Err(ErreurJournal::Base(..))`.
     pub fn lire_par(
         &self,
         flux: &str,
@@ -786,7 +798,7 @@ fn colonnes_de(conn: &Connection) -> Result<Vec<String>, ErreurJournal> {
 /// Migration v0 ou v1 vers v2 (JRN-40, ADR-0008 D2) dans la transaction de l'appelant, qui la valide.
 /// Version et colonnes sont relues ici : un autre processus a pu migrer entre-temps. Rien n'est supprimé ni réécrit.
 fn migrer(tx: &Connection) -> Result<(), ErreurJournal> {
-    controler_dans(tx)?;
+    let version = controler_dans(tx)?;
     let colonnes = colonnes_de(tx)?;
     if colonnes.is_empty() {
         tx.execute_batch(
@@ -814,7 +826,7 @@ fn migrer(tx: &Connection) -> Result<(), ErreurJournal> {
             }
         }
     }
-    tx.execute_batch(&format!(
+    tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS trames_flux ON trames(flux, id);
          CREATE TABLE IF NOT EXISTS sessions (
              id INTEGER PRIMARY KEY,
@@ -834,10 +846,15 @@ fn migrer(tx: &Connection) -> Result<(), ErreurJournal> {
              fin_us INTEGER NOT NULL,
              nombre INTEGER,
              cause TEXT NOT NULL
-         );
-         PRAGMA user_version = {VERSION_SCHEMA};"
-    ))
-    .map_err(base)
+         );",
+    )
+    .map_err(base)?;
+    // Déjà en v2 dans la transaction (un autre processus a migré) : rien n'est réécrit.
+    if version < VERSION_SCHEMA {
+        tx.execute_batch(&format!("PRAGMA user_version = {VERSION_SCHEMA};"))
+            .map_err(base)?;
+    }
+    Ok(())
 }
 
 fn version_de(conn: &Connection) -> Result<i64, ErreurJournal> {
@@ -1042,14 +1059,15 @@ impl Marque {
 /// Un élément du lot, dans l'ordre d'arrivée.
 #[derive(Debug, Clone, Copy)]
 enum Element {
-    Trame(i64, CanFrame),
+    /// Heure, séquence de l'enveloppe (`None` : flux sans enveloppe), trame.
+    Trame(i64, Option<u64>, CanFrame),
     Perte(Marque),
 }
 
 impl Element {
     fn instant(&self) -> i64 {
         match self {
-            Self::Trame(h, _) => *h,
+            Self::Trame(h, ..) => *h,
             Self::Perte(m) => m.debut_us,
         }
     }
@@ -1276,8 +1294,11 @@ impl Ecrivain {
     }
 
     /// Écrit un groupe de trames, avec les essais du niveau strict. La connexion est rouverte à chaque essai.
-    fn ecrire_groupe(&mut self, groupe: &[(i64, CanFrame)]) -> Result<(), ErreurJournal> {
-        let flux = self.flux;
+    fn ecrire_groupe(
+        &mut self,
+        groupe: &[(i64, Option<u64>, CanFrame)],
+    ) -> Result<(), ErreurJournal> {
+        let (flux, session) = (self.flux, self.suivi.session);
         let essais = match self.reglages.niveau {
             Niveau::Strict => self.reglages.tentatives.max(1),
             Niveau::Telemetrie => 1,
@@ -1292,7 +1313,9 @@ impl Ecrivain {
             {
                 self.essais_faits += 1;
             }
-            resultat = self.connexion().and_then(|j| j.ecrire_lot(flux, groupe));
+            resultat = self
+                .connexion()
+                .and_then(|j| j.ecrire_lignes(flux, Some(session), groupe));
             if resultat.is_ok() {
                 break;
             }
@@ -1366,19 +1389,19 @@ impl Ecrivain {
         let mut i = 0;
         while i < elements.len() {
             match elements[i] {
-                Element::Trame(h, _) => {
+                Element::Trame(h, ..) => {
                     let jour = jour_de(h);
-                    let groupe: Vec<(i64, CanFrame)> = elements[i..]
+                    let groupe: Vec<(i64, Option<u64>, CanFrame)> = elements[i..]
                         .iter()
                         .map_while(|e| match e {
-                            Element::Trame(h, t) if jour_de(*h) == jour => Some((*h, *t)),
+                            Element::Trame(h, s, t) if jour_de(*h) == jour => Some((*h, *s, *t)),
                             _ => None,
                         })
                         .collect();
                     i += groupe.len();
                     let n = groupe.len() as u64;
-                    let debut = groupe.first().map_or(0, |(h, _)| *h);
-                    let fin = groupe.last().map_or(0, |(h, _)| *h);
+                    let debut = groupe.first().map_or(0, |(h, ..)| *h);
+                    let fin = groupe.last().map_or(0, |(h, ..)| *h);
                     if self.delai_depasse.load(Relaxed) {
                         // Délai d'arrêt passé : groupe non tenté, compté une fois, sans log par groupe (JRN-12).
                         // Limite : le délai n'interrompt pas un essai SQLite en cours (borné par
@@ -1578,8 +1601,8 @@ fn apres_panique(
 
 /// Ce que la source a donné à l'instant, avec l'instant à écrire (la source date, `accueillir` ne lit aucune horloge).
 enum Recu {
-    /// Heure à écrire, trame.
-    Trame(i64, CanFrame),
+    /// Heure à écrire, séquence de l'enveloppe (`None` : flux `broadcast`), trame.
+    Trame(i64, Option<u64>, CanFrame),
     /// Nombre exact de trames sautées, instant où la perte est apprise.
     Retard(u64, i64),
     /// Abonnement strict fermé par débordement : nombre inconnu ; instant où il est appris.
@@ -1611,7 +1634,7 @@ impl Source {
     fn sans_attente(&mut self) -> Recu {
         match self {
             Self::Flux(rx) => match rx.try_recv() {
-                Ok(t) => Recu::Trame(maintenant_us(), t),
+                Ok(t) => Recu::Trame(maintenant_us(), None, t),
                 Err(broadcast::error::TryRecvError::Lagged(n)) => Recu::Retard(n, maintenant_us()),
                 Err(broadcast::error::TryRecvError::Closed) => Recu::Ferme,
                 Err(broadcast::error::TryRecvError::Empty) => Recu::Vide,
@@ -1643,7 +1666,7 @@ impl Source {
     async fn suivante(&mut self) -> Recu {
         match self {
             Self::Flux(rx) => match rx.recv().await {
-                Ok(t) => Recu::Trame(maintenant_us(), t),
+                Ok(t) => Recu::Trame(maintenant_us(), None, t),
                 Err(broadcast::error::RecvError::Lagged(n)) => Recu::Retard(n, maintenant_us()),
                 Err(broadcast::error::RecvError::Closed) => Recu::Ferme,
             },
@@ -1659,11 +1682,11 @@ impl Source {
     }
 }
 
-/// Livraison du bus : l'heure d'une trame est celle de son enveloppe ; `seq`, `bus` et `sens` ne sont
-/// pas lus (un saut de séquence n'est pas une perte : filtres, écho).
+/// Livraison du bus : l'heure d'une trame est celle de son enveloppe, sa séquence est recopiée telle quelle ;
+/// `bus` et `sens` ne sont pas lus (un saut de séquence n'est pas une perte : filtres, écho).
 fn recu_du_bus(l: Livraison, horloge: &Horloge) -> Recu {
     match l {
-        Livraison::Trame(tb) => Recu::Trame(tb.horodatage_us, tb.trame),
+        Livraison::Trame(tb) => Recu::Trame(tb.horodatage_us, Some(tb.seq), tb.trame),
         Livraison::Perte(n) => Recu::Retard(n, horloge.maintenant_us()),
     }
 }
@@ -1696,8 +1719,8 @@ fn fin_inconnue(
     *lecture = false;
 }
 
-/// Range ce que la source a donné dans le lot : trame, ou perte (retard, trame FD ou distante,
-/// débordement). L'instant vient de la source. En strict, la première perte arrête la lecture ;
+/// Range ce que la source a donné dans le lot : trame (classique, FD ou distante), ou perte (retard,
+/// débordement, panne du bus). L'instant vient de la source. En strict, la première perte arrête la lecture ;
 /// un débordement ou une panne du bus l'arrête aux deux niveaux (l'abonnement est mort).
 fn accueillir(
     recu: Recu,
@@ -1707,9 +1730,8 @@ fn accueillir(
     premiere_perte: &mut Option<Cause>,
 ) {
     let perte = match recu {
-        Recu::Trame(h, t) if non_representable(&t) => Some((Cause::NonRepresentable, 1, h)),
-        Recu::Trame(h, t) => {
-            lot.push(Element::Trame(h, t));
+        Recu::Trame(h, s, t) => {
+            lot.push(Element::Trame(h, s, t));
             None
         }
         Recu::Retard(n, i) => Some((Cause::AbonneLent, n, i)),
@@ -1720,7 +1742,7 @@ fn accueillir(
         // Le « 1 » n'est pas un minimum connu : le bus a pu ne rien perdre. Il garde
         // `observees = commitees + perdues` et rend `complet()` faux (ADR-0007, N6).
         Recu::Panne(i) => {
-            fin_inconnue(lot, Cause::Relance, i, lecture, premiere_perte);
+            fin_inconnue(lot, Cause::BusEnPanne, i, lecture, premiere_perte);
             None
         }
         Recu::Ferme => {
@@ -1767,10 +1789,11 @@ pub async fn enregistrer(
 /// Comme `enregistrer`, sur un abonnement du bus logiciel (FAB-25).
 /// L'heure écrite pour une trame est `TrameBus.horodatage_us` (prise à la source par le bus, JRN-27),
 /// jamais l'heure de lecture. Les trames reçues et émises (`Sens`) sont enregistrées de la même façon ;
-/// la séquence et le sens ne sont pas écrits (format v1, FAB-26).
+/// les trames FD et distantes sont écrites (format v2), avec la séquence de l'enveloppe (FAB-16) et la
+/// session de la capture ; le sens n'est pas écrit.
 /// `Livraison::Perte(n)` : trou `abonne_lent` de nombre exact `n`. `FinAbonnement::Debordement` : trou
 /// `abonne_lent` de nombre inconnu, session `echouee`, `Err(ErreurCapture::Perte)`, quel que soit le niveau.
-/// `FinAbonnement::Panne` (la tâche du bus est tombée, ADR-0007) : même chemin, avec la cause `relance` ;
+/// `FinAbonnement::Panne` (la tâche du bus est tombée, ADR-0007) : même chemin, avec la cause `bus_en_panne` ;
 /// la perte compte 1 au bilan, ce qui n'est pas un minimum connu (le bus a pu ne rien perdre). L'`Err`
 /// fait relancer l'enregistreur par le superviseur ; la capture relancée écrit le trou `relance` du démarrage.
 /// `FinAbonnement::Ferme` (arrêt demandé du bus) : fin normale, `Ok(bilan)`.
@@ -2673,7 +2696,7 @@ fn politique_de(niveau: Niveau) -> Politique {
 /// viennent du seul contexte. L'arrêt passe par `ctx.arret()` (JRN-23, JRN-24). Le module n'est prêt
 /// qu'après l'ouverture du fichier et de la session (JRN-42) ; l'abonnement est pris avant, donc les
 /// trames arrivées pendant l'ouverture attendent dans sa file. Après une `Panne` du bus, la capture
-/// échoue (`Transitoire`) et la relance refait l'abonnement (Q-36) ; elle écrit alors le trou `relance`.
+/// échoue (`Transitoire`) et la relance refait l'abonnement (Q-36) ; la panne laisse un trou `bus_en_panne`, la relance un trou `relance`.
 /// Le budget disque n'est pas déclaré (`declarer_occupation` jamais appelé : quota après les mesures,
 /// Q-41 ; `disque_octets.courant` reste 0). Un enregistreur n'émet pas : il voit les émissions de tous
 /// les modules. Une `capacite` au-dessus du budget `file_entree` rend `BudgetEpuise`, relancé jusqu'à
@@ -3065,8 +3088,8 @@ mod tests {
         // Le fichier du lendemain est un dossier : son ouverture échoue après l'écriture de la veille.
         std::fs::create_dir_all(fichier_du_jour(&base, 1)).unwrap();
         let lot = [
-            Element::Trame(1_000, trame(1)),
-            Element::Trame(86_400_000_000, trame(2)),
+            Element::Trame(1_000, None, trame(1)),
+            Element::Trame(86_400_000_000, None, trame(2)),
         ];
         let mut ec = ecrivain(&base);
         assert_eq!(ec.ecrire(&lot), Some(Cause::EcritureEchec));
@@ -3466,8 +3489,8 @@ mod tests {
         }
         // 1 µs avant minuit UTC, puis minuit : deux jours différents.
         let lot = [
-            Element::Trame(86_399_999_999, trame(1)),
-            Element::Trame(86_400_000_000, trame(2)),
+            Element::Trame(86_399_999_999, None, trame(1)),
+            Element::Trame(86_400_000_000, None, trame(2)),
         ];
         let mut ec = ecrivain(&base);
         assert_eq!(ec.ecrire(&lot), None);
@@ -3710,21 +3733,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enregistrer_ecarte_les_trames_fd_et_distantes() {
+    async fn enregistrer_garde_les_trames_fd_et_distantes() {
         let chemin = chemin_test("fd-distante");
         effacer(&chemin);
         let (tx, rx) = canal::<CanFrame>(16);
-        tx.send(trame(1)).unwrap();
-        tx.send(CanFrame::new_fd(0x1, false, &[2], true, false).unwrap())
-            .unwrap();
-        tx.send(CanFrame::new_remote(0x1, false, 1).unwrap())
-            .unwrap();
-        tx.send(trame(4)).unwrap();
+        let lot = [
+            trame(1),
+            CanFrame::new_fd(0x1, false, &[2], true, false).unwrap(),
+            CanFrame::new_remote(0x1, false, 1).unwrap(),
+            trame(4),
+        ];
+        for t in lot {
+            tx.send(t).unwrap();
+        }
         drop(tx);
         let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
             .await
             .unwrap();
-        assert_eq!(bilan.compteurs.perdues, 2);
+        assert!(bilan.complet());
+        assert_eq!(compteurs_de(&bilan), (4, 4, 0));
+        assert!(trous_de(&du_jour(&chemin), "bus").is_empty());
         let relues: Vec<CanFrame> = Journal::ouvrir(du_jour(&chemin))
             .unwrap()
             .lire("bus")
@@ -3732,13 +3760,14 @@ mod tests {
             .into_iter()
             .map(|e| e.trame)
             .collect();
-        assert_eq!(relues, vec![trame(1), trame(4)]);
+        assert_eq!(relues, lot.to_vec());
         let (sortie, mut lecteur) = canal::<CanFrame>(16);
         rejouer(chemin.clone(), "bus", reglages_rejeu(1.0), sortie)
             .await
             .unwrap();
-        assert_eq!(suivant(&mut lecteur).await, Some(trame(1)));
-        assert_eq!(suivant(&mut lecteur).await, Some(trame(4)));
+        for t in lot {
+            assert_eq!(suivant(&mut lecteur).await, Some(t));
+        }
         effacer(&chemin);
     }
 
@@ -4924,19 +4953,32 @@ mod tests {
         effacer(&chemin);
     }
 
-    #[tokio::test]
-    async fn trou_est_place_apres_la_bonne_trame() {
-        let chemin = chemin_test("cap-place");
-        effacer(&chemin);
-        let (tx, rx) = canal::<CanFrame>(16);
-        for t in [trame(1), trame(2), fd(0x5), trame(3)] {
-            tx.send(t).unwrap();
+    /// Range des réceptions dans un lot, comme la capture, puis l'écrit par un `Ecrivain` d'essai.
+    fn ecrire_receptions(ec: &mut Ecrivain, recus: Vec<Recu>) {
+        let (mut lot, mut lecture, mut premiere) = (Vec::new(), true, None);
+        for r in recus {
+            accueillir(r, &mut lot, false, &mut lecture, &mut premiere);
         }
-        drop(tx);
-        enregistrer(chemin.clone(), "bus", telemetrie(), rx)
-            .await
-            .unwrap();
-        let j = Journal::ouvrir_lecture(du_jour(&chemin)).unwrap();
+        assert_eq!(ec.ecrire(&lot), None);
+    }
+
+    #[test]
+    fn trou_est_place_apres_la_bonne_trame() {
+        let base = chemin_test("cap-place");
+        let mut ec = ecrivain_ouvert(&base);
+        let h = maintenant_us();
+        // Une perte `abonne_lent` (retard) entre la deuxième et la troisième trame.
+        ecrire_receptions(
+            &mut ec,
+            vec![
+                Recu::Trame(h + 1, None, trame(1)),
+                Recu::Trame(h + 2, None, trame(2)),
+                Recu::Retard(1, h + 3),
+                Recu::Trame(h + 4, None, trame(3)),
+            ],
+        );
+        ec.terminer(false);
+        let j = Journal::ouvrir_lecture(du_jour(&base)).unwrap();
         let octets: Vec<u8> = j
             .lire("bus")
             .unwrap()
@@ -4952,37 +4994,36 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        let trous = trous_de(&du_jour(&chemin), "bus");
+        let trous = trous_de(&du_jour(&base), "bus");
         assert_eq!(trous.len(), 1);
-        assert_eq!(trous[0].cause, Cause::NonRepresentable);
+        assert_eq!(trous[0].cause, Cause::AbonneLent);
         assert_eq!(trous[0].apres_trame, Some(ids[1]));
-        effacer(&chemin);
+        effacer(&base);
     }
 
-    #[tokio::test]
-    async fn pertes_consecutives_de_meme_cause_fusionnent() {
-        let chemin = chemin_test("cap-fusion");
-        effacer(&chemin);
-        let (tx, rx) = canal::<CanFrame>(16);
-        tx.send(fd(1)).unwrap();
-        tx.send(fd(2)).unwrap();
-        drop(tx);
-        enregistrer(chemin.clone(), "bus", telemetrie(), rx)
-            .await
-            .unwrap();
-        let trous = trous_de(&du_jour(&chemin), "bus");
+    #[test]
+    fn pertes_consecutives_de_meme_cause_fusionnent() {
+        let base = chemin_test("cap-fusion");
+        let mut ec = ecrivain_ouvert(&base);
+        let h = maintenant_us();
+        ecrire_receptions(
+            &mut ec,
+            vec![Recu::Retard(1, h + 1), Recu::Retard(1, h + 2)],
+        );
+        ec.terminer(false);
+        let trous = trous_de(&du_jour(&base), "bus");
         assert_eq!(trous.len(), 1);
         assert_eq!(trous[0].nombre, Some(2));
-        // Même règle sur le lot lui-même.
+        // Même règle sur le lot lui-même ; une autre cause ne fusionne pas.
         let mut lot = Vec::new();
         noter_perte(&mut lot, Cause::AbonneLent, 2, 10);
         noter_perte(&mut lot, Cause::AbonneLent, 3, 20);
-        noter_perte(&mut lot, Cause::NonRepresentable, 1, 30);
+        noter_perte(&mut lot, Cause::EcritureEchec, 1, 30);
         assert_eq!(lot.len(), 2);
         assert!(
             matches!(lot[0], Element::Perte(m) if m.nombre == 5 && m.debut_us == 10 && m.fin_us == 20)
         );
-        effacer(&chemin);
+        effacer(&base);
     }
 
     /// Prépare le fichier du jour avec un déclencheur sur `table`.
@@ -5049,8 +5090,10 @@ mod tests {
     async fn trou_non_ecrivable_laisse_la_session_ouverte() {
         let chemin = chemin_test("cap-trou-perdu");
         jour_piege(&chemin, "trous");
-        let (tx, rx) = canal::<CanFrame>(16);
-        tx.send(fd(1)).unwrap();
+        // File de 1, deux envois : une trame sautée (`abonne_lent`), une écrite.
+        let (tx, rx) = canal::<CanFrame>(1);
+        tx.send(trame(1)).unwrap();
+        tx.send(trame(2)).unwrap();
         drop(tx);
         let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
             .await
@@ -5244,10 +5287,10 @@ mod tests {
         }
         let mut ec = ecrivain(&base);
         let lot = [
-            Element::Trame(1_000, trame(1)),
-            Element::Trame(86_400_000_005, trame(2)),
+            Element::Trame(1_000, None, trame(1)),
+            Element::Trame(86_400_000_005, None, trame(2)),
             Element::Perte(Marque {
-                cause: Cause::NonRepresentable,
+                cause: Cause::AbonneLent,
                 nombre: 2,
                 inconnu: false,
                 debut_us: 86_400_000_010,
@@ -5294,7 +5337,7 @@ mod tests {
         let chemin = chemin_test("cap-invariant");
         effacer(&chemin);
         let (tx, rx) = canal::<CanFrame>(4);
-        // 8 envois dans une file de 4 : 4 sautés, puis des trames dont une FD.
+        // 8 envois dans une file de 4 : 4 sautés, 4 écrites (la dernière est une FD, écrite aussi).
         for i in 1..=7 {
             tx.send(trame(i)).unwrap();
         }
@@ -5306,7 +5349,7 @@ mod tests {
         let c = bilan.compteurs;
         assert_eq!(c.observees, 8);
         assert_eq!(c.observees, c.commitees + c.perdues);
-        assert_eq!((c.commitees, c.perdues), (3, 5));
+        assert_eq!((c.commitees, c.perdues), (4, 4));
         effacer(&chemin);
     }
 
@@ -5989,29 +6032,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn bus_trame_fd_ou_distante_est_un_trou_non_representable() {
+    async fn bus_enregistre_les_trames_fd_et_distantes() {
         let chemin = chemin_test("bus-fd");
         effacer(&chemin);
         let mut b = banc_bus(true, Duration::ZERO, 16).await;
-        let abo = abonner_bus(&b, 1, Politique::Telemetrie, 16).await;
-        let mut temoin = abonner_bus(&b, 2, Politique::Telemetrie, 64).await;
+        let abo = abonner_bus(&b, 1, Politique::Strict, 16).await;
         let lot = [
             trame_id(1),
-            CanFrame::new_fd(2, false, &[1], false, false).unwrap(),
+            CanFrame::new_fd(2, false, &[7; 64], true, true).unwrap(),
             CanFrame::new_remote(3, false, 2).unwrap(),
-            trame_id(4),
         ];
         for t in lot {
             b.pair.send(t).await.unwrap();
             sleep(10 * MS).await;
         }
-        let ref_ = releves(&mut temoin, 4);
         let horloge = b.horloge;
         b.fabric.arreter().await;
         let bilan = enregistrer_bus(
             chemin.clone(),
             "bus",
-            telemetrie(),
+            strict(1),
             horloge,
             abo,
             std::future::pending(),
@@ -6019,21 +6059,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(compteurs_de(&bilan), (4, 2, 2));
-        let trous = trous_de(&du_jour(&chemin), "bus");
-        assert_eq!(trous.len(), 1);
-        assert_eq!(trous[0].cause, Cause::NonRepresentable);
-        assert_eq!(trous[0].nombre, Some(2));
-        assert_eq!(trous[0].debut_us, ref_[1].horodatage_us);
-        assert_eq!(trous[0].fin_us, ref_[2].horodatage_us);
-        let premiere: i64 = Journal::ouvrir_lecture(du_jour(&chemin))
-            .unwrap()
-            .conn
-            .query_row("SELECT MIN(id) FROM trames", [], |l| l.get(0))
-            .unwrap();
-        assert_eq!(trous[0].apres_trame, Some(premiere));
-        let ids: Vec<u32> = relu(&chemin).iter().map(|e| e.trame.id()).collect();
-        assert_eq!(ids, vec![1, 4]);
+        assert!(bilan.complet());
+        assert_eq!(compteurs_de(&bilan), (3, 3, 0));
+        assert!(trous_de(&du_jour(&chemin), "bus").is_empty());
+        let relues: Vec<CanFrame> = relu(&chemin).iter().map(|e| e.trame).collect();
+        assert_eq!(relues, lot.to_vec());
         effacer(&chemin);
     }
 
@@ -6274,7 +6304,7 @@ mod tests {
         let Err(ErreurCapture::Perte { cause, bilan }) = r else {
             panic!("la panne du bus doit échouer : {r:?}");
         };
-        assert_eq!(cause, Cause::Relance);
+        assert_eq!(cause, Cause::BusEnPanne);
         assert_eq!(compteurs_de(&bilan), (3, 2, 1));
         assert_eq!((bilan.etat, bilan.trous), (EtatSession::Echouee, 1));
         assert!(!bilan.complet());
@@ -6282,7 +6312,7 @@ mod tests {
         let trous = trous_de(&fichier, "bus");
         assert_eq!(trous.len(), 1);
         let t = &trous[0];
-        assert_eq!((t.cause, t.nombre), (Cause::Relance, None));
+        assert_eq!((t.cause, t.nombre), (Cause::BusEnPanne, None));
         let derniere = Journal::ouvrir_lecture(&fichier)
             .unwrap()
             .derniere_trame("bus")
@@ -6429,7 +6459,7 @@ mod tests {
         let h = maintenant_us();
         ec.delai_depasse.store(true, Relaxed);
         let lot: Vec<Element> = (1..=3)
-            .map(|i| Element::Trame(h + i64::from(i), trame_id(i)))
+            .map(|i| Element::Trame(h + i64::from(i), None, trame_id(i)))
             .collect();
         assert_eq!(ec.ecrire(&lot), Some(Cause::ArretDelai));
         assert_eq!(
@@ -6463,7 +6493,7 @@ mod tests {
         let h = maintenant_us();
         ec.delai_depasse.store(true, Relaxed);
         let lot = [
-            Element::Trame(h + 1, trame_id(1)),
+            Element::Trame(h + 1, None, trame_id(1)),
             Element::Perte(Marque {
                 cause: Cause::AbonneLent,
                 nombre: 2,
@@ -6471,7 +6501,7 @@ mod tests {
                 debut_us: h + 2,
                 fin_us: h + 2,
             }),
-            Element::Trame(h + 3, trame_id(3)),
+            Element::Trame(h + 3, None, trame_id(3)),
         ];
         assert_eq!(ec.ecrire(&lot), Some(Cause::ArretDelai));
         assert_eq!(
@@ -6504,7 +6534,7 @@ mod tests {
         let mut ec = ecrivain_ouvert(&base);
         let h = maintenant_us();
         let lot: Vec<Element> = (1..=3)
-            .map(|i| Element::Trame(h + i64::from(i), trame_id(i)))
+            .map(|i| Element::Trame(h + i64::from(i), None, trame_id(i)))
             .collect();
         assert_eq!(ec.ecrire(&lot), None);
         assert_eq!(
@@ -6774,7 +6804,7 @@ mod tests {
         let mut ec = ecrivain_ouvert(&base);
         ec.reglages = strict(3);
         piege(&du_jour(&base), "trames");
-        let groupe = [(maintenant_us(), trame_id(1))];
+        let groupe = [(maintenant_us(), None, trame_id(1))];
         // Sans délai : les trois essais sont faits.
         assert!(ec.ecrire_groupe(&groupe).is_err());
         assert_eq!(ec.essais_faits, 3);
@@ -6813,11 +6843,11 @@ mod tests {
         let Err(ErreurCapture::Perte { cause, bilan }) = r else {
             panic!("la panne du bus doit être vue au signal : {r:?}");
         };
-        assert_eq!(cause, Cause::Relance);
+        assert_eq!(cause, Cause::BusEnPanne);
         assert_eq!(bilan.etat, EtatSession::Echouee);
         let trous = trous_de(&du_jour(&chemin), "bus");
         assert_eq!(trous.len(), 1, "{trous:?}");
-        assert_eq!((trous[0].cause, trous[0].nombre), (Cause::Relance, None));
+        assert_eq!((trous[0].cause, trous[0].nombre), (Cause::BusEnPanne, None));
         b.fabric.arreter().await;
         effacer(&chemin);
     }
@@ -6912,6 +6942,11 @@ mod tests {
     /// Un dossier d'espace neuf et un réseau virtuel par nom de bus. `fragile` : le premier bus est
     /// relançable et son backend panique sur `POISON`.
     async fn montage(nom: &str, bus: &[&str], fragile: bool) -> Montage {
+        montage_fd(nom, bus, fragile, false).await
+    }
+
+    /// `montage` avec des bus qui acceptent (ou non) les trames FD.
+    async fn montage_fd(nom: &str, bus: &[&str], fragile: bool, fd: bool) -> Montage {
         let dossier =
             std::env::temp_dir().join(format!("journal-mod-{}-{nom}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dossier);
@@ -6920,12 +6955,14 @@ mod tests {
         let mut fabric = Fabric::new(horloge);
         let (mut pairs, mut reseaux) = (Vec::new(), Vec::new());
         for (i, nom) in bus.iter().enumerate() {
-            let reseau = ReseauVirtuel::new(nom, 1, ReglagesVirtuels::neutres(16, false)).unwrap();
+            let reseau = ReseauVirtuel::new(nom, 1, ReglagesVirtuels::neutres(16, fd)).unwrap();
+            let mut config = config_mod(nom);
+            config.fd_autorise = fd;
             if fragile && i == 0 {
                 let r = reseau.clone();
                 fabric
                     .ajouter_bus_relancable(
-                        config_mod(nom),
+                        config,
                         ReglagesRelance {
                             relances: 5,
                             fenetre_relances: UNE_HEURE,
@@ -6935,10 +6972,7 @@ mod tests {
                     .await
                     .unwrap();
             } else {
-                fabric
-                    .ajouter_bus(config_mod(nom), reseau.noeud())
-                    .await
-                    .unwrap();
+                fabric.ajouter_bus(config, reseau.noeud()).await.unwrap();
             }
             pairs.push(reseau.noeud());
             reseaux.push(reseau);
@@ -7367,7 +7401,9 @@ mod tests {
             .any(|t| t.vers == EtatModule::EnEchec));
         assert_eq!(ids_de(&m.chemin()), vec![1, 5]);
         let trous = trous_de(&du_jour(&m.chemin()), "bus");
-        assert!(trous.iter().any(|t| t.cause == Cause::Relance), "{trous:?}");
+        // La panne, puis le redémarrage qui la suit : deux causes distinctes (ADR-0008 D4).
+        let causes: Vec<Cause> = trous.iter().map(|t| t.cause).collect();
+        assert_eq!(causes, vec![Cause::BusEnPanne, Cause::Relance], "{trous:?}");
         fin_montage(m);
     }
 
@@ -7434,11 +7470,11 @@ mod tests {
         let Err(ErreurCapture::Perte { cause, bilan }) = r else {
             panic!("la panne du bus doit être vue au signal : {r:?}");
         };
-        assert_eq!(cause, Cause::Relance);
+        assert_eq!(cause, Cause::BusEnPanne);
         assert_eq!(bilan.etat, EtatSession::Echouee);
         let trous = trous_de(&du_jour(&m.chemin()), "bus");
         assert_eq!(trous.len(), 1, "{trous:?}");
-        assert_eq!((trous[0].cause, trous[0].nombre), (Cause::Relance, None));
+        assert_eq!((trous[0].cause, trous[0].nombre), (Cause::BusEnPanne, None));
         o.arreter().await;
         fin_montage(m);
     }
@@ -7927,6 +7963,218 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn module_enregistreur_avec_une_perte_rend_un_bilan_incomplet() {
         let mut m = montage("perte", &["capture"], false).await;
+        // File d'abonnement de 2 : une rafale sans pause fait sauter des trames (`abonne_lent`).
+        let reglages = ReglagesEnregistreur {
+            capacite: 2,
+            ..reglages_enreg(&m)
+        };
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                &M_ENREG,
+                "capture",
+                module_enregistreur(reglages),
+            )],
+        );
+        en_marche(&o, "enreg").await;
+        for i in 1..=8 {
+            m.pairs[0].send(trame_id(i)).await.unwrap();
+        }
+        sleep(10 * MS).await;
+        let etats = o.arreter().await;
+        let bilan = bilan_de(&etats, "enreg");
+        assert!(!bilan.complet, "{bilan:?}");
+        assert_eq!(bilan.resume, "8 observées, 2 écrites, 6 perdues, 1 trous");
+        assert_eq!(
+            etat_de(&etats, "enreg").sante.as_ref().unwrap().etat,
+            EtatModule::Arrete
+        );
+        fin_montage(m);
+    }
+
+    // ---- D-13b : séquence, session, FD et distantes enregistrées, panne du bus ----
+
+    /// `(seq, session)` de chaque ligne de `trames`, dans l'ordre, lus par une connexion brute.
+    fn seq_et_session(fichier: &Path) -> Vec<(Option<i64>, Option<i64>)> {
+        let c = Connection::open(fichier).unwrap();
+        let mut r = c
+            .prepare("SELECT seq, session FROM trames ORDER BY id")
+            .unwrap();
+        r.query_map([], |l| Ok((l.get(0)?, l.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_ecrit_la_sequence_de_l_enveloppe() {
+        let chemin = chemin_test("bus-seq");
+        effacer(&chemin);
+        let mut b = banc_bus(true, Duration::ZERO, 16).await;
+        let abo = abonner_bus(&b, 1, Politique::Telemetrie, 16).await;
+        let mut temoin = abonner_bus(&b, 2, Politique::Telemetrie, 16).await;
+        for i in 1..=4 {
+            b.pair.send(trame_id(i)).await.unwrap();
+            sleep(10 * MS).await;
+        }
+        let vues = releves(&mut temoin, 4);
+        let horloge = b.horloge;
+        b.fabric.arreter().await;
+        enregistrer_bus(
+            chemin.clone(),
+            "bus",
+            telemetrie(),
+            horloge,
+            abo,
+            std::future::pending(),
+            UNE_HEURE,
+        )
+        .await
+        .unwrap();
+        let attendues: Vec<u64> = vues.iter().map(|t| t.seq).collect();
+        let lues = relu(&chemin);
+        assert_eq!(
+            lues.iter().filter_map(|e| e.seq).collect::<Vec<_>>(),
+            attendues
+        );
+        assert_eq!(lues.len(), 4);
+        let brut = seq_et_session(&du_jour(&chemin));
+        assert!(brut.iter().all(|(seq, _)| seq.is_some()));
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn flux_broadcast_ecrit_une_sequence_nulle() {
+        let chemin = chemin_test("flux-seq");
+        effacer(&chemin);
+        let (tx, rx) = canal::<CanFrame>(16);
+        tx.send(trame(1)).unwrap();
+        tx.send(trame(2)).unwrap();
+        drop(tx);
+        enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        let session = sessions_de(&du_jour(&chemin), "bus")[0].id;
+        assert_eq!(
+            seq_et_session(&du_jour(&chemin)),
+            vec![(None, Some(session)); 2]
+        );
+        assert!(relu(&chemin).iter().all(|e| e.seq.is_none()));
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn chaque_ligne_porte_sa_session() {
+        let chemin = chemin_test("cap-sessions");
+        effacer(&chemin);
+        for i in 1..=2 {
+            let (tx, rx) = canal::<CanFrame>(16);
+            tx.send(trame(i)).unwrap();
+            tx.send(trame(i + 10)).unwrap();
+            drop(tx);
+            enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+                .await
+                .unwrap();
+        }
+        let sessions = sessions_de(&du_jour(&chemin), "bus");
+        assert_eq!(sessions.len(), 2);
+        let (a, b) = (sessions[0].id, sessions[1].id);
+        assert_ne!(a, b);
+        let attendu = [a, a, b, b].map(|s| (None, Some(s))).to_vec();
+        assert_eq!(seq_et_session(&du_jour(&chemin)), attendu);
+        effacer(&chemin);
+    }
+
+    #[test]
+    fn rotation_ecrit_la_session_du_nouveau_fichier() {
+        let base = chemin_test("cap-rotation-session");
+        let jours = [fichier_du_jour(&base, 0), fichier_du_jour(&base, 1)];
+        for f in &jours {
+            effacer(f);
+        }
+        let lot = [
+            Element::Trame(86_399_999_999, Some(7), trame(1)),
+            Element::Trame(86_400_000_000, Some(8), trame(2)),
+        ];
+        let mut ec = ecrivain(&base);
+        assert_eq!(ec.ecrire(&lot), None);
+        ec.terminer(false);
+        for (f, seq) in jours.iter().zip([7, 8]) {
+            let session = sessions_de(f, "bus")[0].id;
+            assert_eq!(seq_et_session(f), vec![(Some(seq), Some(session))]);
+            effacer(f);
+        }
+    }
+
+    #[test]
+    fn ecrire_lot_laisse_sequence_et_session_nulles() {
+        let chemin = chemin_test("lot-seq-nul");
+        effacer(&chemin);
+        let mut j = Journal::ouvrir(&chemin).unwrap();
+        j.ecrire_lot("bus", &[(1, trame(1)), (2, fd(2))]).unwrap();
+        assert_eq!(seq_et_session(&chemin), vec![(None, None); 2]);
+        let lues = j.lire("bus").unwrap();
+        assert!(lues.iter().all(|e| e.seq.is_none() && e.session.is_none()));
+        drop(j);
+        effacer(&chemin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panne_puis_redemarrage_donne_deux_causes() {
+        let chemin = chemin_test("panne-redemarrage");
+        effacer(&chemin);
+        panne(&chemin, telemetrie(), Politique::Telemetrie).await;
+        capture_vide(&chemin, telemetrie()).await;
+        let causes: Vec<Cause> = trous_de(&du_jour(&chemin), "bus")
+            .iter()
+            .map(|t| t.cause)
+            .collect();
+        assert_eq!(causes, vec![Cause::BusEnPanne, Cause::Relance]);
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn trous_relance_d_un_fichier_v1_restent_tels_quels() {
+        let chemin = chemin_test("relance-v1");
+        effacer(&chemin);
+        let fichier = du_jour(&chemin);
+        fichier_v1(&fichier);
+        Connection::open(&fichier)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO trous (session, flux, apres_trame, debut_us, fin_us, nombre, cause) VALUES
+                     (2, 'bus', 3, 31, 32, NULL, 'relance'),
+                     (2, 'bus', 3, 33, 34, NULL, 'relance');",
+            )
+            .unwrap();
+        let avant = lignes(
+            &Connection::open(&fichier).unwrap(),
+            "SELECT * FROM trous ORDER BY id",
+        );
+        capture_vide(&chemin, telemetrie()).await;
+        assert_eq!(version_brute(&fichier), 2);
+        let apres = lignes(
+            &Connection::open(&fichier).unwrap(),
+            "SELECT * FROM trous ORDER BY id",
+        );
+        assert_eq!(apres[..avant.len()], avant[..]);
+        let trous = trous_de(&fichier, "bus");
+        assert_eq!(trous[3].cause, Cause::Relance);
+        assert_eq!(trous[4].cause, Cause::Relance);
+        assert_eq!(
+            trous
+                .iter()
+                .filter(|t| t.cause == Cause::BusEnPanne)
+                .count(),
+            0
+        );
+        effacer(&chemin);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_ecrit_fd_sequence_et_session() {
+        let mut m = montage_fd("fd-seq", &["capture"], false, true).await;
         let o = lancer(
             &m,
             vec![a_lancer(
@@ -7937,20 +8185,18 @@ mod tests {
             )],
         );
         en_marche(&o, "enreg").await;
-        // Une trame distante n'est pas enregistrable : comptée perdue, trou `non_representable`.
-        m.pairs[0]
-            .send(CanFrame::new_remote(0x12, false, 2).unwrap())
-            .await
-            .unwrap();
-        emettre_ids(&mut m.pairs[0], &[1]).await;
+        let fd64 = CanFrame::new_fd(0x123, false, &[0x5A; 64], true, false).unwrap();
+        m.pairs[0].send(fd64).await.unwrap();
+        sleep(10 * MS).await;
         let etats = o.arreter().await;
         let bilan = bilan_de(&etats, "enreg");
-        assert!(!bilan.complet, "{bilan:?}");
-        assert_eq!(bilan.resume, "2 observées, 1 écrites, 1 perdues, 1 trous");
-        assert_eq!(
-            etat_de(&etats, "enreg").sante.as_ref().unwrap().etat,
-            EtatModule::Arrete
-        );
+        assert!(bilan.complet, "{bilan:?}");
+        let lues = relu(&m.chemin());
+        assert_eq!(lues.len(), 1);
+        assert_eq!(lues[0].trame, fd64);
+        assert!(lues[0].seq.is_some());
+        let session = sessions_de(&du_jour(&m.chemin()), "bus")[0].id;
+        assert_eq!(lues[0].session, Some(session));
         fin_montage(m);
     }
 }
