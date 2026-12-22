@@ -846,6 +846,7 @@ async fn point_arret(
         ReglagesCapture {
             niveau,
             tentatives: 1,
+            retention: None,
         },
         horloge,
         abo,
