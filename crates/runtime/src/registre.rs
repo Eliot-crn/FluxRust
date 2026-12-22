@@ -1231,9 +1231,10 @@ mod tests {
 
     #[test]
     fn chaine_profonde_sans_depasser_la_pile() {
-        let n = 10_000;
+        // 2 000 niveaux sur 64 Kio : l'ancien parcours récursif déborde dès 500 (debug et release).
+        let n = 2_000;
         let ordre = std::thread::Builder::new()
-            .stack_size(256 * 1024)
+            .stack_size(64 * 1024)
             .spawn(move || {
                 let (a, _) = chaine(n, false);
                 verifier(&a).expect("chaîne valide").ordre
@@ -1256,5 +1257,26 @@ mod tests {
             panic!("cycle attendu");
         };
         assert_eq!(c, attendu);
+    }
+
+    /// Le cycle ne passe pas par la racine du parcours : le chemin rendu commence au nœud revu, pas à la racine.
+    #[test]
+    fn cycle_hors_racine_rend_le_seul_cycle() {
+        let v = Version::new(1, 0, 0);
+        let m = |id, deps: &[&'static str]| {
+            lie(Manifeste {
+                id,
+                dependances: sl(deps.iter().map(|d| dep(d, v, false)).collect()),
+                ..NU
+            })
+        };
+        // t -> f (feuille, finie avant le cycle), t -> a -> b -> a.
+        let a = asm(vec![
+            ins("t", m("t", &["f", "a"]), &[]),
+            ins("f", m("f", &[]), &[]),
+            ins("a", m("a", &["b"]), &[]),
+            ins("b", m("b", &["a"]), &[]),
+        ]);
+        assert_eq!(verifier(&a), Err(cycle(&["a", "b", "a"])));
     }
 }

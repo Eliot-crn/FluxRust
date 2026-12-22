@@ -1462,8 +1462,9 @@ fn m5_registre_duree_selon_la_profondeur() {
     }
 }
 
-/// Essai destructif : lancé seul (`--exact`). Un débordement de pile tue le processus ; la dernière
-/// ligne `tentee` sans `reussie` est le résultat. Ordre inverse : c'est lui qui descend en profondeur.
+/// Lancé seul (`--exact`) : il dure plus de 30 s. Depuis D-11b, le parcours est itératif : l'essai
+/// finit sur `etat=limite_de_temps` (le fil de mesure reste détaché jusqu'à la fin du processus).
+/// Ordre inverse : c'est lui qui descend en profondeur.
 #[test]
 #[ignore]
 fn m5_registre_profondeur_limite() {
