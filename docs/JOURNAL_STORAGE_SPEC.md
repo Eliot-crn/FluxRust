@@ -246,8 +246,8 @@ Essai : ouverture du fichier du lendemain refusée : la fin du lot est comptée 
 
 **JRN-30 : aucune suppression par défaut.**
 Doit : aucune suppression automatique par défaut ; toute rétention est une politique explicite, configurée et approuvée par le propriétaire ; valeurs à mesurer puis proposer (Q-09).
-État : aucune suppression aujourd'hui (acquis) ; aucune politique de rétention ni limite de croissance (écart R4, voir JRN-31).
-Essai : arrêts et redémarrages répétés sur de vieux fichiers : aucun n'est supprimé sans politique configurée.
+État : politique livrée en D-12b. `ReglagesCapture.retention` : `None` = aucune suppression (acquis) ; `Some(d)` : au démarrage et à chaque rotation, un fichier du jour `J` est supprimé quand `(J + 1) × 86 400 s + d <= maintenant` (chaque trame est gardée au moins `d`, soit jusqu'à environ deux fois `d` sur disque ; jamais le fichier ouvert, un nom inexact, un lien, un fichier avec `-wal` ou `-shm`). Durée de 24 heures choisie par le propriétaire le 22/12/2026 (QP-07), portée par l'assemblage (`crates/app`). Pas de limite de croissance (écart R4, voir JRN-31).
+Essai : arrêts et redémarrages répétés sur de vieux fichiers : aucun n'est supprimé sans politique configurée (`capture_sans_retention_ne_supprime_rien`, T11) ; avec une politique, le vieux fichier échu est supprimé au démarrage (`capture_avec_retention_supprime_au_demarrage`, T12).
 
 **JRN-31 : quota et seuil d'espace libre.**
 Doit : un quota par espace de stockage et un seuil d'espace libre (valeurs à mesurer) ; au-delà, l'écriture est refusée par le même chemin que disque plein.
@@ -363,7 +363,7 @@ Les tests tournent en root sur ce poste (`readmeIA.md` §8) : « permission refu
 
 ## 15. Points ouverts
 
-- Valeurs : capacité de file (JRN-08), délai de drain (JRN-24), nombre de tentatives (JRN-06), quotas et seuils (JRN-31), rétention (JRN-30) : à mesurer (Q-06/Q-07/Q-09), puis à proposer.
+- Valeurs : capacité de file (JRN-08), délai de drain (JRN-24), nombre de tentatives (JRN-06), quotas et seuils (JRN-31) : à mesurer (Q-06/Q-07/Q-09), puis à proposer.
 - Type exact du bilan (JRN-22) : B-08.
 - Signal d'arrêt (JRN-23) : aucune dépendance nouvelle nécessaire, `tokio::sync` suffit pour le transport ; seule la capture de Ctrl+C dans `app` demande la feature `signal` (B-06).
 - Marqueur de trou dans le flux rejoué (JRN-35) : reporté, le rejeu ne peut pas injecter `Livraison::Perte` (`CAN_FABRIC_SPEC.md` FAB-25).

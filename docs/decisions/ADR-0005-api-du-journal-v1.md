@@ -119,6 +119,16 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 - `enregistrer` et `rejouer` : signatures inchangées ; `enregistrer` ne s'arrête pas sur signal. `ReglagesCapture`, `ReglagesRejeu`, `BilanCapture`, `ErreurCapture`, `Cause`, `ErreurRejeu` inchangés.
 - Le format du fichier et `VERSION_SCHEMA` (1) ne changent pas ; aucun texte de cause nouveau.
 
+### D6quinquies. Rétention des fichiers du jour (D-12b)
+- `ReglagesCapture` gagne `pub retention: Option<Duration>` (JRN-30). Pas de valeur par défaut : chaque appelant écrit `None` ou `Some(..)`. `None` : aucune suppression, aucun chemin de code n'atteint `remove_file`.
+- Sens de « 24 heures » : un fichier du jour `J` couvre `[J 00:00, J+1 00:00[` UTC ; il est échu quand `(J + 1) × 86 400 s + retention <= maintenant` (l'égalité supprime). Chaque trame est gardée au moins la rétention ; le disque porte jusqu'à environ 48 heures avec 24 h.
+  Rejetés : supprimer le fichier d'hier dès minuit (une trame de 23 h 59 vivrait une minute) ; `DELETE` puis `VACUUM` dans la base (réécrit le fichier pendant la capture) ; la date de modification (la sortie du WAL la change) ; des fichiers par heure (nommage, format, rejeu).
+- Quand : à la fin de `changer_de_jour` (démarrage, après la fusion des `-wal` et la reprise, puis chaque rotation), dans la tâche bloquante. Pas de minuterie : un flux sans trafic garde ses fichiers jusqu'au prochain démarrage. L'heure système fait foi, passée en paramètre à `purger`.
+- Jamais supprimés : le fichier ouvert ; tout nom qui n'est pas exactement `<nom>-AAAA-MM-JJ.db` d'une date réelle (aller-retour par `fichier_du_jour`) ; tout ce qui n'est pas un fichier ordinaire (`symlink_metadata`) ; tout fichier hors du dossier de `base` ; un fichier qui a un `-wal` ou un `-shm` ; les annexes elles-mêmes ; un jour futur.
+- Un échec de suppression est tracé (nom seul), compté dans la passe, jamais une erreur : le bilan et `fin_incomplete` n'en disent rien. `Some(Duration::ZERO)` : `ErreurCapture::Reglage("retention : non nulle")`, avant toute ouverture. Calcul saturant : une rétention énorme ne supprime rien.
+- Limites : un vieux fichier copié à la main au nom du flux est supprimé ; une `Fabric` dont l'époque n'est pas le jour courant écrit dans des fichiers anciens, supprimés dès qu'ils sont quittés et échus ; un rejeu en cours sur un fichier supprimé continue (POSIX) ; un fichier gardé pour cause d'annexe reste jusqu'à la réussite de la fusion ; ni quota ni seuil d'espace libre (JRN-31).
+- Le format du fichier et `VERSION_SCHEMA` (1) ne changent pas.
+
 ## 3. Alternatives rejetées
 
 - Garder `Result<(), String>` et un compteur global : contraire à JRN-13 et JRN-22.
@@ -131,6 +141,7 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 
 - Tout appelant d'`enregistrer` change : réglages en entrée, bilan en sortie. Pour l'ancienne forme de module
   (`Result<(), String>`), la conversion est `.map(|_| ()).map_err(|e| e.to_string())`.
+- Chaque littéral `ReglagesCapture` gagne un champ (`retention`, D-12b).
 - Les tests ne lisent plus de compteur global : comparaisons en égalité exacte.
 - Limites connues :
   - après une panique de la tâche d'écriture, tout le lot en cours est compté perdu, même s'il était écrit en
@@ -144,4 +155,5 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 
 - Nombre d'essais et pause entre essais en strict : à mesurer (Q-06, Q-07, Q-09).
 - Arrêt sur signal et drain borné (JRN-23 à JRN-25), horodatage à la source (JRN-27), quota (JRN-31) : paquet D-07b.
+- Compteur public des échecs de purge dans `BilanCapture` ; quota et seuil d'espace libre (JRN-31) : à décider.
 - Colonnes CAN FD : migration v2 ultérieure, par ADR (Q-17).
