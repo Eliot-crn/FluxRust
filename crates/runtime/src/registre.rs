@@ -322,34 +322,42 @@ fn ressource_du_besoin(ins: &Inscription, role: &str, capacite: &str) -> String 
         .unwrap_or_default()
 }
 
+/// Parcours en profondeur itératif (pile explicite) : la profondeur ne dépend pas de la pile du fil.
 fn visiter(
-    i: usize,
+    racine: usize,
     aretes: &[Vec<usize>],
     etat: &mut [u8],
-    chemin: &mut Vec<usize>,
     ordre: &mut Vec<usize>,
     noms: &[&str],
 ) -> Result<(), ErreurRegistre> {
-    etat[i] = 1;
-    chemin.push(i);
-    for &j in &aretes[i] {
+    // (nœud, index de la prochaine arête à suivre) ; les nœuds de la pile forment le chemin courant.
+    let mut pile: Vec<(usize, usize)> = vec![(racine, 0)];
+    etat[racine] = 1;
+    while let Some(&mut (i, ref mut k)) = pile.last_mut() {
+        let Some(&j) = aretes[i].get(*k) else {
+            etat[i] = 2;
+            ordre.push(i);
+            pile.pop();
+            continue;
+        };
+        *k += 1;
         match etat[j] {
             1 => {
-                let debut = chemin.iter().position(|&x| x == j).unwrap_or(0);
-                let mut c: Vec<String> = chemin[debut..]
+                let debut = pile.iter().position(|&(x, _)| x == j).unwrap_or(0);
+                let mut c: Vec<String> = pile[debut..]
                     .iter()
-                    .map(|&x| noms[x].to_string())
+                    .map(|&(x, _)| noms[x].to_string())
                     .collect();
                 c.push(noms[j].to_string());
                 return Err(ErreurRegistre::Cycle(c));
             }
-            0 => visiter(j, aretes, etat, chemin, ordre, noms)?,
+            0 => {
+                etat[j] = 1;
+                pile.push((j, 0));
+            }
             _ => {}
         }
     }
-    chemin.pop();
-    etat[i] = 2;
-    ordre.push(i);
     Ok(())
 }
 
@@ -470,7 +478,7 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
     let mut ordre = Vec::with_capacity(noms.len());
     for i in 0..noms.len() {
         if etat[i] == 0 {
-            visiter(i, &aretes, &mut etat, &mut Vec::new(), &mut ordre, &noms)?;
+            visiter(i, &aretes, &mut etat, &mut ordre, &noms)?;
         }
     }
 
@@ -1194,5 +1202,59 @@ mod tests {
         let (x, y) = (verifier(&a), verifier(&a));
         assert_eq!(x, y);
         assert_eq!(x, Err(invalide("a/b")));
+    }
+
+    /// Chaîne `n` modules (k dépend de k+1), inscrits dans l'ordre : le parcours part de m0 et descend toute la chaîne.
+    fn chaine(n: usize, boucle: bool) -> (Assemblage, Vec<String>) {
+        let v = Version::new(1, 0, 0);
+        let ids: Vec<&'static str> = (0..n)
+            .map(|k| &*Box::leak(format!("m{k}").into_boxed_str()))
+            .collect();
+        let ins_k = |k: usize| {
+            let suivant = if k + 1 < n {
+                Some(k + 1)
+            } else if boucle {
+                Some(0)
+            } else {
+                None
+            };
+            let m = lie(Manifeste {
+                id: ids[k],
+                dependances: sl(suivant.map(|j| dep(ids[j], v, false)).into_iter().collect()),
+                ..NU
+            });
+            ins(ids[k], m, &[])
+        };
+        let a = asm((0..n).map(ins_k).collect());
+        (a, ids.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn chaine_profonde_sans_depasser_la_pile() {
+        let n = 10_000;
+        let ordre = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (a, _) = chaine(n, false);
+                verifier(&a).expect("chaîne valide").ordre
+            })
+            .unwrap()
+            .join()
+            .expect("pas de débordement");
+        // Dépendances d'abord : m{n-1} (dernier indice) démarre en premier, m0 en dernier.
+        assert_eq!(ordre, (0..n).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cycle_long_rend_le_chemin_complet() {
+        let n = 1_000;
+        let (a, ids) = chaine(n, true);
+        // Parcours depuis m0 : m0 -> m1 -> ... -> m{n-1} -> m0.
+        let mut attendu = ids.clone();
+        attendu.push(ids[0].clone());
+        let Err(ErreurRegistre::Cycle(c)) = verifier(&a) else {
+            panic!("cycle attendu");
+        };
+        assert_eq!(c, attendu);
     }
 }
