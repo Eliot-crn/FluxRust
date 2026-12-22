@@ -7,7 +7,10 @@ rust-version.workspace = true
 [dependencies]
 tokio.workspace = true
 fluxrust-core.workspace = true
+fluxrust-runtime.workspace = true
+journal = { path = "../journal" }
+fluxrust-pack-pico-liaison = { path = "../../packs/pico-liaison" }
+fluxrust-pack-pico-requete = { path = "../../packs/pico-requete" }
 
 [dev-dependencies]
-# test-util : horloge simulée pour tester les délais du superviseur sans attendre.
 tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,13 @@
+[package]
+name = "fluxrust-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fluxrust-core.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+# test-util : horloge simulée pour tester les délais sans attendre.
+tokio = { workspace = true, features = ["test-util"] }

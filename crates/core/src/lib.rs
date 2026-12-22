@@ -1,7 +1,10 @@
 //! Types et contrats partagés. Aucun module métier ni pilote n'est ici.
 
+mod manifeste;
+pub use manifeste::*;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// Erreur d'un pilote. Renvoyée en `Result`, jamais en `panic!`.
@@ -27,34 +30,86 @@ impl std::fmt::Display for DriverError {
 
 impl std::error::Error for DriverError {}
 
-/// Trame CAN validée. Construire uniquement via [`CanFrame::new`].
+/// Trame CAN validée (classique, FD ou distante). Construire uniquement via les constructeurs.
 /// `Copy` et sans allocation : une trame se copie à peu de frais entre modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanFrame {
     id: u32,
     extended: bool,
+    fd: bool,
+    brs: bool,
+    esi: bool,
+    rtr: bool,
+    /// Trame de données : nombre d'octets valides de `data`. Trame distante : longueur demandée (0 à 8).
     len: u8,
-    data: [u8; 8],
+    data: [u8; 64],
+}
+
+fn verifier_id(id: u32, extended: bool) -> Result<(), DriverError> {
+    let max_id = if extended { 0x1FFF_FFFF } else { 0x7FF };
+    if id > max_id {
+        return Err(DriverError::Invalid("id CAN hors plage"));
+    }
+    Ok(())
 }
 
 impl CanFrame {
-    /// ID standard : 11 bits. ID étendu : 29 bits. Données : ≤ 8 octets (CAN classique).
+    /// Trame classique. ID standard : 11 bits. ID étendu : 29 bits. Données : ≤ 8 octets.
     pub fn new(id: u32, extended: bool, data: &[u8]) -> Result<Self, DriverError> {
-        let max_id = if extended { 0x1FFF_FFFF } else { 0x7FF };
-        if id > max_id {
-            return Err(DriverError::Invalid("id CAN hors plage"));
-        }
+        verifier_id(id, extended)?;
         if data.len() > 8 {
             return Err(DriverError::Invalid("plus de 8 octets (CAN classique)"));
         }
-        let mut contenu = [0u8; 8];
-        contenu[..data.len()].copy_from_slice(data);
+        Ok(Self::construire(id, extended, data, false, false, false))
+    }
+
+    /// Trame CAN FD. Longueurs valides : 0 à 8, 12, 16, 20, 24, 32, 48, 64 (pas de bourrage).
+    pub fn new_fd(
+        id: u32,
+        extended: bool,
+        data: &[u8],
+        brs: bool,
+        esi: bool,
+    ) -> Result<Self, DriverError> {
+        verifier_id(id, extended)?;
+        if !matches!(data.len(), 0..=8 | 12 | 16 | 20 | 24 | 32 | 48 | 64) {
+            return Err(DriverError::Invalid("longueur CAN FD invalide"));
+        }
+        Ok(Self::construire(id, extended, data, true, brs, esi))
+    }
+
+    /// Trame distante (RTR, classique) : `dlc` de 0 à 8, sans données.
+    pub fn new_remote(id: u32, extended: bool, dlc: u8) -> Result<Self, DriverError> {
+        verifier_id(id, extended)?;
+        if dlc > 8 {
+            return Err(DriverError::Invalid("DLC de trame distante hors plage"));
+        }
         Ok(Self {
             id,
             extended,
+            fd: false,
+            brs: false,
+            esi: false,
+            rtr: true,
+            len: dlc,
+            data: [0; 64],
+        })
+    }
+
+    // `data` est déjà validée : le reste de `contenu` reste à zéro (égalité dérivée exacte).
+    fn construire(id: u32, extended: bool, data: &[u8], fd: bool, brs: bool, esi: bool) -> Self {
+        let mut contenu = [0u8; 64];
+        contenu[..data.len()].copy_from_slice(data);
+        Self {
+            id,
+            extended,
+            fd,
+            brs,
+            esi,
+            rtr: false,
             len: data.len() as u8,
             data: contenu,
-        })
+        }
     }
 
     pub fn id(&self) -> u32 {
@@ -63,9 +118,69 @@ impl CanFrame {
     pub fn is_extended(&self) -> bool {
         self.extended
     }
+    /// Octets de la trame ; vide pour une trame distante.
     pub fn data(&self) -> &[u8] {
-        &self.data[..self.len as usize]
+        if self.rtr {
+            &[]
+        } else {
+            &self.data[..self.len as usize]
+        }
     }
+    pub fn is_fd(&self) -> bool {
+        self.fd
+    }
+    pub fn brs(&self) -> bool {
+        self.brs
+    }
+    pub fn esi(&self) -> bool {
+        self.esi
+    }
+    pub fn is_remote(&self) -> bool {
+        self.rtr
+    }
+    /// Code de longueur (0 à 15). Trame distante : la longueur demandée.
+    pub fn dlc(&self) -> u8 {
+        match self.len {
+            0..=8 => self.len,
+            12 => 9,
+            16 => 10,
+            20 => 11,
+            24 => 12,
+            32 => 13,
+            48 => 14,
+            _ => 15,
+        }
+    }
+}
+
+/// Numéro de bus. Le registre des noms vivra dans un autre crate : le champ reste privé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdBus(u16);
+
+impl IdBus {
+    pub const fn new(numero: u16) -> Self {
+        Self(numero)
+    }
+    pub const fn numero(self) -> u16 {
+        self.0
+    }
+}
+
+/// Sens d'une trame vue du bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sens {
+    Recue,
+    Emise,
+}
+
+/// Enveloppe d'une trame, remplie par le futur bus logiciel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrameBus {
+    pub bus: IdBus,
+    pub seq: u64,
+    pub horodatage_us: i64,
+    pub sens: Sens,
+    pub trame: CanFrame,
 }
 
 /// Crée un flux entre modules. `tx.send(m)` publie sans attendre ; `rx` (ou `tx.subscribe()`)
@@ -132,6 +247,14 @@ fn bilan(n: u64, maintenant_s: u64, en_attente: &AtomicU64, dernier_s: &AtomicU6
 
 /// Contrat que chaque pilote CAN implémente. Dans l'impl, écrire `async fn` :
 /// le futur renvoyé doit être `Send`.
+///
+/// Annulation. Le bus logiciel abandonne le futur de `recv` pour servir une commande, une émission
+/// ou l'arrêt, puis rappelle `recv`. Un `recv` abandonné ne doit perdre aucune trame : une trame
+/// déjà retirée de sa source est gardée par le pilote et rendue à l'appel suivant. Le futur de
+/// `send` peut être abandonné à l'échéance de l'émetteur : la trame est alors partie ou non, et le
+/// pilote doit rester utilisable. `open` et `close` ne sont pas bornés par le bus logiciel : ils
+/// doivent rendre la main d'eux-mêmes. Après une panique de la tâche du bus, l'instance est lâchée sans
+/// `close` : le pilote doit libérer ses ressources à son `Drop`.
 pub trait CanDriver: Send {
     fn open(&mut self, bus: &str) -> impl Future<Output = Result<(), DriverError>> + Send;
     fn send(&mut self, frame: CanFrame) -> impl Future<Output = Result<(), DriverError>> + Send;
@@ -139,9 +262,70 @@ pub trait CanDriver: Send {
     fn close(&mut self) -> impl Future<Output = ()> + Send;
 }
 
+/// Pourquoi un envoi ou une réception de message a échoué.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErreurTransport {
+    /// L'échéance de l'appelant est passée (réception : rien n'est arrivé ; envoi : la file est restée pleine).
+    Echeance,
+    /// L'autre extrémité n'existe plus. En réception : seulement une fois la file vidée.
+    Ferme,
+    /// Message plus long que `taille_max()`. Rien n'est entré en file.
+    TropGrand,
+    /// Opération non permise par les droits de la poignée (MOD-30). Réservé aux droits.
+    Refus,
+}
+
+impl std::fmt::Display for ErreurTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Echeance => write!(f, "échéance dépassée"),
+            Self::Ferme => write!(f, "lien fermé"),
+            Self::TropGrand => write!(f, "message trop grand"),
+            Self::Refus => write!(f, "opération refusée"),
+        }
+    }
+}
+
+impl std::error::Error for ErreurTransport {}
+
+/// Point d'accès à un lien de messages bornés (MOD-29). Pas de flux d'octets : un message part entier ou pas
+/// du tout. Dans l'impl, écrire `async fn` : le futur renvoyé doit être `Send`.
+///
+/// `Ok` de `envoyer` dit que le lien a accepté le message, pas que le pair l'a reçu.
+///
+/// Annulation. Un `recevoir` abandonné ne perd aucun message : un message déjà retiré de sa file est gardé
+/// et rendu à l'appel suivant. Un `envoyer` abandonné avant son retour n'a rien envoyé. Dans les deux cas le
+/// point d'accès reste utilisable.
+pub trait PointAcces: Send {
+    /// Longueur maximale d'un message, en octets. Ne change pas pendant la vie du point d'accès.
+    fn taille_max(&self) -> usize;
+    fn envoyer(
+        &mut self,
+        message: &[u8],
+        echeance: Duration,
+    ) -> impl Future<Output = Result<(), ErreurTransport>> + Send;
+    fn recevoir(
+        &mut self,
+        echeance: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, ErreurTransport>> + Send;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn erreurs_de_transport_s_affichent_distinctes() {
+        use ErreurTransport::*;
+        let textes: Vec<String> = [Echeance, Ferme, TropGrand, Refus]
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        for (i, t) in textes.iter().enumerate() {
+            assert!(!t.is_empty());
+            assert!(textes[i + 1..].iter().all(|u| u != t));
+        }
+    }
 
     #[test]
     fn rejette_id_et_longueur_invalides() {
@@ -204,5 +388,130 @@ mod tests {
         assert_eq!(bilan(3, 1, &en_attente, &dernier), Some(3));
         assert_eq!(bilan(2, 1, &en_attente, &dernier), None);
         assert_eq!(bilan(1, 2, &en_attente, &dernier), Some(3));
+    }
+
+    #[test]
+    fn fd_accepte_les_longueurs_valides() {
+        for n in (0..=8).chain([12, 16, 20, 24, 32, 48, 64]) {
+            let octets: Vec<u8> = (0..n as u8).collect();
+            let t = CanFrame::new_fd(0x1, false, &octets, false, false).unwrap();
+            assert_eq!(t.data(), &octets[..]);
+            assert!(t.is_fd());
+        }
+    }
+
+    #[test]
+    fn fd_refuse_les_longueurs_invalides() {
+        for n in [9, 10, 11, 13, 15, 17, 25, 33, 49, 63, 65] {
+            assert!(CanFrame::new_fd(0x1, false, &vec![0; n], false, false).is_err());
+        }
+    }
+
+    #[test]
+    fn fd_refuse_un_id_hors_plage() {
+        assert!(CanFrame::new_fd(0x800, false, &[], false, false).is_err());
+        assert!(CanFrame::new_fd(0x7FF, false, &[], false, false).is_ok());
+        assert!(CanFrame::new_fd(0x800, true, &[], false, false).is_ok());
+        assert!(CanFrame::new_fd(0x1FFF_FFFF, true, &[], false, false).is_ok());
+        assert!(CanFrame::new_fd(0x2000_0000, true, &[], false, false).is_err());
+    }
+
+    #[test]
+    fn dlc_suit_le_tableau() {
+        for n in 0..=8u8 {
+            assert_eq!(
+                CanFrame::new(1, false, &vec![0; n as usize]).unwrap().dlc(),
+                n
+            );
+        }
+        for (n, dlc) in [
+            (12, 9),
+            (16, 10),
+            (20, 11),
+            (24, 12),
+            (32, 13),
+            (48, 14),
+            (64, 15),
+        ] {
+            let t = CanFrame::new_fd(1, false, &vec![0; n], false, false).unwrap();
+            assert_eq!(t.dlc(), dlc);
+        }
+    }
+
+    #[test]
+    fn fd_porte_brs_et_esi() {
+        for (brs, esi) in [(false, false), (false, true), (true, false), (true, true)] {
+            let t = CanFrame::new_fd(1, false, &[1], brs, esi).unwrap();
+            assert_eq!((t.brs(), t.esi(), t.is_remote()), (brs, esi, false));
+        }
+        let c = CanFrame::new(1, false, &[1]).unwrap();
+        assert!(!c.is_fd() && !c.brs() && !c.esi() && !c.is_remote());
+    }
+
+    #[test]
+    fn distante_porte_le_dlc_sans_donnees() {
+        for dlc in 0..=8 {
+            let t = CanFrame::new_remote(1, false, dlc).unwrap();
+            assert!(t.data().is_empty() && t.is_remote() && !t.is_fd());
+            assert_eq!(t.dlc(), dlc);
+        }
+        assert!(CanFrame::new_remote(1, false, 9).is_err());
+    }
+
+    #[test]
+    fn egalite_distingue_les_sortes_de_trame() {
+        let c = CanFrame::new(1, false, &[1, 2]).unwrap();
+        let fd = CanFrame::new_fd(1, false, &[1, 2], false, false).unwrap();
+        assert_ne!(c, fd);
+        assert_ne!(
+            CanFrame::new(1, false, &[]).unwrap(),
+            CanFrame::new_remote(1, false, 0).unwrap()
+        );
+        assert_ne!(
+            CanFrame::new_remote(1, false, 2).unwrap(),
+            CanFrame::new_remote(1, false, 3).unwrap()
+        );
+        assert_ne!(
+            fd,
+            CanFrame::new_fd(1, false, &[1, 2], true, false).unwrap()
+        );
+        assert_eq!(c, CanFrame::new(1, false, &[1, 2]).unwrap());
+    }
+
+    #[test]
+    fn enveloppe_est_copiable_et_comparable() {
+        let t = TrameBus {
+            bus: IdBus::new(7),
+            seq: 1,
+            horodatage_us: 10,
+            sens: Sens::Recue,
+            trame: CanFrame::new(1, false, &[1]).unwrap(),
+        };
+        let copie = t;
+        assert_eq!(t, copie);
+        assert_ne!(t, TrameBus { seq: 2, ..t });
+        assert_ne!(
+            t,
+            TrameBus {
+                sens: Sens::Emise,
+                ..t
+            }
+        );
+        assert_eq!(IdBus::new(7).numero(), 7);
+    }
+
+    #[test]
+    fn taille_de_la_trame_informative() {
+        fn est_copy<T: Copy>() {}
+        est_copy::<CanFrame>();
+        est_copy::<TrameBus>();
+        println!(
+            "size_of::<CanFrame>() = {}",
+            std::mem::size_of::<CanFrame>()
+        );
+        println!(
+            "size_of::<TrameBus>() = {}",
+            std::mem::size_of::<TrameBus>()
+        );
     }
 }

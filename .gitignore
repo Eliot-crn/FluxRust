@@ -2,3 +2,6 @@
 
 # Données locales : bases des modules (contiennent des trames du bus, ne pas publier)
 /donnees
+
+# Copies de travail des agents (worktrees) et réglages locaux de Claude Code
+.claude/

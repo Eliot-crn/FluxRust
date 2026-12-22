@@ -1,0 +1,87 @@
+# Intégration continue : contrôles de format, compilation, tests, lints et documentation.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Annule les exécutions précédentes de la même ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  linux:
+    name: Linux (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer la toolchain stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Vérifier le format
+        run: cargo fmt --all -- --check
+
+      - name: Vérifier la compilation
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Lancer les tests
+        run: cargo test --workspace --locked
+
+      - name: Lancer clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Générer la documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+  msrv:
+    name: MSRV 1.85
+    runs-on: ubuntu-latest
+    # Version minimale déclarée dans Cargo.toml (rust-version) ; tokio 1.54 l'impose.
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer la toolchain 1.85
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Vérifier la compilation (MSRV)
+        run: cargo check --workspace --locked
+
+  windows:
+    name: Windows (stable)
+    runs-on: windows-latest
+    # contrôle de compilation seulement, aucun support Windows promis
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer la toolchain stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Vérifier la compilation
+        run: cargo check --workspace --all-targets --locked

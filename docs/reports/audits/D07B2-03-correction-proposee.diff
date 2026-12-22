@@ -1,0 +1,64 @@
+1657a1658,1662
+>         // Essai du délai d'arrêt : aucune écriture ne part avant que le délai soit déclaré passé.
+>         #[cfg(test)]
+>         let retenue = flux == "ecriture-retenue" && !delai_leve;
+>         #[cfg(not(test))]
+>         let retenue = false;
+1659c1664
+<         if ecriture.is_none() {
+---
+>         if ecriture.is_none() && !retenue {
+1673,1681d1677
+<                         #[cfg(test)]
+<                         if ec.flux == "ecriture-retenue" {
+<                             // Sort aussi quand la capture a disparu (test en échec) : pas de fil bloqué.
+<                             while !ec.delai_depasse.load(Relaxed)
+<                                 && Arc::strong_count(&ec.delai_depasse) > 1
+<                             {
+<                                 std::thread::yield_now();
+<                             }
+<                         }
+4970,4993c4966,4983
+<         let capture = tokio::spawn(enregistrer_bus(
+<             chemin.to_path_buf(),
+<             "ecriture-retenue",
+<             reglages,
+<             b.horloge,
+<             abo,
+<             std::future::ready(()),
+<             10 * MS,
+<         ));
+<         // L'écriture est bloquée tant que le délai n'est pas levé : l'horloge avance par pas.
+<         // Borne en temps réel, atteinte seulement si le test échoue (la capture ne finit pas).
+<         let debut = std::time::Instant::now();
+<         while debut.elapsed() < Duration::from_secs(20) {
+<             if capture.is_finished() {
+<                 break;
+<             }
+<             tokio::time::advance(10 * MS).await;
+<             tokio::task::yield_now().await;
+<         }
+<         assert!(
+<             capture.is_finished(),
+<             "le délai d'arrêt doit lever le drapeau"
+<         );
+<         let r = capture.await.unwrap();
+---
+>         // Aucune écriture ne part avant le délai (crochet `ecriture-retenue`) : l'horloge simulée
+>         // avance seule jusqu'à lui. Une capture qui ne finit pas échoue ici au lieu de bloquer.
+>         let debut = tokio::time::Instant::now();
+>         let r = tokio::time::timeout(
+>             2 * UNE_HEURE,
+>             enregistrer_bus(
+>                 chemin.to_path_buf(),
+>                 "ecriture-retenue",
+>                 reglages,
+>                 b.horloge,
+>                 abo,
+>                 std::future::ready(()),
+>                 10 * MS,
+>             ),
+>         )
+>         .await
+>         .expect("la capture doit finir une fois le délai d'arrêt passé");
+>         assert_eq!(debut.elapsed(), 10 * MS);
