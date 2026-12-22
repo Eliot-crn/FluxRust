@@ -2,7 +2,7 @@
 
 - **Réponses données par le propriétaire le 22/12/2026.** Ce document est désormais la trace des réponses : chacune est écrite sous sa question. Elles sont consignées dans [`SDK_REQUIREMENTS.md`](SDK_REQUIREMENTS.md), « Réponses du propriétaire sur les valeurs (22/12/2026) ». Toutes suivent la recommandation de l'architecte, sauf QP-07, qui n'en avait pas.
 - Le texte du 21/12/2026 est gardé tel quel ci-dessous. Ses phrases « rien n'est décidé » et « aucune commencée » décrivent l'état d'avant les réponses.
-- **Deux questions nouvelles attendent une réponse : QP-16 et QP-17, en fin de document (« Nouvelles questions (22/12/2026) »).**
+- **Aucune question n'attend plus de réponse.** QP-16 et QP-17, posées le 22/12/2026, ont reçu leur réponse le même jour (option A aux deux) ; elle est écrite sous chacune, en fin de document (« Nouvelles questions (22/12/2026) »).
 - Le propriétaire a demandé le lancement immédiat des corrections acceptées : paquets D-11a (QP-15) et D-11b (QP-10). Les deux sont fusionnés depuis (22/12/2026), comme la rétention (D-12b) et la mesure de l'arrêt sur signal (D-12c). Les mentions « en cours, non fusionné » plus bas datent du matin du 22/12.
 - Date : 21/12/2026. Résumé d'une page de [`PROFILES_AND_VALUES.md`](PROFILES_AND_VALUES.md), qui fait foi : chaque question `QP-nn` y est détaillée (options, conséquences, ligne `VAL-nn` qui la fonde).
 - **Rien n'est dans le code, rien n'est décidé.** Toutes les valeurs sont au statut « Proposé » (Q-43). Les recommandations sont celles de l'architecte.
@@ -62,18 +62,18 @@ Fait le 22/12/2026 : réponses consignées, statuts changés. Restent à venir :
 
 ## Nouvelles questions (22/12/2026)
 
-Deux corrections que vous avez demandées sont faites, et les mesures qui les suivaient ont tourné le 22/12/2026. Elles amènent deux questions. Rien n'est décidé : les valeurs ci-dessous sont au statut « Proposé ». Comme pour les autres, ce seraient des repères, pas des seuils (QP-14). Détail : [`PROFILES_AND_VALUES.md`](PROFILES_AND_VALUES.md) §4, §5.1 et §7.1 ; mesures : [`reports/mesures/2026-12-22-reception-arret-registre.md`](reports/mesures/2026-12-22-reception-arret-registre.md).
+Deux corrections que vous avez demandées sont faites, et les mesures qui les suivaient ont tourné le 22/12/2026. Elles amènent deux questions. **Répondu le 22/12/2026 : A aux deux ; les valeurs sont désormais « Validé (repère, QP-14) ». Le texte ci-dessous est gardé tel quel.** Rien n'est décidé : les valeurs ci-dessous sont au statut « Proposé ». Comme pour les autres, ce seraient des repères, pas des seuils (QP-14). Détail : [`PROFILES_AND_VALUES.md`](PROFILES_AND_VALUES.md) §4, §5.1 et §7.1 ; mesures : [`reports/mesures/2026-12-22-reception-arret-registre.md`](reports/mesures/2026-12-22-reception-arret-registre.md).
 
 - **QP-16 — Profils et latences en réception : 16 000, 64 000, 128 000 et 256 000 trames par seconde ?** Le bus simulé n'ajoute plus sa milliseconde d'attente (QP-15, fait). La réception tient maintenant jusqu'à 256 000 trames par seconde sans rien perdre ; à 512 000, le réseau simulé refuse des trames. Avec la règle que vous avez acceptée pour l'émission, cela donne : stress 256 000, lourd 128 000, nominal 64 000, léger 16 000. Latences, pires valeurs mesurées, sans marge : de 0,13 ms (léger) à 0,95 ms (stress) pour le 99e centile.
   - À savoir : ces débits sont huit fois plus hauts que ceux de l'émission pour le même nom de profil (stress : 256 000 contre 32 000).
   - Options : A, accepter ces quatre profils et leurs latences. B, garder en réception les débits de l'émission (2 000, 8 000, 16 000, 32 000) : ils tiennent tous, et les latences sont déjà lues. C, compter 512 000 comme tenu. D, attendre une campagne plus longue.
   - Recommandation : A, par cohérence avec la règle déjà acceptée.
-  - **Réponse du propriétaire :** en attente.
+  - **Réponse du propriétaire (22/12/2026) :** A, la même règle qu'en émission. Léger 16 000, nominal 64 000, lourd 128 000, stress 256 000 trames par seconde ; latences : pires valeurs mesurées, sans marge. Ce sont des repères (QP-14).
 - **QP-17 — Arrêt de la capture sur signal : garder 26,4 ms comme plancher du délai d'arrêt ?** La mesure prévue par QP-06 est faite : sur 48 arrêts, la capture s'arrête en 14,6 à 24,7 ms, sans perte comptée, et le fichier est fermé proprement. C'est sous le plancher de 26,4 ms déjà validé, de peu (1,7 ms).
   - À savoir : quand le signal tombe en pleine émission, quelques trames encore en file ne sont pas écrites (220 au plus sur 100 000). C'est le comportement prévu, pas une perte comptée.
   - Options : A, garder 26,4 ms ; 24,7 ms devient un repère du guide ; aucun code ne change. B, un plancher avec une marge que vous donnez. C, attendre d'autres mesures.
   - Recommandation : A.
-  - **Réponse du propriétaire :** en attente.
+  - **Réponse du propriétaire (22/12/2026) :** A, garder 26,4 ms comme plancher. Aucun code ne change ; 24,7 ms devient un repère du guide.
 
 Pour information, sans question :
 

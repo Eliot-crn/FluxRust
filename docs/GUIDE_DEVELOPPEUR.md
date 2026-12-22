@@ -204,16 +204,18 @@ Ces nombres sont des repères validés par le propriétaire le 22/12/2026. Ce ne
 
 ### Limites
 
-- Un seul poste : AMD Ryzen 5 3500U, 8 processeurs logiques, Linux 7.3.4, `rustc 1.100.1`, commit `9b88efb`.
+- Un seul poste : AMD Ryzen 5 3500U, 8 processeurs logiques, Linux 7.3.4, `rustc 1.100.1`, commit `9b88efb`. Réception et arrêt sur signal : même poste, commit `5ffdd30`, campagne du 22/12/2026.
 - Bus et liens en mémoire : aucun pilote, aucun matériel.
 - Un bus, un émetteur, un abonné, des trames de 8 octets, sans filtre.
 - Essais courts : 1 s par répétition pour le bus, deux passes de trois répétitions. Aucun essai de longue durée.
-- Machine plus calme, pas isolée : charge de 1,4 à 1,7.
-- Voie d'émission seulement : aucun repère validé en réception. La correction D-11a est faite et la réception a été remesurée le 22/12/2026 ; les valeurs qui en sortent sont proposées, pas validées (VAL-05 à VAL-08, VAL-44 à VAL-55, QP-16 dans `docs/PROFILES_AND_VALUES.md`). Elles n'entrent dans cette section qu'après la réponse du propriétaire.
+- Machine plus calme, pas isolée : charge de 1,4 à 1,7 ; de 2,98 à 1,21 pour la campagne du 22/12/2026.
+- Deux voies, deux jeux de repères : l'émission (C2) et la réception (C5, remesurée le 22/12/2026 après la correction D-11a, validée le même jour, QP-16). Un profil de même nom est huit fois plus haut en réception qu'en émission : ne compare pas les deux tables.
 - Rien au-delà du profil stress.
 - C2 : un émetteur, un abonné de télémétrie de capacité 1 024, `capacite_emission` 16, `delai_frein` nul, trame de 8 octets.
 - C3 : `delai_frein` de 10 s, `enregistrer_bus`, émission en boucle fermée, SQLite `synchronous = FULL`, btrfs sur NVMe.
 - C4 : chaîne Pico sous `pico_requete::MANIFESTE`, un bus.
+- C5 : les trames viennent d'un second nœud du réseau virtuel (file de nœud de 1 024), un abonné de télémétrie de capacité 1 024, trame de 8 octets, offre par rafales d'un tic de 1 ms.
+- C6 : `enregistrer_bus` arrêté par signal, base déjà ouverte, 10 000 ou 100 000 trames de 8 octets, signal aussitôt ou après 1 s de repos.
 
 ### Profils et latences (C2)
 
@@ -226,6 +228,17 @@ Ces nombres sont des repères validés par le propriétaire le 22/12/2026. Ce ne
 
 La latence va de l'envoi à la lecture par l'abonné. Elle baisse quand le débit monte : l'effet est constaté, pas expliqué.
 
+### Profils et latences en réception (C5)
+
+| Profil | Trames par seconde offertes | p50 (ns) | p95 (ns) | p99 (ns) |
+|---|---|---|---|---|
+| Léger (VAL-08, 44 à 46) | 16 000 | 81 481 | 112 981 | 132 011 (0,13 ms) |
+| Nominal (VAL-07, 47 à 49) | 64 000 | 127 731 | 246 492 | 268 862 |
+| Lourd (VAL-06, 50 à 52) | 128 000 | 251 222 | 450 764 | 490 734 |
+| Stress (VAL-05, 53 à 55) | 256 000 | 389 093 | 729 496 | 946 778 (0,95 ms) |
+
+La latence va de l'envoi par le second nœud à la lecture par l'abonné : ce sont les pires valeurs mesurées, sans marge (QP-16). Ici elle monte avec le débit : l'offre arrive par rafales d'un tic de 1 ms, et la dernière trame d'une rafale attend la lecture des autres. Une part de ces latences tient donc à la forme de l'offre. À 512 000 trames par seconde, l'abonné ne perd rien mais le réseau simulé refuse des trames : ce palier n'est pas tenu.
+
 ### File d'un abonné (C2)
 
 Pour un abonné de télémétrie, prévois 64 trames au moins (VAL-22). C'est un conseil, pas une valeur du code (QP-05). Six répétitions sans perte ne prouvent pas l'absence de perte. Une file de 16 a perdu 60 trames une fois sur six. La valeur 256 du démonstrateur tient à son scénario.
@@ -234,7 +247,8 @@ Pour un abonné de télémétrie, prévois 64 trames au moins (VAL-22). C'est un
 
 - Débit d'écriture le plus bas constaté : 39 318 trames par seconde en strict (VAL-27), 44 386 en télémétrie (VAL-28).
 - Le journal suit le profil stress (VAL-29). Il a été mesuré seul, pas pendant qu'un bus émet à ce débit.
-- Plancher du délai d'arrêt : 26 355 663 ns, soit 26,4 ms (VAL-31), pour une clôture par `Ferme`. L'arrêt sur signal a été mesuré le 22/12/2026 : 24,7 ms au pire, sous ce plancher ; valeur proposée, pas validée (VAL-56, QP-17). Le démonstrateur garde 2 s.
+- Plancher du délai d'arrêt : 26 355 663 ns, soit 26,4 ms (VAL-31), pour une clôture par `Ferme`. Le démonstrateur garde 2 s.
+- Arrêt sur signal (C6) : 24 670 118 ns au pire, soit 24,7 ms, sur 48 arrêts (VAL-56). C'est sous le plancher de 26,4 ms, qui reste le plancher (QP-17) ; l'écart est mince, 1,7 ms. Session fermée proprement, ni perte ni trou comptés. Sous charge, de 1 à 220 trames acceptées sont restées en file sans être écrites dans 6 arrêts sur 24 : c'est le comportement prévu (JRN-23).
 - La garde des captures est de 24 heures, au sens « au moins 24 heures » : chaque trame est gardée au moins 24 heures, donc le disque porte jusqu'à environ 48 heures. C'est le choix du propriétaire (QP-07, confirmé le 22/12/2026), pas une mesure. Pour l'ordre de grandeur du disque, vois `docs/PROFILES_AND_VALUES.md` §7.2.
 
 ### Échange Pico (C4)

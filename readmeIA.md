@@ -425,7 +425,7 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Configuration depuis fichier.
 - Quota disque du journal (Q-41).
 - Contrôle « bus du rejeu ≠ bus enregistré ».
-- Valeurs chiffrées et profils : repères validés pour l'émission, le journal et Pico (D-09b, guide §8) ; profils et latences de réception et arrêt sur signal proposés, en attente du propriétaire (QP-16, QP-17, `docs/PROFILES_AND_VALUES.md`).
+- Valeurs chiffrées et profils : repères validés pour l'émission, la réception, le journal, l'arrêt sur signal et Pico (D-09b, QP-16 et QP-17 répondues le 22/12/2026, guide §8 ; source : `docs/PROFILES_AND_VALUES.md`).
 - Chiffrement des données enregistrées.
 - Le démonstrateur ne prouve rien sur du matériel (tout est en mémoire) ni sur les performances (les durées observées ne sont pas des mesures, D-09a).
 - Les étapes 6 à 8 du plan §16.4 (pannes injectées, module sans droit, conformité) sont prouvées par des essais, pas par le binaire.
