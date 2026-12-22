@@ -1,4 +1,4 @@
-//! Mesures D-09a : outillage et première courbe. Les mesures sont `#[ignore]` ; commande :
+//! Mesures D-09a et D-12c : outillage et première courbe. Les mesures sont `#[ignore]` ; commande :
 //! `cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1`.
 //! Une ligne par résultat sur la sortie standard : `MESURE;<mesure>;<champ>=<valeur>;…`.
 //! Ce fichier mesure : il ne propose et ne fixe aucune valeur (Q-43). Les constantes ci-dessous sont des
@@ -24,7 +24,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -806,6 +806,156 @@ async fn m2_enregistreur_debit_et_taille() {
                         ],
                     );
                     effacer(&dossier("m2"));
+                }
+            }
+        }
+    }
+}
+
+const DELAI_ARRET_M6: Duration = Duration::from_secs(10); // entrée de mesure, ni défaut ni cible
+const REPOS_M6: Duration = Duration::from_secs(1);
+
+/// Un point de l'arrêt sur signal : `n` trames de 8 octets, puis le signal, aussitôt (`repos` nul) ou après `repos`.
+async fn point_arret(
+    niveau: Niveau,
+    n: u64,
+    repos: Duration,
+    etiquette: &str,
+) -> Vec<(&'static str, String)> {
+    let dos = dossier(etiquette);
+    let Montage {
+        fabric,
+        bus,
+        horloge,
+        ..
+    } = montage(FRAIN_ENREGISTREUR).await;
+    let (politique, capacite) = match niveau {
+        Niveau::Strict => (Politique::Strict, 1_024),
+        Niveau::Telemetrie => (Politique::Telemetrie, 65_536),
+    };
+    let abo = fabric
+        .abonner(bus, 2, &[], &[], politique, capacite, false)
+        .await
+        .expect("abonnement");
+    let (signal, recu) = oneshot::channel::<()>();
+    let capture = tokio::spawn(enregistrer_bus(
+        dos.join("mesure.db"),
+        "mesure",
+        ReglagesCapture {
+            niveau,
+            tentatives: 1,
+        },
+        horloge,
+        abo,
+        async move {
+            let _ = recu.await;
+        },
+        DELAI_ARRET_M6,
+    ));
+    let emetteur = fabric.emetteur(bus, 1).expect("émetteur");
+    let donnees = vec![0xA5u8; 8];
+    let trame = CanFrame::new(0x100, false, &donnees).expect("trame");
+    let (mut acceptees, mut refusees) = (0u64, 0u64);
+    for _ in 0..n {
+        match emetteur.emettre(trame, ECHEANCE_EMISSION_M2).await {
+            Ok(()) => acceptees += 1,
+            Err(_) => refusees += 1,
+        }
+    }
+    if !repos.is_zero() {
+        sleep(repos).await;
+    }
+    let t0 = Instant::now();
+    let _ = signal.send(());
+    let bilan = capture.await.expect("tâche de capture");
+    let t1 = Instant::now();
+    drop(emetteur);
+    fabric.arreter().await;
+    let (db, wal, shm) = tailles(&dos);
+    effacer(&dos);
+    let mut ch = vec![
+        c("niveau", niveau.texte()),
+        c("cas", if repos.is_zero() { "charge" } else { "repos" }),
+        c("n", n),
+        c("octets_utiles", 8),
+        c("emises_acceptees", acceptees),
+        c("emissions_refusees", refusees),
+        c("repos_ns", repos.as_nanos()),
+        c("delai_arret_ns", DELAI_ARRET_M6.as_nanos()),
+        c("arret_ns", (t1 - t0).as_nanos()),
+    ];
+    let (etat, compteurs, trous): (String, Option<Compteurs>, u64) = match bilan {
+        Ok(b) => (b.etat.texte().to_string(), Some(b.compteurs), b.trous),
+        Err(journal::ErreurCapture::Perte { cause, bilan }) => (
+            format!("perte:{}", cause.texte()),
+            Some(bilan.compteurs),
+            bilan.trous,
+        ),
+        Err(e) => (format!("erreur:{e}"), None, 0),
+    };
+    ch.push(c("etat_session", etat));
+    if let Some(k) = compteurs {
+        ch.push(c("observees", k.observees));
+        ch.push(c("commitees", k.commitees));
+        ch.push(c("perdues", k.perdues));
+        ch.push(c(
+            "observees_egal_commitees_plus_perdues",
+            k.observees == k.commitees + k.perdues,
+        ));
+        ch.push(c("trous", trous));
+        ch.push(c("restees_en_file", acceptees.saturating_sub(k.observees)));
+    }
+    ch.push(c("taille_db_octets", db));
+    ch.push(c("wal_present", wal.is_some()));
+    ch.push(c("shm_present", shm));
+    ch
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn m6_enregistreur_arret_sur_signal() {
+    let mesure = "m6_enregistreur_arret_sur_signal";
+    let _g = garde(mesure);
+    let repos_m6 = if reduit() {
+        Duration::from_millis(200)
+    } else {
+        REPOS_M6
+    };
+    for niveau in [Niveau::Strict, Niveau::Telemetrie] {
+        // Échauffement, une fois par niveau, non compté.
+        if borne(point_arret(
+            niveau,
+            echelle(10_000),
+            Duration::ZERO,
+            "m6-chauffe",
+        ))
+        .await
+        .is_none()
+        {
+            effacer(&dossier("m6-chauffe"));
+        }
+        for n in [echelle(10_000), echelle(100_000)] {
+            for repos in [Duration::ZERO, repos_m6] {
+                for rep in 0..repetitions() {
+                    match borne(point_arret(niveau, n, repos, "m6")).await {
+                        Some(mut ch) => {
+                            ch.insert(0, c("rep", rep));
+                            ligne(mesure, &ch);
+                        }
+                        None => {
+                            ligne(
+                                mesure,
+                                &[
+                                    c("niveau", niveau.texte()),
+                                    c("cas", if repos.is_zero() { "charge" } else { "repos" }),
+                                    c("n", n),
+                                    c("rep", rep),
+                                    c("etat", "non_terminee"),
+                                ],
+                            );
+                            effacer(&dossier("m6"));
+                        }
+                    }
                 }
             }
         }
