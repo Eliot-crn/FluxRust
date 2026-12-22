@@ -1,6 +1,9 @@
-//! Mesures D-09a et D-12c : outillage et première courbe. Les mesures sont `#[ignore]` ; commande :
-//! `cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite`
-//! (M5b, plus de 30 s, se lance seul avec `--exact m5_registre_profondeur_limite`).
+//! Mesures D-09a, D-12c et D-15 : outillage et première courbe. Les mesures sont `#[ignore]` ; commande :
+//! `cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite --skip m8_purge_gros_fichier_a_la_rotation`
+//! (M5b, plus de 30 s, se lance seul avec `--exact m5_registre_profondeur_limite` ; M7, le journal v2 en
+//! FD, se relance seul avec `--exact m7_journal_v2_trames_fd`).
+//! M8 se lance seul : `... --ignored --nocapture --exact m8_purge_gros_fichier_a_la_rotation`. Il écrit
+//! environ 113 Gio par campagne, 16 Gio au plus à la fois, sous `target/tmp` (`CARGO_TARGET_TMPDIR`).
 //! Une ligne par résultat sur la sortie standard : `MESURE;<mesure>;<champ>=<valeur>;…`.
 //! Ce fichier mesure : il ne propose et ne fixe aucune valeur (Q-43). Les constantes ci-dessous sont des
 //! entrées de mesure, ni des cibles, ni des valeurs par défaut, ni des seuils du produit.
@@ -290,6 +293,13 @@ fn centiles_par_rang_le_plus_proche() {
 }
 
 #[test]
+fn minuit_suivant_est_le_prochain_multiple_de_un_jour() {
+    assert_eq!(minuit_suivant_us(0), JOUR_US);
+    assert_eq!(minuit_suivant_us(JOUR_US - 1), JOUR_US);
+    assert_eq!(minuit_suivant_us(JOUR_US), 2 * JOUR_US);
+}
+
+#[test]
 fn palier_suivant_double_puis_s_arrete() {
     assert_eq!(palier_suivant(0, 1_000, 1_000), Some(2_000));
     assert_eq!(palier_suivant(0, 1_000, 900), Some(2_000));
@@ -341,18 +351,22 @@ struct Montage {
 
 /// Un réseau neuf (réglages neutres, graine fixe), un bus classique, une `Fabric`.
 async fn montage(delai_frein: Duration) -> Montage {
+    montage_avec(delai_frein, false, Horloge::nouvelle()).await
+}
+
+/// Comme `montage`, avec un bus et un réseau FD si `fd`, et l'horloge donnée (celle de la `Fabric`).
+async fn montage_avec(delai_frein: Duration, fd: bool, horloge: Horloge) -> Montage {
     let reseau = ReseauVirtuel::new(
         "mesure",
         GRAINE,
-        ReglagesVirtuels::neutres(CAPACITE_RESEAU, false),
+        ReglagesVirtuels::neutres(CAPACITE_RESEAU, fd),
     )
     .expect("réseau virtuel");
-    let horloge = Horloge::nouvelle();
     let mut fabric = Fabric::new(horloge);
     let config = ConfigBus {
         nom: "mesure".to_string(),
         backend_id: "virtuel".to_string(),
-        fd_autorise: false,
+        fd_autorise: fd,
         capacite_emission: CAPACITE_EMISSION,
         delai_frein,
         attente_reconnexion: Duration::from_millis(100),
@@ -665,20 +679,22 @@ async fn m1_bus_capacite_de_file() {
 // M2 — enregistreur
 // ---------------------------------------------------------------------------------------------
 
-/// Un point de l'enregistreur : `n` trames de `octets` octets, bus à frein long, capture de `niveau`.
+/// Un point de l'enregistreur : `n` fois `trame`, bus à frein long (FD si la trame l'est), capture de `niveau`.
+/// Commun à M2 (trames classiques) et M7 (trames FD) : les champs sont les mêmes.
 async fn point_journal(
     niveau: Niveau,
     n: u64,
-    octets: usize,
+    trame: CanFrame,
     etiquette: &str,
 ) -> Vec<(&'static str, String)> {
     let dos = dossier(etiquette);
+    let octets = trame.data().len();
     let Montage {
         fabric,
         bus,
         horloge,
         ..
-    } = montage(FRAIN_ENREGISTREUR).await;
+    } = montage_avec(FRAIN_ENREGISTREUR, trame.is_fd(), Horloge::nouvelle()).await;
     let (politique, capacite) = match niveau {
         Niveau::Strict => (Politique::Strict, 1_024),
         Niveau::Telemetrie => (Politique::Telemetrie, 65_536),
@@ -701,8 +717,6 @@ async fn point_journal(
         Duration::from_secs(2),
     ));
     let emetteur = fabric.emetteur(bus, 1).expect("émetteur");
-    let donnees = vec![0xA5u8; octets];
-    let trame = CanFrame::new(0x100, false, &donnees).expect("trame");
     let (mut acceptees, mut refusees) = (0u64, 0u64);
     let t0 = Instant::now();
     for _ in 0..n {
@@ -732,15 +746,7 @@ async fn point_journal(
         c("taille_wal_octets", wal.unwrap_or(0)),
         c("shm_present", shm),
     ];
-    let (etat, compteurs, trous): (String, Option<Compteurs>, u64) = match bilan {
-        Ok(b) => (b.etat.texte().to_string(), Some(b.compteurs), b.trous),
-        Err(journal::ErreurCapture::Perte { cause, bilan }) => (
-            format!("perte:{}", cause.texte()),
-            Some(bilan.compteurs),
-            bilan.trous,
-        ),
-        Err(e) => (format!("erreur:{e}"), None, 0),
-    };
+    let (etat, compteurs, trous) = lire_bilan(bilan);
     ch.push(c("etat_session", etat));
     if let Some(k) = compteurs {
         ch.push(c("observees", k.observees));
@@ -763,55 +769,126 @@ async fn point_journal(
     ch
 }
 
+/// État de session, compteurs et trous d'un bilan de capture (`Ok`, `Perte` ou autre erreur).
+fn lire_bilan(
+    bilan: Result<journal::BilanCapture, journal::ErreurCapture>,
+) -> (String, Option<Compteurs>, u64) {
+    match bilan {
+        Ok(b) => (b.etat.texte().to_string(), Some(b.compteurs), b.trous),
+        Err(journal::ErreurCapture::Perte { cause, bilan }) => (
+            format!("perte:{}", cause.texte()),
+            Some(bilan.compteurs),
+            bilan.trous,
+        ),
+        Err(e) => (format!("erreur:{e}"), None, 0),
+    }
+}
+
+/// Une trame classique de `octets` octets, identifiant standard `0x100`.
+fn trame_classique(octets: usize) -> CanFrame {
+    CanFrame::new(0x100, false, &vec![0xA5u8; octets]).expect("trame")
+}
+
+/// Une trame FD avec BRS, sans ESI, identifiant standard `0x100`.
+fn trame_fd(octets: usize) -> CanFrame {
+    CanFrame::new_fd(0x100, false, &vec![0xA5u8; octets], true, false).expect("trame FD")
+}
+
+/// Plan, échauffement non compté (une fois par niveau), répétitions et lignes, communs à M2 et M7.
+/// `plan` : (niveau, N, trame, répétitions). `avec_fd` : M7 ajoute `fd` et `brs` après `rep` ; M2 ne les a pas.
+async fn boucle_journal(
+    mesure: &'static str,
+    etiquette: &str,
+    avec_fd: bool,
+    chauffe: CanFrame,
+    plan: Vec<(Niveau, u64, CanFrame, usize)>,
+) {
+    let mut chauffes: Vec<Niveau> = Vec::new();
+    for (niveau, n, trame, reps) in plan {
+        if !chauffes.contains(&niveau) {
+            // Échauffement, une fois par niveau, non compté.
+            chauffes.push(niveau);
+            let eti = format!("{etiquette}-chauffe");
+            if borne(point_journal(niveau, echelle(10_000), chauffe, &eti))
+                .await
+                .is_none()
+            {
+                effacer(&dossier(&eti));
+            }
+        }
+        for rep in 0..reps {
+            let mut pre = vec![c("rep", rep)];
+            if avec_fd {
+                pre.push(c("fd", trame.is_fd()));
+                pre.push(c("brs", trame.brs()));
+            }
+            match borne(point_journal(niveau, n, trame, etiquette)).await {
+                Some(ch) => {
+                    pre.extend(ch);
+                    ligne(mesure, &pre);
+                }
+                None => {
+                    let mut ch = vec![
+                        c("niveau", niveau.texte()),
+                        c("n", n),
+                        c("octets_utiles", trame.data().len()),
+                    ];
+                    if avec_fd {
+                        ch.push(c("fd", trame.is_fd()));
+                    }
+                    ch.push(c("rep", rep));
+                    ch.push(c("etat", "non_terminee"));
+                    ligne(mesure, &ch);
+                    effacer(&dossier(etiquette));
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn m2_enregistreur_debit_et_taille() {
     let mesure = "m2_enregistreur_debit_et_taille";
     let _g = garde(mesure);
-    // (niveau, N, octets, répétitions)
-    let mut plan: Vec<(Niveau, u64, usize, usize)> = Vec::new();
+    // (niveau, N, trame, répétitions)
+    let mut plan: Vec<(Niveau, u64, CanFrame, usize)> = Vec::new();
     for niveau in [Niveau::Strict, Niveau::Telemetrie] {
-        plan.push((niveau, echelle(10_000), 8, repetitions()));
-        plan.push((niveau, echelle(100_000), 8, repetitions()));
-        plan.push((niveau, echelle(100_000), 0, repetitions()));
+        plan.push((niveau, echelle(10_000), trame_classique(8), repetitions()));
+        plan.push((niveau, echelle(100_000), trame_classique(8), repetitions()));
+        plan.push((niveau, echelle(100_000), trame_classique(0), repetitions()));
         if niveau == Niveau::Strict {
-            plan.push((niveau, echelle(1_000_000), 8, 1));
+            plan.push((niveau, echelle(1_000_000), trame_classique(8), 1));
         }
     }
-    let mut chauffes: Vec<Niveau> = Vec::new();
-    for (niveau, n, octets, reps) in plan {
-        if !chauffes.contains(&niveau) {
-            // Échauffement, une fois par niveau, non compté.
-            chauffes.push(niveau);
-            if borne(point_journal(niveau, echelle(10_000), 8, "m2-chauffe"))
-                .await
-                .is_none()
-            {
-                effacer(&dossier("m2-chauffe"));
-            }
-        }
-        for rep in 0..reps {
-            match borne(point_journal(niveau, n, octets, "m2")).await {
-                Some(mut ch) => {
-                    ch.insert(0, c("rep", rep));
-                    ligne(mesure, &ch);
-                }
-                None => {
-                    ligne(
-                        mesure,
-                        &[
-                            c("niveau", niveau.texte()),
-                            c("n", n),
-                            c("octets_utiles", octets),
-                            c("rep", rep),
-                            c("etat", "non_terminee"),
-                        ],
-                    );
-                    effacer(&dossier("m2"));
-                }
-            }
+    boucle_journal(mesure, "m2", false, trame_classique(8), plan).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// M7 — enregistreur, journal v2 avec trames CAN FD
+// ---------------------------------------------------------------------------------------------
+
+/// Même point que M2 (`point_journal`), trames FD avec BRS de 64, 32 et 8 octets, et un témoin classique
+/// de 8 octets pris dans le même lancement. Les valeurs QP-06 et QP-07 datent du format v1 : ce lancement
+/// est la mesure du format v2. Les longueurs et les nombres de trames sont des entrées de mesure (Q-43),
+/// ni des cibles, ni des seuils ; rien ici n'est comparé à une valeur.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn m7_journal_v2_trames_fd() {
+    let mesure = "m7_journal_v2_trames_fd";
+    let _g = garde(mesure);
+    let mut plan: Vec<(Niveau, u64, CanFrame, usize)> = Vec::new();
+    for niveau in [Niveau::Strict, Niveau::Telemetrie] {
+        plan.push((niveau, echelle(10_000), trame_fd(64), repetitions()));
+        plan.push((niveau, echelle(100_000), trame_fd(64), repetitions()));
+        plan.push((niveau, echelle(100_000), trame_fd(32), repetitions()));
+        plan.push((niveau, echelle(100_000), trame_fd(8), repetitions()));
+        plan.push((niveau, echelle(100_000), trame_classique(8), repetitions()));
+        if niveau == Niveau::Strict {
+            plan.push((niveau, echelle(1_000_000), trame_fd(64), 1));
         }
     }
+    boucle_journal(mesure, "m7", true, trame_fd(64), plan).await;
 }
 
 const DELAI_ARRET_M6: Duration = Duration::from_secs(10); // entrée de mesure (Q-43)
@@ -969,6 +1046,417 @@ async fn m6_enregistreur_arret_sur_signal() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M8 — purge d'un gros fichier du jour à la rotation (D12B-09)
+// ---------------------------------------------------------------------------------------------
+
+// Entrées de mesure (Q-43), ni cibles, ni valeurs par défaut, ni seuils du produit.
+const DEBIT_M8: u64 = 8_000; // trames par seconde offertes (entrée de mesure)
+const CAPACITES_M8: [usize; 2] = [64, 256]; // capacités de l'abonné (entrée de mesure)
+const RETENTION_M8: Duration = Duration::from_secs(24 * 3600); // entrée de mesure
+const TEMOIN_M8: u64 = 4_096; // octets du vieux fichier témoin (entrée de mesure)
+const GIO: u64 = 1 << 30;
+const BLOC_M8: usize = 4 << 20; // octets écrits par bloc à la fabrication (entrée de mesure)
+const PAS_SONDAGE_M8: Duration = Duration::from_micros(200); // entrée de mesure
+const NOM_GROS: &str = "mesure-2020-01-01.db"; // une date réelle, échue quel que soit le jour du lancement
+const JOUR_US: i64 = 86_400_000_000;
+
+/// Durée avant le passage du jour (entrée de mesure).
+fn avant_minuit() -> Duration {
+    Duration::from_millis(if reduit() { 500 } else { 2_000 })
+}
+/// Durée après le passage du jour (entrée de mesure).
+fn apres_minuit() -> Duration {
+    Duration::from_millis(if reduit() { 500 } else { 3_000 })
+}
+/// Tailles de gros fichier faites aux deux capacités, puis la plus grande (une seule fois par niveau, à la
+/// dernière capacité). Entrées de mesure.
+fn tailles_m8() -> (Vec<u64>, Option<u64>) {
+    if reduit() {
+        (vec![TEMOIN_M8, 16 << 20], None)
+    } else {
+        (vec![TEMOIN_M8, GIO, 4 * GIO], Some(16 * GIO))
+    }
+}
+
+/// Minuit UTC suivant `maintenant_us` (microsecondes Unix) : arithmétique entière, aucune date civile.
+fn minuit_suivant_us(maintenant_us: i64) -> i64 {
+    (maintenant_us / JOUR_US + 1) * JOUR_US
+}
+
+fn maintenant_reel_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+/// Un bloc d'octets pseudo-aléatoires (xorshift) : incompressible, donc réellement posé sur le disque.
+fn bloc_pseudo_aleatoire() -> Vec<u8> {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut v = Vec::with_capacity(BLOC_M8);
+    while v.len() < BLOC_M8 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v
+}
+
+/// Écrit `octets` octets pseudo-aléatoires dans `chemin` (jamais un fichier à trous), puis `sync_all`.
+fn fabriquer(chemin: &Path, octets: u64) -> std::io::Result<()> {
+    let bloc = bloc_pseudo_aleatoire();
+    let mut f = std::fs::File::create(chemin)?;
+    let mut reste = octets;
+    while reste > 0 {
+        let k = usize::try_from(reste).map_or(bloc.len(), |r| r.min(bloc.len()));
+        f.write_all(&bloc[..k])?;
+        reste -= k as u64;
+    }
+    f.sync_all()
+}
+
+/// `fabriquer` hors du fil async (écriture bloquante, hors `borne`).
+async fn fabriquer_async(chemin: PathBuf, octets: u64) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || fabriquer(&chemin, octets))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+}
+
+fn noms_du_dossier(d: &Path) -> Vec<String> {
+    std::fs::read_dir(d)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Fil de sondage : ne fait que lire le dossier. Rend l'instant où un `.db` absent au départ apparaît
+/// (le fichier `J+1`) et celui où le gros fichier n'existe plus. Chaque instant est exact à un pas près.
+fn sonder(
+    dos: PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<(Option<Instant>, Option<Instant>)> {
+    std::thread::spawn(move || {
+        let initiaux: Vec<String> = noms_du_dossier(&dos)
+            .into_iter()
+            .filter(|n| n.ends_with(".db"))
+            .collect();
+        let (mut rotation, mut supprime) = (None, None);
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let courants = noms_du_dossier(&dos);
+            let maintenant = Instant::now();
+            if rotation.is_none()
+                && courants
+                    .iter()
+                    .any(|n| n.ends_with(".db") && !initiaux.contains(n))
+            {
+                rotation = Some(maintenant);
+            }
+            if supprime.is_none()
+                && initiaux.iter().any(|n| n == NOM_GROS)
+                && !courants.iter().any(|n| n == NOM_GROS)
+            {
+                supprime = Some(maintenant);
+            }
+            std::thread::sleep(PAS_SONDAGE_M8);
+        }
+        (rotation, supprime)
+    })
+}
+
+/// Ce que la partie bornée d'un point de M8 a observé.
+struct ObserveM8 {
+    acceptees: u64,
+    refusees: u64,
+    emission_max: Duration,
+    renomme: bool,
+    inst: Option<Instantane>,
+    bilan: Result<journal::BilanCapture, journal::ErreurCapture>,
+}
+
+/// Partie bornée d'un point de M8 : montage, capture, émission, arrêt. Le fil de sondage est rangé dans
+/// `sonde`, pour que l'appelant le joigne même si la borne tombe.
+async fn corps_purge(
+    niveau: Niveau,
+    capacite: usize,
+    dos: &Path,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+    sonde: &mut Option<std::thread::JoinHandle<(Option<Instant>, Option<Instant>)>>,
+) -> ObserveM8 {
+    // A8 : l'horloge du bus est en avance ; la `Fabric` et la capture partagent cette même horloge.
+    let avance = i64::try_from(avant_minuit().as_micros()).unwrap_or(0);
+    let horloge = Horloge::avec_epoque(minuit_suivant_us(maintenant_reel_us()) - avance);
+    let Montage { fabric, bus, .. } = montage_avec(Duration::ZERO, false, horloge).await;
+    let politique = match niveau {
+        Niveau::Strict => Politique::Strict,
+        Niveau::Telemetrie => Politique::Telemetrie,
+    };
+    let abo = fabric
+        .abonner(bus, 2, &[], &[], politique, capacite, false)
+        .await
+        .expect("abonnement");
+    let (ouverte, capture_ouverte) = oneshot::channel::<()>();
+    let capture = tokio::spawn(enregistrer_bus(
+        dos.join("mesure.db"),
+        "mesure",
+        ReglagesCapture {
+            niveau,
+            tentatives: 1,
+            retention: Some(RETENTION_M8),
+        },
+        horloge,
+        abo,
+        async move {
+            // `arret` n'est sondé qu'une fois la capture ouverte (JRN-23) : son premier sondage le dit.
+            let _ = ouverte.send(());
+            std::future::pending::<()>().await;
+        },
+        Duration::from_secs(2),
+    ));
+    let _ = capture_ouverte.await;
+    // A9 : le gros fichier prend son nom de jour échu une fois la capture ouverte (la purge du démarrage est passée).
+    let renomme = std::fs::rename(dos.join("gros.tmp"), dos.join(NOM_GROS)).is_ok();
+    *sonde = Some(sonder(dos.to_path_buf(), stop.clone()));
+    let emetteur = fabric.emetteur(bus, 1).expect("émetteur");
+    let trame = trame_classique(8);
+    let duree = avant_minuit() + apres_minuit();
+    let (mut acceptees, mut refusees, mut emission_max) = (0u64, 0u64, Duration::ZERO);
+    let mut tic = tokio::time::interval(Duration::from_millis(1));
+    let debut = Instant::now();
+    'point: loop {
+        tic.tick().await;
+        for _ in 0..(DEBIT_M8 / 1000).max(1) {
+            if debut.elapsed() >= duree {
+                break 'point;
+            }
+            let t = Instant::now();
+            match emetteur.emettre(trame, ECHEANCE_EMISSION).await {
+                Ok(()) => acceptees += 1,
+                Err(_) => refusees += 1,
+            }
+            emission_max = emission_max.max(t.elapsed());
+        }
+    }
+    let inst = fabric.instantane(bus);
+    drop(emetteur);
+    fabric.arreter().await;
+    let bilan = capture.await.expect("tâche de capture");
+    ObserveM8 {
+        acceptees,
+        refusees,
+        emission_max,
+        renomme,
+        inst,
+        bilan,
+    }
+}
+
+/// Un point de M8. `Err` : fabrication impossible (dossier effacé). `Ok(None)` : point non terminé.
+async fn point_purge(
+    niveau: Niveau,
+    capacite: usize,
+    gros_octets: u64,
+    etiquette: &str,
+) -> std::io::Result<Option<Vec<(&'static str, String)>>> {
+    let jour_avant = maintenant_reel_us() / JOUR_US;
+    let dos = dossier(etiquette);
+    let t0 = Instant::now();
+    if let Err(e) = fabriquer_async(dos.join("gros.tmp"), gros_octets).await {
+        effacer(&dos);
+        return Err(e);
+    }
+    let fabrication = t0.elapsed();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut sonde = None;
+    let obs = borne(corps_purge(niveau, capacite, &dos, &stop, &mut sonde)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (rotation, supprime) = sonde.and_then(|h| h.join().ok()).unwrap_or((None, None));
+    let Some(obs) = obs else {
+        effacer(&dos);
+        return Ok(None);
+    };
+    let presents = noms_du_dossier(&dos);
+    let gros_supprime = obs.renomme && !presents.iter().any(|n| n == NOM_GROS);
+    let fichiers_db = presents.iter().filter(|n| n.ends_with(".db")).count();
+    let minuit_reel = maintenant_reel_us() / JOUR_US != jour_avant;
+    effacer(&dos);
+    let fenetre = match (rotation, supprime) {
+        (Some(r), Some(s)) => s.saturating_duration_since(r).as_nanos().to_string(),
+        _ => "indisponible".to_string(),
+    };
+    let mut ch = vec![
+        c("cas", "rotation"),
+        c("niveau", niveau.texte()),
+        c("capacite_abonne", capacite),
+        c("debit_offert_par_s", DEBIT_M8),
+        c("gros_octets", gros_octets),
+        c("fabrication_ns", fabrication.as_nanos()),
+        c("avant_minuit_ns", avant_minuit().as_nanos()),
+        c("apres_minuit_ns", apres_minuit().as_nanos()),
+        c("emises_acceptees", obs.acceptees),
+        c("emissions_refusees", obs.refusees),
+        c("emission_max_ns", obs.emission_max.as_nanos()),
+        c("rotation_vue", rotation.is_some()),
+        c("gros_supprime", gros_supprime),
+        c("purge_fenetre_ns", fenetre),
+        c("pas_sondage_ns", PAS_SONDAGE_M8.as_nanos()),
+    ];
+    let (etat, compteurs, trous) = lire_bilan(obs.bilan);
+    ch.push(c("etat_session", etat));
+    if let Some(k) = compteurs {
+        ch.push(c("observees", k.observees));
+        ch.push(c("commitees", k.commitees));
+        ch.push(c("perdues", k.perdues));
+        ch.push(c(
+            "observees_egal_commitees_plus_perdues",
+            k.observees == k.commitees + k.perdues,
+        ));
+        ch.push(c("trous", trous));
+        ch.push(c(
+            "restees_en_file",
+            obs.acceptees.saturating_sub(k.observees),
+        ));
+    }
+    if let Some(i) = obs.inst {
+        ch.push(c("bus_recues", i.recues));
+        ch.push(c("bus_emises", i.emises));
+    }
+    ch.push(c("fichiers_db_fin", fichiers_db));
+    ch.push(c("minuit_reel", minuit_reel));
+    Ok(Some(ch))
+}
+
+/// Un point de M8 imprimé, ou sa ligne d'échec. Une fabrication impossible fixe `plafond` : les tailles
+/// égales ou plus grandes ne sont plus tentées.
+async fn ligne_purge(
+    mesure: &'static str,
+    niveau: Niveau,
+    capacite: usize,
+    octets: u64,
+    rep: usize,
+    plafond: &mut u64,
+) {
+    if octets >= *plafond {
+        return;
+    }
+    match point_purge(niveau, capacite, octets, "m8").await {
+        Ok(Some(mut ch)) => {
+            ch.insert(0, c("rep", rep));
+            ligne(mesure, &ch);
+        }
+        Ok(None) => ligne(
+            mesure,
+            &[
+                c("rep", rep),
+                c("cas", "rotation"),
+                c("niveau", niveau.texte()),
+                c("capacite_abonne", capacite),
+                c("gros_octets", octets),
+                c("etat", "non_terminee"),
+            ],
+        ),
+        Err(e) => {
+            *plafond = octets;
+            ligne(
+                mesure,
+                &[
+                    c("niveau", niveau.texte()),
+                    c("gros_octets", octets),
+                    c("etat", "fabrication_impossible"),
+                    c("erreur", format!("{:?}", e.kind())),
+                ],
+            );
+        }
+    }
+}
+
+/// Mesure D12B-09 : durée de la purge d'un gros fichier du jour à la rotation, et pertes pendant ce temps.
+/// Ce qui est mesuré : une capture en rétention (24 h) reçoit 8 000 trames/s ; à la rotation elle ouvre le
+/// fichier du jour suivant puis supprime un vieux fichier de `mesure-2020-01-01.db`, de taille donnée. On
+/// lit la fenêtre de purge, le bilan (observées, écrites, perdues, trous) et l'attente d'émission la plus longue.
+/// Passage du jour (A8) : l'horloge du bus part en avance, `minuit UTC prochain - avant_minuit` ; la capture
+/// ouvre le fichier d'aujourd'hui (heure système) ; après `avant_minuit` les trames portent le jour suivant,
+/// et `changer_de_jour` clôt, ouvre le nouveau fichier, puis purge. Rien n'attend minuit.
+/// Témoin (A13) : le même point avec un vieux fichier de 4 Kio. La rotation coûte déjà quelque chose sans
+/// purge ; la durée due au gros fichier est l'écart au témoin, que cet essai n'imprime pas.
+/// Fenêtre (A14) : `purge_fenetre_ns` va de l'apparition du fichier du jour suivant à la disparition du gros
+/// fichier, vues par un fil de sondage à un pas près. Elle MAJORE la suppression : elle contient l'ouverture
+/// de la session du nouveau jour. La ligne `cas=directe` donne la suppression brute, sans capture.
+/// Limites (A16) : le système de fichiers peut rendre l'espace en différé (btrfs, à la validation suivante) :
+/// le coût peut tomber après `remove_file`, d'où `apres_minuit`, et ce qui tombe après la fin du point n'est
+/// pas vu. La purge juge à l'heure système : si minuit UTC réel passe pendant un point, `minuit_reel=true` et
+/// le point ne compte pas. 16 Gio est sous la taille d'un jour réel (10 à 163 Go par jour et par bus,
+/// ADR-0008 §1). Tout est créé et supprimé sous `dossier(..)` (`CARGO_TARGET_TMPDIR`), jamais sous `donnees/`.
+/// Les tailles, capacités, débit et durées sont des entrées de mesure (Q-43), pas des cibles.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn m8_purge_gros_fichier_a_la_rotation() {
+    let mesure = "m8_purge_gros_fichier_a_la_rotation";
+    let _g = garde(mesure);
+    let (courantes, grande) = tailles_m8();
+    let mut plafond = u64::MAX;
+    // Suppression directe, sans capture : une fois par taille (A15).
+    for &octets in courantes.iter().chain(grande.iter()) {
+        if octets >= plafond {
+            break;
+        }
+        let dos = dossier("m8-directe");
+        let gros = dos.join("gros.tmp");
+        let t0 = Instant::now();
+        match fabriquer_async(gros.clone(), octets).await {
+            Ok(()) => {
+                let fabrication = t0.elapsed();
+                let t1 = Instant::now();
+                let _ = std::fs::remove_file(&gros);
+                let suppression = t1.elapsed();
+                ligne(
+                    mesure,
+                    &[
+                        c("cas", "directe"),
+                        c("gros_octets", octets),
+                        c("fabrication_ns", fabrication.as_nanos()),
+                        c("suppression_ns", suppression.as_nanos()),
+                    ],
+                );
+            }
+            Err(e) => {
+                plafond = octets;
+                ligne(
+                    mesure,
+                    &[
+                        c("cas", "directe"),
+                        c("gros_octets", octets),
+                        c("etat", "fabrication_impossible"),
+                        c("erreur", format!("{:?}", e.kind())),
+                    ],
+                );
+            }
+        }
+        effacer(&dos);
+    }
+    for niveau in [Niveau::Strict, Niveau::Telemetrie] {
+        // Échauffement, une fois par niveau, non compté : le témoin.
+        let _ =
+            borne(async { point_purge(niveau, CAPACITES_M8[0], TEMOIN_M8, "m8-chauffe").await })
+                .await;
+        effacer(&dossier("m8-chauffe"));
+        for (i, &capacite) in CAPACITES_M8.iter().enumerate() {
+            for &octets in &courantes {
+                for rep in 0..repetitions() {
+                    ligne_purge(mesure, niveau, capacite, octets, rep, &mut plafond).await;
+                }
+            }
+            if let (Some(g), true) = (grande, i + 1 == CAPACITES_M8.len()) {
+                ligne_purge(mesure, niveau, capacite, g, 0, &mut plafond).await;
+            }
+        }
+    }
+    effacer(&dossier("m8"));
 }
 
 // ---------------------------------------------------------------------------------------------
