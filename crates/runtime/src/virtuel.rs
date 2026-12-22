@@ -386,10 +386,15 @@ impl CanDriver for NoeudVirtuel {
                 r
             }
         };
-        tokio::select! {
-            biased;
-            () = Self::coupure(&mut self.connexion) => return Err(DriverError::Disconnected),
-            () = tokio::time::sleep_until(remise.echeance) => {}
+        // Échéance passée : on évite la minuterie (granularité 1 ms), mais une coupure gagne toujours.
+        if remise.echeance > Instant::now() {
+            tokio::select! {
+                biased;
+                () = Self::coupure(&mut self.connexion) => return Err(DriverError::Disconnected),
+                () = tokio::time::sleep_until(remise.echeance) => {}
+            }
+        } else if !*self.connexion.borrow() {
+            return Err(DriverError::Disconnected);
         }
         self.en_attente = None;
         Ok(remise.trame)
@@ -448,6 +453,39 @@ mod tests {
         a1.send(trame(1, &[1])).await.unwrap();
         assert_eq!(b1.recv().await.unwrap(), trame(1, &[1]));
         assert!(vider(&mut b2).await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn latence_nulle_ne_fait_pas_avancer_l_horloge() {
+        let r = ReseauVirtuel::new("a", 1, base()).unwrap();
+        let (mut a, mut b) = (r.noeud(), r.noeud());
+        // Hors d'un multiple de 1 ms : la minuterie arrondirait l'échéance à la milliseconde suivante.
+        advance(Duration::from_micros(500)).await;
+        a.send(trame(1, &[])).await.unwrap();
+        let avant = Instant::now();
+        b.recv().await.unwrap();
+        assert_eq!(Instant::now(), avant);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn echeance_passee_et_reseau_coupe_rend_disconnected() {
+        let r = ReseauVirtuel::new(
+            "a",
+            1,
+            ReglagesVirtuels {
+                latence: 20 * MS,
+                ..base()
+            },
+        )
+        .unwrap();
+        let (mut a, mut b) = (r.noeud(), r.noeud());
+        a.send(trame(1, &[])).await.unwrap();
+        assert!(timeout(5 * MS, b.recv()).await.is_err());
+        advance(30 * MS).await;
+        r.deconnecter();
+        assert_eq!(b.recv().await, Err(DriverError::Disconnected));
+        r.reconnecter();
+        assert_eq!(b.recv().await.unwrap(), trame(1, &[]));
     }
 
     #[tokio::test(start_paused = true)]
