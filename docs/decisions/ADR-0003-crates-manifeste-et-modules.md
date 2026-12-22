@@ -130,6 +130,6 @@ sont inchangées ; `flux.abonner` et `flux.publier` s'appliquent aux liens de me
 
 - `nom_valide` refuse un nom qui finit par `-AAAA-MM-JJ` (onze octets : tiret et chiffres ASCII, sans contrôle de calendrier : `x-9999-99-99` est refusé aussi).
 - Pourquoi : `<nom>.db` porterait le même nom que le fichier du jour d'un autre flux, que la purge de D-12b (JRN-30) supprime et que le rejeu lit (D12B-02).
-- Concernés : `id`, instance, `fournit`, bus, espace, `fichier` de l'enregistreur et du rejeu, `Dossier::fichier` (qui appelle désormais `nom_valide`, une seule règle).
+- Concernés : `id`, instance, `fournit`, bus, espace, `fichier` de l'enregistreur et du rejeu, `Dossier::fichier` (qui appelle désormais `nom_valide`, une seule règle). Seul `Dossier::fichier` produit `<nom>.db` ; pour les autres noms, la règle est la même par simplicité (une seconde règle recréerait les deux copies à l'origine de D12B-02).
 - Limite : un chemin libre passé à `enregistrer`, `enregistrer_bus`, `rejouer`, `rejouer_bus` ou `Journal::ouvrir` n'est pas contrôlé ; l'assembleur garde un dossier par flux.
 - Compatibilité : un assemblage dont un nom finit par une date est refusé au contrôle (`IdInvalide`, `NomInvalide`) ; aucun nom du dépôt n'est concerné.

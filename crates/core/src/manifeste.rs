@@ -79,7 +79,8 @@ pub struct Manifeste {
 
 /// Non vide, lettres ASCII, chiffres, `-` et `_`, et ne finissant pas par `-AAAA-MM-JJ` (onze octets : tiret
 /// et chiffres ASCII, sans contrôle de calendrier). Règle unique, aussi celle de `Dossier::fichier` du journal :
-/// `<nom>.db` serait pris pour le fichier du jour d'un autre flux, que la rétention supprime (D12B-02).
+/// pour `Dossier::fichier`, `<nom>.db` serait pris pour le fichier du jour d'un autre flux, que la rétention
+/// supprime (D12B-02) ; pour les autres noms, la même règle par simplicité.
 pub fn nom_valide(nom: &str) -> bool {
     let o = nom.as_bytes();
     let fin_en_date = o.len() >= 11 && {
@@ -137,6 +138,10 @@ mod tests {
             "-2026-12-01",
             "a_b-2026-02-30",
             "bus-2026-12-01-2026-12-02",
+            "BUS-2026-12-01",
+            // Chiffres hors ASCII : refusés par la règle des caractères, pas par celle de la date.
+            "bus-２０２６-12-01",
+            "x-2026-12-0١",
         ] {
             assert!(!nom_valide(mauvais), "{mauvais}");
         }
@@ -150,7 +155,19 @@ mod tests {
             "bus-2026-12-0a",
             "bus-20261201",
             "abcdefghij",
+            "abcdefghijk",
             "bus_1-a",
+            "x-2026-12-01-",
+            // Un seul octet faux à chacune des places 1 à 9 de la fin : le nom reste valide.
+            "x-a026-12-01",
+            "x-2a26-12-01",
+            "x-20a6-12-01",
+            "x-202a-12-01",
+            "x-2026_12-01",
+            "x-2026-a2-01",
+            "x-2026-1a-01",
+            "x-2026-12_01",
+            "x-2026-12-a1",
         ] {
             assert!(nom_valide(bon), "{bon}");
         }

@@ -68,7 +68,7 @@ pub enum ErreurJournal {
     Trame(DriverError),
     /// Le dossier ou le fichier de données n'a pas pu être créé, ouvert ou lu.
     Dossier(std::io::Error),
-    /// Nom de module refusé (caractères hors lettres, chiffres, `-`, `_`).
+    /// Nom de module refusé par `nom_valide` (caractère interdit, nom vide ou date `-AAAA-MM-JJ` finale).
     Nom(String),
     /// Fichier d'une version de schéma plus récente que celle connue.
     Version(i64),
