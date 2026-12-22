@@ -812,8 +812,8 @@ async fn m2_enregistreur_debit_et_taille() {
     }
 }
 
-const DELAI_ARRET_M6: Duration = Duration::from_secs(10); // entrée de mesure, ni défaut ni cible
-const REPOS_M6: Duration = Duration::from_secs(1);
+const DELAI_ARRET_M6: Duration = Duration::from_secs(10); // entrée de mesure (Q-43)
+const REPOS_M6: Duration = Duration::from_secs(1); // entrée de mesure (Q-43)
 
 /// Un point de l'arrêt sur signal : `n` trames de 8 octets, puis le signal, aussitôt (`repos` nul) ou après `repos`.
 async fn point_arret(
@@ -838,6 +838,7 @@ async fn point_arret(
         .await
         .expect("abonnement");
     let (signal, recu) = oneshot::channel::<()>();
+    let (ouverte, capture_ouverte) = oneshot::channel::<()>();
     let capture = tokio::spawn(enregistrer_bus(
         dos.join("mesure.db"),
         "mesure",
@@ -848,10 +849,15 @@ async fn point_arret(
         horloge,
         abo,
         async move {
+            // `arret` n'est sondé qu'une fois la capture ouverte (JRN-23) : son premier sondage le dit.
+            let _ = ouverte.send(());
             let _ = recu.await;
         },
         DELAI_ARRET_M6,
     ));
+    // Base créée et session ouverte avant la première émission : `arret_ns` ne paie pas l'ouverture.
+    // Ouverture en échec : `arret` est lâché sans sondage, l'attente rend la main, le bilan dit l'erreur.
+    let _ = capture_ouverte.await;
     let emetteur = fabric.emetteur(bus, 1).expect("émetteur");
     let donnees = vec![0xA5u8; 8];
     let trame = CanFrame::new(0x100, false, &donnees).expect("trame");
