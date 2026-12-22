@@ -387,7 +387,7 @@ impl CanDriver for NoeudVirtuel {
             }
         };
         // Échéance passée : on évite la minuterie (granularité 1 ms), mais une coupure gagne toujours.
-        if remise.echeance > tokio::time::Instant::now() {
+        if remise.echeance > Instant::now() {
             tokio::select! {
                 biased;
                 () = Self::coupure(&mut self.connexion) => return Err(DriverError::Disconnected),
@@ -459,6 +459,8 @@ mod tests {
     async fn latence_nulle_ne_fait_pas_avancer_l_horloge() {
         let r = ReseauVirtuel::new("a", 1, base()).unwrap();
         let (mut a, mut b) = (r.noeud(), r.noeud());
+        // Hors d'un multiple de 1 ms : la minuterie arrondirait l'échéance à la milliseconde suivante.
+        advance(Duration::from_micros(500)).await;
         a.send(trame(1, &[])).await.unwrap();
         let avant = Instant::now();
         b.recv().await.unwrap();
@@ -482,6 +484,8 @@ mod tests {
         advance(30 * MS).await;
         r.deconnecter();
         assert_eq!(b.recv().await, Err(DriverError::Disconnected));
+        r.reconnecter();
+        assert_eq!(b.recv().await.unwrap(), trame(1, &[]));
     }
 
     #[tokio::test(start_paused = true)]
