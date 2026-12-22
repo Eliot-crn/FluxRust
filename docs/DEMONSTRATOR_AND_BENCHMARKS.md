@@ -163,3 +163,4 @@ campagne 7 vient en dernier parce qu'elle réutilise les profils validés.
 - Les parts proposées pour lourd, nominal et léger relativement au stress, et toute autre valeur : à proposer en D-09b, puis à faire valider par le propriétaire (§4).
 - M1 réception n'est pas exploitable en l'état pour un profil (D09A-01 ; suite : D09A-10 du registre `reports/audits/2026-12-21-phase-d.md`).
 - Durée des campagnes d'endurance : choisie par l'agent de performance selon le risque (plan §8.5).
+- Arrêt de la capture sur signal (QP-06, JRN-23, JRN-24) : outil livré en D-12c (`m6_enregistreur_arret_sur_signal`, `crates/app/tests/mesures.rs`). Aucune campagne ni valeur : le plancher de 26,4 ms (VAL-31) reste une clôture par `Ferme`.
