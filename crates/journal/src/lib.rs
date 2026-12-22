@@ -8061,6 +8061,13 @@ mod tests {
             vec![(None, Some(session)); 2]
         );
         assert!(relu(&chemin).iter().all(|e| e.seq.is_none()));
+        // Les deux lectures du flux (`suivante`, `sans_attente`) rendent une séquence nulle.
+        let (tx, rx) = canal::<CanFrame>(4);
+        tx.send(trame(1)).unwrap();
+        tx.send(trame(2)).unwrap();
+        let mut source = Source::Flux(rx);
+        assert!(matches!(source.suivante().await, Recu::Trame(_, None, _)));
+        assert!(matches!(source.sans_attente(), Recu::Trame(_, None, _)));
         effacer(&chemin);
     }
 
@@ -8097,14 +8104,49 @@ mod tests {
             Element::Trame(86_399_999_999, Some(7), trame(1)),
             Element::Trame(86_400_000_000, Some(8), trame(2)),
         ];
+        // Une session déjà close dans le fichier du lendemain : la session neuve y vaut 2, celle de la
+        // veille 1. Sans cela les deux `id` sont égaux et une session gardée du fichier quitté passerait.
+        {
+            let mut j = Journal::ouvrir(&jours[1]).unwrap();
+            let s = j.ouvrir_session("bus", Niveau::Telemetrie, 1).unwrap();
+            j.clore_session(s, EtatSession::Close, 2, ZERO).unwrap();
+        }
         let mut ec = ecrivain(&base);
         assert_eq!(ec.ecrire(&lot), None);
         ec.terminer(false);
+        let mut vues = Vec::new();
         for (f, seq) in jours.iter().zip([7, 8]) {
-            let session = sessions_de(f, "bus")[0].id;
+            let session = sessions_de(f, "bus").last().unwrap().id;
             assert_eq!(seq_et_session(f), vec![(Some(seq), Some(session))]);
+            vues.push(session);
             effacer(f);
         }
+        assert_eq!(vues, vec![1, 2]);
+    }
+
+    /// D13A-04 : `migrer` sur un fichier déjà en v2 (autre processus passé avant) ne valide aucune écriture.
+    #[test]
+    fn migrer_sur_un_fichier_v2_n_ecrit_rien() {
+        let chemin = chemin_test("migrer-v2");
+        effacer(&chemin);
+        drop(Journal::ouvrir(&chemin).unwrap());
+        let temoin = Connection::open(&chemin).unwrap();
+        // `data_version` change dès qu'une autre connexion valide une écriture.
+        let ecritures = |c: &Connection| -> i64 {
+            c.query_row("PRAGMA data_version", [], |l| l.get(0))
+                .unwrap()
+        };
+        let avant = ecritures(&temoin);
+        let mut c = Connection::open(&chemin).unwrap();
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        migrer(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(ecritures(&temoin), avant);
+        assert_eq!(version_brute(&chemin), 2);
+        drop((temoin, c));
+        effacer(&chemin);
     }
 
     #[test]
