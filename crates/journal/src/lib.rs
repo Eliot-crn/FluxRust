@@ -4105,6 +4105,40 @@ mod tests {
         }
     }
 
+    /// ADR-0008 D2 : `migrer` relit version et colonnes dans sa transaction (un autre a pu migrer, ou écrire une version future, depuis le contrôle d'ouverture).
+    #[test]
+    fn migrer_relit_version_et_colonnes_dans_sa_transaction() {
+        let chemin = chemin_test("migrer-relit");
+        effacer(&chemin);
+        fichier_v1(&chemin);
+        drop(Journal::ouvrir(&chemin).unwrap());
+        let avant = contenu(&chemin);
+        let dans_une_transaction = || {
+            let mut c = Connection::open(&chemin).unwrap();
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            migrer(&tx).and_then(|()| tx.commit().map_err(base))
+        };
+        // Déjà en v2 : rien n'est refait, aucune colonne en double.
+        dans_une_transaction().unwrap();
+        assert_eq!(version_brute(&chemin), 2);
+        assert_eq!(colonnes_brutes(&chemin), DIX_COLONNES);
+        assert_eq!(contenu(&chemin), avant);
+        // Version future : refus, la version n'est pas ramenée à 2.
+        Connection::open(&chemin)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 3;")
+            .unwrap();
+        assert!(matches!(
+            dans_une_transaction(),
+            Err(ErreurJournal::Version(3))
+        ));
+        assert_eq!(version_brute(&chemin), 3);
+        assert_eq!(contenu(&chemin), avant);
+        effacer(&chemin);
+    }
+
     #[test]
     fn migration_refusee_par_un_autre_ecrivain_ne_change_rien() {
         let chemin = chemin_test("migration-occupee");
@@ -4221,13 +4255,18 @@ mod tests {
         let cas: Vec<Cas> = vec![
             (vec![], 16, None, None),
             (vec![], -1, None, None),
+            (vec![1], -16, None, None),
             (vec![], 9, Some(3), None),
+            (vec![], 10, Some(3), None),
+            (vec![], 12, Some(3), None),
             (vec![1], 2, None, None),
             (vec![1], 4, None, None),
             (vec![], 8, None, None),
             (vec![1], 8, Some(1), None),
             (vec![1], 0, Some(3), None),
             (vec![], 8, Some(9), None),
+            (vec![], 8, Some(259), None),
+            (vec![], 8, Some(-1), None),
             (vec![1], 0, None, Some(-1)),
             (vec![0; 9], 1, None, None),
             (vec![0; 12], 0, None, None),
