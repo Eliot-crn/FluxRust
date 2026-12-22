@@ -79,8 +79,8 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 `trames_perdues()` et son statique ; `ErreurJournal::Sqlite` ; `impl From<rusqlite::Error>`. Plus aucune occurrence dans le crate.
 
 ### D6. Ce qui ne change pas
-- Le format du fichier : tables `trames`, `sessions`, `trous`, version 1 (`VERSION_SCHEMA`, `lib.rs:25`), accepté le 21/12/2026.
-- Aucune colonne CAN FD (Q-17) : le format n'est pas rouvert.
+- Le format du fichier : tables `trames`, `sessions`, `trous`, version 1 (`VERSION_SCHEMA`, `lib.rs:25`), accepté le 21/12/2026. **Remplacé par le format v2 : voir D6sexies et ADR-0008.**
+- Colonnes CAN FD (Q-17) : ajoutées par le format v2 (ADR-0008).
 - `handshake` (`lib.rs:1844`) : inchangé.
 
 ### D6bis. API du rejeu (D-07c)
@@ -111,7 +111,7 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 - `pub async fn enregistrer_bus(chemin: PathBuf, flux: &'static str, reglages: ReglagesCapture, horloge: Horloge, abonnement: AbonnementCan, arret: impl Future<Output = ()>, delai_arret: Duration) -> Result<BilanCapture, ErreurCapture>`.
   `arret` : la capture s'arrête quand ce futur se termine (JRN-23) ; `std::future::pending()` = jamais ; pas de borne `Send` (le futur rendu est `Send` si celui de l'appelant l'est).
   `delai_arret` : temps laissé pour écrire ce qui a déjà été lu (JRN-24), sans valeur par défaut. Passé ce délai, le reste est compté perdu (trou `arret_delai`) ; strict : `Err(Perte)`, télémétrie : `Ok` non complet.
-- `FinAbonnement::Panne` (ADR-0007) = trou `relance` de nombre inconnu (NULL), une perte comptée (pas un minimum connu), session `echouee`, `Err(ErreurCapture::Perte)` quel que soit le niveau. Au signal, une fin déjà survenue est lue par `AbonnementCan::fin_constatee` (ADR-0007 D6), sans vider la file.
+- `FinAbonnement::Panne` (ADR-0007) = trou `relance` (depuis D6sexies : `bus_en_panne`) de nombre inconnu (NULL), une perte comptée (pas un minimum connu), session `echouee`, `Err(ErreurCapture::Perte)` quel que soit le niveau. Au signal, une fin déjà survenue est lue par `AbonnementCan::fin_constatee` (ADR-0007 D6), sans vider la file.
 - Échec de la sortie du WAL à l'arrêt : au bilan (`fin_incomplete`), résultat `Ok` (JRN-25).
 - `pub async fn rejouer_bus(chemin: PathBuf, flux: &'static str, reglages: ReglagesRejeu, emetteur: EmetteurCan, echeance: Duration) -> Result<BilanRejeu, ErreurRejeu>` : comme `rejouer`, mais émet sur le bus logiciel ; `echeance` est celle de chaque émission. Expose un type de plus du runtime (`EmetteurCan`).
   `BusArrete` arrête le rejeu (`interrompu`) ; toute autre erreur d'émission est comptée et le rejeu continue, sans nouvel essai. L'écart entre deux trames ne dépend plus du nombre de trames rejouées ; il est calculé sans débordement sur des heures extrêmes.
@@ -127,7 +127,14 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 - Jamais supprimés : le fichier ouvert ; tout nom qui n'est pas exactement `<nom>-AAAA-MM-JJ.db` d'une date réelle (aller-retour par `fichier_du_jour`) ; tout ce qui n'est pas un fichier ordinaire (`symlink_metadata`) ; tout fichier hors du dossier de `base` ; un fichier qui a un `-wal` ou un `-shm` ; les annexes elles-mêmes ; un jour futur.
 - Un échec de suppression est tracé (nom seul), compté dans la passe, jamais une erreur : le bilan et `fin_incomplete` n'en disent rien. `Some(Duration::ZERO)` : `ErreurCapture::Reglage("retention : non nulle")`, avant toute ouverture. Calcul saturant : une rétention énorme ne supprime rien.
 - Limites : un vieux fichier copié à la main au nom du flux est supprimé ; une `Fabric` dont l'époque n'est pas le jour courant écrit dans des fichiers anciens, jugés à l'heure des trames pendant la capture, puis à l'heure système au démarrage suivant ; un rejeu en cours sur un fichier supprimé continue (POSIX) ; un fichier gardé pour cause d'annexe reste jusqu'à la réussite de la fusion ; ni quota ni seuil d'espace libre (JRN-31).
-- Le format du fichier et `VERSION_SCHEMA` (1) ne changent pas.
+- Le format du fichier et `VERSION_SCHEMA` (1) ne changent pas (remplacé par D6sexies).
+
+### D6sexies. Format v2 (ADR-0008, D-13a et D-13b)
+- Format : `user_version` 2, quatre colonnes de plus dans `trames` (`drapeaux`, `dlc_rtr`, `seq`, `session`). `Journal::ouvrir` migre v0 et v1 vers v2 en place ; `ouvrir_lecture` ne migre jamais.
+- `Journal::ecrire_lot` : signature inchangée, accepte les trames FD et distantes, `seq` et `session` NULL ; `ErreurJournal::NonRepresentable` retirée. `Enregistrement` gagne `seq: Option<u64>` et `session: Option<i64>`.
+- `Cause::BusEnPanne` (`bus_en_panne`) ajoutée et écrite pour `FinAbonnement::Panne` (D6quater écrivait `relance`) ; `Cause::NonRepresentable` gardée en lecture, jamais écrite ; `Cause::Relance` ne désigne plus que le démarrage après une session `echouee`.
+- `enregistrer`, `enregistrer_bus`, `module_enregistreur` : signatures inchangées ; FD et distantes enregistrées ; les captures du bus écrivent `seq`, toutes écrivent `session`.
+- `rejouer`, `rejouer_bus`, `module_rejeu` : inchangés, ils lisent v0, v1 et v2.
 
 ## 3. Alternatives rejetées
 
@@ -156,4 +163,4 @@ avec un trou `arret_non_propre` ; une session `echouee` donne un trou `relance` 
 - Nombre d'essais et pause entre essais en strict : à mesurer (Q-06, Q-07, Q-09).
 - Arrêt sur signal et drain borné (JRN-23 à JRN-25), horodatage à la source (JRN-27), quota (JRN-31) : paquet D-07b.
 - Compteur public des échecs de purge dans `BilanCapture` ; quota et seuil d'espace libre (JRN-31) : à décider.
-- Colonnes CAN FD : migration v2 ultérieure, par ADR (Q-17).
+- Colonnes CAN FD : faites par la migration v2 (ADR-0008, D6sexies).
