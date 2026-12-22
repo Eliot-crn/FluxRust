@@ -692,6 +692,7 @@ async fn point_journal(
         ReglagesCapture {
             niveau,
             tentatives: 1,
+            retention: None,
         },
         horloge,
         abo,

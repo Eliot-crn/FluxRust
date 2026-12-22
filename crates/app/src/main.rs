@@ -56,6 +56,9 @@ const _: () = {
 const ECHEANCE_EMISSION: Duration = Duration::from_millis(100);
 const ECART_MAX_REJEU: Duration = Duration::from_secs(10);
 const DISQUE_OCTETS: u64 = 1 << 20;
+// Durée de garde des captures : 24 heures, choix du propriétaire (QP-07), pas une mesure. Sans effet ici :
+// chaque lancement écrit dans un dossier neuf, où rien n'est échu. Les dossiers `run-…` ne sont pas purgés.
+const RETENTION_CAPTURES: Duration = Duration::from_secs(24 * 3600);
 // Strictement plus courtes que `delai_arret` (5 s) des manifestes de `pico-liaison` et `pico-requete`.
 const ECHEANCE_TRAME: Duration = Duration::from_secs(1);
 const ECHEANCE_REMISE: Duration = Duration::from_millis(500);
@@ -329,6 +332,7 @@ fn plan_phase_1(horloge: Horloge, depart: watch::Receiver<bool>) -> Vec<ModuleAL
                 capture: ReglagesCapture {
                     niveau: Niveau::Telemetrie,
                     tentatives: 1,
+                    retention: Some(RETENTION_CAPTURES),
                 },
                 capacite: CAPACITE_ABONNEMENT,
                 horloge,

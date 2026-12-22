@@ -758,6 +758,26 @@ pub struct ReglagesCapture {
     /// En strict : nombre total d'essais d'écriture d'un lot avant l'échec (au moins 1 ; 1 = aucun nouvel essai).
     /// Ignoré en télémétrie.
     pub tentatives: u32,
+    /// Rétention des fichiers du jour de ce flux. `None` : rien n'est jamais supprimé (JRN-30).
+    /// `Some(d)` (non nul) : au démarrage et à chaque changement de jour, les fichiers du jour échus sont
+    /// supprimés. Un fichier du jour `J` couvre `[J 00:00, J+1 00:00[` UTC ; il est échu quand
+    /// `(J + 1) × 86 400 s + d <= instant` (l'égalité supprime), où `instant` est l'heure système, bornée au
+    /// début du jour ouvert (heure des trames). Chaque trame est donc gardée au moins `d`, même si l'heure
+    /// des trames retarde sur l'heure système pendant la capture.
+    /// Jamais supprimés : le fichier ouvert, tout nom qui n'est pas exactement `<nom>-AAAA-MM-JJ.db` d'une
+    /// date réelle, tout ce qui n'est pas un fichier ordinaire (lien symbolique, dossier), tout fichier d'un
+    /// autre dossier, un fichier qui a encore un `-wal` ou un `-shm`, un jour futur. Un échec de suppression
+    /// est tracé et n'arrête pas la capture.
+    ///
+    /// Limites : avec 24 h, le disque porte jusqu'à environ 48 heures de trames ; la purge n'a lieu qu'au
+    /// démarrage et à la rotation (un flux sans trafic garde ses fichiers jusqu'au prochain démarrage) ;
+    /// au démarrage, l'heure système fait foi (une heure fausse en avant supprime trop tôt) ; une `Fabric`
+    /// dont l'époque n'est pas le jour courant écrit dans des fichiers de jours anciens, jugés pendant la
+    /// capture à l'heure des trames, puis à l'heure système au démarrage suivant ; un vieux fichier copié
+    /// à la main au nom du flux est supprimé comme les autres ; un rejeu en cours sur un fichier supprimé
+    /// continue sur POSIX ; un fichier gardé pour cause d'annexe reste jusqu'à la réussite de la fusion ou
+    /// son retrait par le propriétaire ; ni quota ni seuil d'espace libre (JRN-31).
+    pub retention: Option<Duration>,
 }
 
 /// Ce qu'une capture a fait. Compteurs sur toute la capture, tous fichiers du jour confondus.
@@ -1031,6 +1051,15 @@ impl Ecrivain {
         self.suivi.jour = Some(jour);
         self.suivi.session = id;
         self.suivi.etat = EtatSession::Ouverte;
+        if let Some(d) = self.reglages.retention {
+            // L'instant de purge ne dépasse jamais le début du jour ouvert. Les jours des fichiers viennent
+            // de l'heure des trames (pour un bus : `Horloge`, lue une fois puis monotone), qui peut retarder
+            // sur l'heure système (mise en veille, heure corrigée) : sans cette borne, le fichier quitté à
+            // l'instant serait jugé à l'heure système et supprimé avec des trames de quelques secondes.
+            let debut_du_jour = jour.saturating_mul(86_400_000_000);
+            let instant = maintenant_us().min(debut_du_jour);
+            purger(&self.base, self.flux, Some(jour), d, instant);
+        }
         Ok(())
     }
 
@@ -1613,6 +1642,8 @@ pub async fn enregistrer(
 ///   heure murale et peuvent s'écarter si l'heure système est corrigée ;
 /// - une `Fabric` dont l'époque n'est pas le jour courant fait écrire dans le fichier du jour de
 ///   l'enveloppe (rotation existante, par `jour_de(h)`), en plus du fichier ouvert au démarrage ;
+///   avec `retention`, ces fichiers anciens sont jugés à l'heure des trames pendant la capture, puis à
+///   l'heure système au démarrage suivant ;
 /// - `arret` n'a pas de borne `Send` : le futur rendu est `Send` si celui de l'appelant l'est.
 pub async fn enregistrer_bus(
     chemin: PathBuf,
@@ -1648,6 +1679,9 @@ async fn capturer(
 ) -> Result<BilanCapture, ErreurCapture> {
     if reglages.tentatives == 0 {
         return Err(ErreurCapture::Reglage("tentatives : au moins 1"));
+    }
+    if matches!(reglages.retention, Some(d) if d.is_zero()) {
+        return Err(ErreurCapture::Reglage("retention : non nulle"));
     }
     let strict = reglages.niveau == Niveau::Strict;
     // Ouverture hors du thread async : SQLite peut attendre 5 s un autre processus.
@@ -1813,6 +1847,131 @@ async fn apres_panique_async(
             suivi.bilan()
         }
     }
+}
+
+/// Jour UTC que porte le nom de `fichier`, s'il est exactement un fichier du jour de `base`.
+/// Le nom relu est comparé octet pour octet à celui de `fichier_du_jour` : c'est cette comparaison qui décide.
+fn jour_exact_du_fichier(base: &Path, fichier: &Path) -> Option<i64> {
+    let nom = fichier.file_name()?;
+    let prefixe = format!("{}-", base.file_stem()?.to_str()?);
+    let date = nom
+        .to_str()?
+        .strip_prefix(prefixe.as_str())?
+        .strip_suffix(".db")?;
+    let o = date.as_bytes();
+    if o.len() != 10 || o[4] != b'-' || o[7] != b'-' {
+        return None;
+    }
+    let chiffres = |a: usize, b: usize| -> Option<i64> {
+        let t = &o[a..b];
+        t.iter().all(u8::is_ascii_digit).then(|| {
+            t.iter()
+                .fold(0_i64, |acc, c| acc * 10 + i64::from(c - b'0'))
+        })
+    };
+    let (annee, mois, jour_du_mois) = (chiffres(0, 4)?, chiffres(5, 7)?, chiffres(8, 10)?);
+    if !(1..=12).contains(&mois) {
+        return None;
+    }
+    // Les dates impossibles (30 février) sont écartées par l'aller-retour ci-dessous.
+    let jour = numero_du_jour(annee, mois as u32, jour_du_mois as u32);
+    (fichier_du_jour(base, jour).file_name()? == nom).then_some(jour)
+}
+
+/// Vrai si le fichier du jour `jour` est échu à `maintenant_us` : `(jour + 1) × 86 400 s + retention <= maintenant`.
+/// Calcul saturant : au moindre dépassement, rien n'est échu.
+fn echu(jour: i64, maintenant_us: i64, retention: Duration) -> bool {
+    let fin_du_jour = jour
+        .checked_add(1)
+        .and_then(|j| j.checked_mul(86_400_000_000));
+    let retention_us = i64::try_from(retention.as_micros()).ok();
+    match (fin_du_jour, retention_us) {
+        (Some(f), Some(r)) => f
+            .checked_add(r)
+            .is_some_and(|limite| limite <= maintenant_us),
+        _ => false,
+    }
+}
+
+/// Ce qu'une passe de purge a fait. Sert à la trace et aux essais.
+struct Purge {
+    supprimes: u64,
+    echecs: u64,
+}
+
+/// Supprime les fichiers du jour échus de `base`, sauf `jour_ouvert`. Ne rend jamais d'erreur : un échec est
+/// tracé (nom seul) et compté. Seul code du dépôt qui supprime un fichier.
+fn purger(
+    base: &Path,
+    flux: &str,
+    jour_ouvert: Option<i64>,
+    retention: Duration,
+    maintenant_us: i64,
+) -> Purge {
+    let mut purge = Purge {
+        supprimes: 0,
+        echecs: 0,
+    };
+    let fichiers = match fichiers_du_flux(base) {
+        Ok(f) => f,
+        Err(ErreurJournal::Dossier(e)) if e.kind() == std::io::ErrorKind::NotFound => return purge,
+        Err(e) => {
+            eprintln!("[enregistrement] {flux} : rétention : dossier illisible : {e}");
+            purge.echecs += 1;
+            return purge;
+        }
+    };
+    for fichier in fichiers {
+        let Some(jour) = jour_exact_du_fichier(base, &fichier) else {
+            continue;
+        };
+        if Some(jour) == jour_ouvert || !echu(jour, maintenant_us, retention) {
+            continue;
+        }
+        let nom = nom_seul(&fichier);
+        match std::fs::symlink_metadata(&fichier) {
+            Err(e) => {
+                eprintln!("[enregistrement] {flux} : rétention : {nom} illisible : {e}");
+                purge.echecs += 1;
+                continue;
+            }
+            Ok(m) if !m.file_type().is_file() => {
+                eprintln!(
+                    "[enregistrement] {flux} : rétention : {nom} ignoré : pas un fichier ordinaire"
+                );
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let annexe_presente = ["-wal", "-shm"].iter().any(|suffixe| {
+            let mut a = fichier.as_os_str().to_os_string();
+            a.push(suffixe);
+            // Une annexe illisible compte comme présente : dans le doute, on garde.
+            !matches!(std::fs::symlink_metadata(&a), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        });
+        if annexe_presente {
+            eprintln!("[enregistrement] {flux} : rétention : {nom} gardé : encore ouvert ou fusion en échec");
+            purge.echecs += 1;
+            continue;
+        }
+        // Une seule ligne de suppression, la même en essai et en production (D12B-03).
+        let resultat = if cfg!(test) && flux == "purge-echec" {
+            Err(std::io::Error::other("échec simulé"))
+        } else {
+            std::fs::remove_file(&fichier)
+        };
+        match resultat {
+            Ok(()) => {
+                eprintln!("[enregistrement] {flux} : rétention : {nom} supprimé (rétention)");
+                purge.supprimes += 1;
+            }
+            Err(e) => {
+                eprintln!("[enregistrement] {flux} : rétention : {nom} non supprimé : {e}");
+                purge.echecs += 1;
+            }
+        }
+    }
+    purge
 }
 
 /// Fichiers du jour `<nom>-AAAA-MM-JJ.db` de `base`, du plus ancien au plus récent.
@@ -2361,6 +2520,7 @@ fn politique_de(niveau: Niveau) -> Politique {
 /// la quarantaine (erreur d'assemblage). Au signal d'arrêt, une panne ou un débordement déjà survenus
 /// sont constatés sans lire la file (ADR-0007 D6), comme dans `enregistrer_bus`. Aucune trame ni aucun
 /// chemin de dossier dans un `Bilan`, une erreur ou une trace (les traces gardent le nom du fichier).
+/// `capture.retention` : voir `ReglagesCapture` ; `Some` de durée nulle est une erreur de configuration.
 pub fn module_enregistreur(reglages: ReglagesEnregistreur) -> PointEntree {
     point_entree(move |ctx| async move {
         if !nom_valide(reglages.fichier) {
@@ -2507,6 +2667,7 @@ mod tests {
         ReglagesCapture {
             niveau: Niveau::Telemetrie,
             tentatives: 1,
+            retention: None,
         }
     }
 
@@ -2768,6 +2929,373 @@ mod tests {
         assert_eq!(date_du_jour(-1), (1969, 12, 31));
         assert_eq!(date_du_jour(11_016), (2000, 2, 29));
         assert_eq!(date_du_jour(11_017), (2000, 3, 1));
+    }
+
+    // ---- Rétention des fichiers du jour (D-12b, JRN-30) ----
+
+    const JOUR_J: i64 = 20_000;
+    const US_PAR_JOUR: i64 = 86_400_000_000;
+    const VINGT_QUATRE_H: Duration = Duration::from_secs(24 * 3600);
+
+    /// Un dossier neuf, propre à l'essai ; l'essai le retire.
+    fn dossier_purge(nom: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("journal-test-{}-{nom}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn fabriquer(base: &Path, jour: i64) -> PathBuf {
+        let f = fichier_du_jour(base, jour);
+        std::fs::write(&f, b"x").unwrap();
+        f
+    }
+
+    /// Midi du jour `JOUR_J`.
+    fn midi_de_j() -> i64 {
+        JOUR_J * US_PAR_JOUR + US_PAR_JOUR / 2
+    }
+
+    /// Date `AAAA-MM-JJ` d'un jour, pour fabriquer des noms à la main.
+    fn date_de(jour: i64) -> String {
+        let (a, m, d) = date_du_jour(jour);
+        format!("{a:04}-{m:02}-{d:02}")
+    }
+
+    #[test]
+    fn echu_garde_au_moins_la_retention() {
+        let r = VINGT_QUATRE_H;
+        let m = midi_de_j();
+        assert!(!echu(JOUR_J, m, r));
+        assert!(!echu(JOUR_J - 1, m, r));
+        assert!(echu(JOUR_J - 2, m, r));
+        // Minuit exactement : l'égalité supprime J-2, J-1 reste.
+        let minuit = JOUR_J * US_PAR_JOUR;
+        assert!(echu(JOUR_J - 2, minuit, r));
+        assert!(!echu(JOUR_J - 1, minuit, r));
+        assert!(!echu(JOUR_J - 2, minuit - 1, r));
+        assert!(!echu(JOUR_J + 3, m, r));
+    }
+
+    #[test]
+    fn echu_ne_deborde_pas() {
+        assert!(!echu(0, i64::MAX, Duration::MAX));
+        assert!(!echu(JOUR_J, i64::MAX, Duration::MAX));
+        assert!(!echu(i64::MAX, i64::MAX, VINGT_QUATRE_H));
+        assert!(!echu(i64::MIN, i64::MIN, Duration::ZERO));
+        assert!(!echu(
+            i64::MAX / US_PAR_JOUR,
+            i64::MAX,
+            Duration::from_secs(1 << 40)
+        ));
+        assert!(!echu(0, i64::MIN, VINGT_QUATRE_H));
+        // La fin du jour tient dans un i64, la somme avec la rétention non : pas de retour à zéro.
+        assert!(!echu(
+            JOUR_J,
+            midi_de_j(),
+            Duration::from_micros(i64::MAX as u64)
+        ));
+        assert!(echu(0, i64::MAX, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn jour_exact_du_fichier_exige_le_nom_exact() {
+        let base = Path::new("/d/bus.db");
+        for j in [0, 11_016, 11_017, -1, -700_000, -719_528, JOUR_J] {
+            assert_eq!(
+                jour_exact_du_fichier(base, &fichier_du_jour(base, j)),
+                Some(j)
+            );
+        }
+        for nom in [
+            "bus-2026-02-30.db",
+            "bus-2026-13-01.db",
+            "bus-9999-99-99.db",
+            "bus-2026-12-0.db",
+            "bus-2026-12-011.db",
+            "bus-2026-12-01.db-wal",
+            "bus-2026-12-01.db-shm",
+            "bus-2026-12-01.db.bak",
+            "autre-2026-12-01.db",
+            "bus-b-2026-12-01.db",
+            "BUS-2026-12-01.db",
+            "bus-2026-12-01.DB",
+            "bus-+026-12-01.db",
+            "bus.db",
+        ] {
+            assert_eq!(jour_exact_du_fichier(base, Path::new(nom)), None, "{nom}");
+        }
+        assert_eq!(
+            jour_exact_du_fichier(base, Path::new("/d/bus-2026-12-01.db")),
+            Some(20_788)
+        );
+        // Un préfixe voisin : la base `bus` ne revendique pas le fichier de `bus-b`.
+        let voisin = Path::new("/d/bus-b.db");
+        assert_eq!(
+            jour_exact_du_fichier(voisin, Path::new("bus-b-2026-12-01.db")),
+            Some(20_788)
+        );
+        assert_eq!(
+            jour_exact_du_fichier(base, Path::new("bus-b-2026-12-01.db")),
+            None
+        );
+    }
+
+    #[test]
+    fn purge_supprime_les_seuls_fichiers_echus() {
+        let d = dossier_purge("purge-echus");
+        let base = d.join("bus.db");
+        for j in [JOUR_J, JOUR_J - 1, JOUR_J - 2, JOUR_J - 5] {
+            fabriquer(&base, j);
+        }
+        let p = purger(&base, "bus", None, VINGT_QUATRE_H, midi_de_j());
+        assert_eq!((p.supprimes, p.echecs), (2, 0));
+        assert!(fichier_du_jour(&base, JOUR_J).exists());
+        assert!(fichier_du_jour(&base, JOUR_J - 1).exists());
+        assert!(!fichier_du_jour(&base, JOUR_J - 2).exists());
+        assert!(!fichier_du_jour(&base, JOUR_J - 5).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn purge_ne_touche_pas_le_jour_ouvert() {
+        let d = dossier_purge("purge-ouvert");
+        let base = d.join("bus.db");
+        fabriquer(&base, JOUR_J - 5);
+        let p = purger(&base, "bus", Some(JOUR_J - 5), VINGT_QUATRE_H, midi_de_j());
+        assert_eq!((p.supprimes, p.echecs), (0, 0));
+        assert!(fichier_du_jour(&base, JOUR_J - 5).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn purge_ne_touche_pas_les_autres_noms() {
+        let d = dossier_purge("purge-noms");
+        let base = d.join("bus.db");
+        let vieux = date_de(JOUR_J - 5);
+        let noms = [
+            format!("autre-{vieux}.db"),
+            format!("bus-b-{vieux}.db"),
+            "bus-2026-02-30.db".to_string(),
+            format!("bus-{vieux}.db.bak"),
+            "bus-sans-date.db".to_string(),
+            format!("BUS-{vieux}.db"),
+            "bus.db".to_string(),
+        ];
+        for n in &noms {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        let p = purger(&base, "bus", None, VINGT_QUATRE_H, midi_de_j());
+        assert_eq!((p.supprimes, p.echecs), (0, 0));
+        for n in &noms {
+            assert!(d.join(n).exists(), "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_ne_suit_pas_un_lien_symbolique() {
+        let d = dossier_purge("purge-lien");
+        let autre = dossier_purge("purge-lien-cible");
+        let base = d.join("bus.db");
+        let cible = autre.join("cible.txt");
+        std::fs::write(&cible, b"precieux").unwrap();
+        let lien = fichier_du_jour(&base, JOUR_J - 5);
+        std::os::unix::fs::symlink(&cible, &lien).unwrap();
+        let p = purger(&base, "bus", None, VINGT_QUATRE_H, midi_de_j());
+        assert_eq!((p.supprimes, p.echecs), (0, 0));
+        assert!(std::fs::symlink_metadata(&lien)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&cible).unwrap(), b"precieux");
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&autre);
+    }
+
+    #[test]
+    fn purge_ne_sort_pas_du_dossier() {
+        let d = dossier_purge("purge-sortie");
+        let voisin = dossier_purge("purge-sortie-voisin");
+        let base = d.join("bus.db");
+        let sous = d.join("sous");
+        std::fs::create_dir_all(&sous).unwrap();
+        let dans_sous = fabriquer(&sous.join("bus.db"), JOUR_J - 5);
+        let dans_voisin = fabriquer(&voisin.join("bus.db"), JOUR_J - 5);
+        let dossier_nomme = fichier_du_jour(&base, JOUR_J - 6);
+        std::fs::create_dir_all(&dossier_nomme).unwrap();
+        let p = purger(&base, "bus", None, VINGT_QUATRE_H, midi_de_j());
+        assert_eq!((p.supprimes, p.echecs), (0, 0));
+        assert!(dans_sous.exists() && dans_voisin.exists() && dossier_nomme.is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&voisin);
+    }
+
+    #[test]
+    fn purge_garde_un_fichier_avec_annexe() {
+        for (i, suffixe) in ["-wal", "-shm"].into_iter().enumerate() {
+            let d = dossier_purge(&format!("purge-annexe{i}"));
+            let base = d.join("bus.db");
+            let f = fabriquer(&base, JOUR_J - 5);
+            let mut annexe = f.as_os_str().to_os_string();
+            annexe.push(suffixe);
+            let annexe = PathBuf::from(annexe);
+            std::fs::write(&annexe, b"x").unwrap();
+            let p = purger(&base, "bus", None, VINGT_QUATRE_H, midi_de_j());
+            assert_eq!((p.supprimes, p.echecs), (0, 1), "{suffixe}");
+            assert!(f.exists() && annexe.exists(), "{suffixe}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn echec_de_suppression_compte_et_continue() {
+        let d = dossier_purge("purge-echec");
+        let base = d.join("bus.db");
+        let a = fabriquer(&base, JOUR_J - 5);
+        let b = fabriquer(&base, JOUR_J - 6);
+        let p = purger(&base, "purge-echec", None, VINGT_QUATRE_H, midi_de_j());
+        assert_eq!((p.supprimes, p.echecs), (0, 2));
+        assert!(a.exists() && b.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn avec_retention(retention: Option<Duration>) -> ReglagesCapture {
+        ReglagesCapture {
+            retention,
+            ..telemetrie()
+        }
+    }
+
+    /// Fichier d'un vieux jour (aujourd'hui − 3), refermé hors WAL : sans annexe.
+    fn vieux_fichier(chemin: &Path) -> PathBuf {
+        let f = fichier_du_jour(chemin, jour_de(maintenant_us()) - 3);
+        finir(Journal::ouvrir(&f).unwrap()).unwrap();
+        f
+    }
+
+    #[tokio::test]
+    async fn capture_sans_retention_ne_supprime_rien() {
+        let chemin = chemin_test("ret-aucune");
+        effacer(&chemin);
+        let vieux = vieux_fichier(&chemin);
+        for _ in 0..3 {
+            capture_vide(&chemin, avec_retention(None)).await;
+        }
+        assert!(vieux.exists());
+        effacer(&chemin);
+        let _ = std::fs::remove_file(&vieux);
+    }
+
+    #[tokio::test]
+    async fn capture_avec_retention_supprime_au_demarrage() {
+        let chemin = chemin_test("ret-demarrage");
+        effacer(&chemin);
+        let vieux = vieux_fichier(&chemin);
+        let bilan = capture_vide(&chemin, avec_retention(Some(VINGT_QUATRE_H))).await;
+        assert!(bilan.complet(), "{bilan:?}");
+        assert!(!vieux.exists());
+        assert!(du_jour(&chemin).exists());
+        effacer(&chemin);
+        let _ = std::fs::remove_file(&vieux);
+    }
+
+    /// `changer_de_jour` sur un `Ecrivain` d'essai : les heures réelles passent trop vite pour dater des trames.
+    #[test]
+    fn capture_avec_retention_supprime_a_la_rotation() {
+        let d = dossier_purge("ret-rotation");
+        let base = d.join("bus.db");
+        let mut ec = Ecrivain::nouveau(base.clone(), "bus", avec_retention(Some(VINGT_QUATRE_H)));
+        ec.changer_de_jour(10).unwrap();
+        // Créé après le démarrage : seule la rotation peut le retirer.
+        let tardif = fabriquer(&base, 2);
+        assert!(tardif.exists());
+        ec.changer_de_jour(11).unwrap();
+        assert!(!tardif.exists());
+        // L'heure système est loin devant le jour 11 : le jour quitté est jugé au début du jour ouvert.
+        assert!(fichier_du_jour(&base, 10).exists(), "jour quitté : gardé");
+        assert!(fichier_du_jour(&base, 11).exists(), "jour ouvert");
+        ec.changer_de_jour(12).unwrap();
+        assert!(!fichier_du_jour(&base, 10).exists(), "24 h après sa fin");
+        assert!(fichier_du_jour(&base, 11).exists(), "jour quitté : gardé");
+        ec.terminer(false);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn echec_de_purge_n_arrete_pas_la_capture() {
+        let chemin = chemin_test("ret-echec");
+        effacer(&chemin);
+        let vieux = vieux_fichier(&chemin);
+        let (tx, rx) = canal::<CanFrame>(4);
+        drop(tx);
+        let bilan = enregistrer(
+            chemin.clone(),
+            "purge-echec",
+            avec_retention(Some(VINGT_QUATRE_H)),
+            rx,
+        )
+        .await
+        .unwrap();
+        assert!(bilan.complet() && !bilan.fin_incomplete, "{bilan:?}");
+        assert!(vieux.exists());
+        effacer(&chemin);
+        let _ = std::fs::remove_file(&vieux);
+    }
+
+    #[tokio::test]
+    async fn retention_nulle_est_refusee() {
+        let chemin = chemin_test("ret-nulle");
+        effacer(&chemin);
+        let vieux = vieux_fichier(&chemin);
+        // Source fermée : si le contrôle saute, l'essai échoue au lieu d'attendre sans fin.
+        let (tx, rx) = canal::<CanFrame>(4);
+        drop(tx);
+        let r = enregistrer(
+            chemin.clone(),
+            "bus",
+            avec_retention(Some(Duration::ZERO)),
+            rx,
+        )
+        .await;
+        assert!(matches!(r, Err(ErreurCapture::Reglage(_))));
+        assert!(!du_jour(&chemin).exists());
+        assert!(vieux.exists());
+        let _ = std::fs::remove_file(&vieux);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_applique_la_retention() {
+        for (retention, attendu_present) in [(Some(VINGT_QUATRE_H), false), (None, true)] {
+            let m = montage(
+                if attendu_present {
+                    "ret-non"
+                } else {
+                    "ret-oui"
+                },
+                &["capture"],
+                false,
+            )
+            .await;
+            let vieux = vieux_fichier(&m.chemin());
+            let o = lancer(
+                &m,
+                vec![a_lancer(
+                    "enreg",
+                    &M_ENREG,
+                    "capture",
+                    module_enregistreur(ReglagesEnregistreur {
+                        capture: avec_retention(retention),
+                        ..reglages_enreg(&m)
+                    }),
+                )],
+            );
+            en_marche(&o, "enreg").await;
+            assert_eq!(vieux.exists(), attendu_present);
+            o.arreter().await;
+            fin_montage(m);
+        }
     }
 
     #[test]
@@ -3508,6 +4036,7 @@ mod tests {
         ReglagesCapture {
             niveau: Niveau::Strict,
             tentatives,
+            retention: None,
         }
     }
 
@@ -3584,6 +4113,7 @@ mod tests {
         let reglages = ReglagesCapture {
             niveau: Niveau::Strict,
             tentatives: 0,
+            retention: None,
         };
         let r = enregistrer(chemin.clone(), "bus", reglages, rx).await;
         assert!(matches!(r, Err(ErreurCapture::Reglage(_))));
@@ -4765,6 +5295,7 @@ mod tests {
         let reglages = ReglagesCapture {
             niveau: Niveau::Telemetrie,
             tentatives: 0,
+            retention: None,
         };
         let r = enregistrer_bus(
             chemin.clone(),
@@ -6549,6 +7080,7 @@ mod tests {
                     capture: ReglagesCapture {
                         niveau: Niveau::Telemetrie,
                         tentatives: 0,
+                        retention: None,
                     },
                     ..reglages_enreg(&m)
                 }),
