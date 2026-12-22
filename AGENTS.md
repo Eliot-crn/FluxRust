@@ -51,7 +51,7 @@ cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
-cargo +1.85 check --workspace --locked
+cargo +1.89 check --workspace --locked
 ```
 
 Attendu : 681 tests réussis, 0 échec (8 app, 20 core, 7 pack-modele, 40 pack-pico-liaison, 32 pack-pico-requete, 400 runtime, 174 journal), plus 13 ignorés : les mesures M0 à M8 de `crates/app/tests/mesures.rs`. Total et détail par crate lus dans la sortie de `cargo test --workspace --locked --offline` à `426eb9d` (22/12/2026, après les fusions de D-14a, D-15 et D-14b) : la somme retombe sur 681. Les 8 de `app` : 5 dans `src/main.rs` et 3 essais non ignorés de `tests/mesures.rs`.

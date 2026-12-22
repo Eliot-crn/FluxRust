@@ -5,11 +5,11 @@ members = ["crates/core", "crates/app", "crates/journal", "crates/runtime", "pac
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 fluxrust-core = { path = "crates/core" }
 fluxrust-runtime = { path = "crates/runtime" }
 # bundled : SQLite compilé avec le projet, fichier local, aucun serveur.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }

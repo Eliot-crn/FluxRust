@@ -16,7 +16,7 @@ Un pack est intégré au workspace et déclaré par son manifeste ; il n'est ni 
 
 ## 2. Avant de commencer
 
-- Rust 1.85 ou plus récent, `cargo`, et un compilateur C (SQLite est embarqué dans `journal`, compilé avec le workspace).
+- Rust 1.89 ou plus récent, `cargo`, et un compilateur C (SQLite est embarqué dans `journal`, compilé avec le workspace).
 - Dépôt sain : `cargo test --workspace --locked` (compte attendu : `AGENTS.md` §5).
 - Le modèle est `packs/modele/` : `Cargo.toml`, `src/lib.rs`, `tests/conformite.rs`.
 - À lire : `docs/MODULE_CONTRACTS.md` §3, §5, §6, §9 et la « Liste d'audit des packs ». Les valeurs chiffrées du modèle sont des exemples, pas des cibles (Q-43, OWN-08).

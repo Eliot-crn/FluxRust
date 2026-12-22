@@ -102,4 +102,5 @@ Réponses aux questions QP-01 à QP-18 de `PROFILES_AND_VALUES.md` (D-09b ; trac
 | C-02 | Langue | Français pour docs, ADR, commentaires, messages. Le plan reste en anglais. | DECIDED |
 | C-03 | Ports DoIP | Sans objet : aucun protocole réel (Q-14), donc aucun port. Tout port futur demande l'accord du propriétaire. | DECIDED |
 | C-04 | MSRV | 1.78 retenue d'abord, puis invalidée par l'essai (tokio 1.54.2 exige 1.85). Décision finale : `rust-version` = 1.85, vérifiée (check + 36 tests). | DECIDED, appliqué |
+| C-04b | MSRV | Note du 22/12/2026 : `rust-version` passe de 1.85 à 1.89 (D-16), car `rusqlite` 0.41 (SQLite 3.54.1) corrige RUSTSEC-2026-0459 ; C-04 reste l'historique. | DECIDED, appliqué |
 | C-05 | Nom du plan | Le plan reste `FLUXRUST_MASTER_DEVELOPMENT_v2.2.md`, non versionné, local seulement. | DECIDED |
