@@ -1,5 +1,6 @@
 //! Mesures D-09a et D-12c : outillage et première courbe. Les mesures sont `#[ignore]` ; commande :
-//! `cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1`.
+//! `cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite`
+//! (M5b, plus de 30 s, se lance seul avec `--exact m5_registre_profondeur_limite`).
 //! Une ligne par résultat sur la sortie standard : `MESURE;<mesure>;<champ>=<valeur>;…`.
 //! Ce fichier mesure : il ne propose et ne fixe aucune valeur (Q-43). Les constantes ci-dessous sont des
 //! entrées de mesure, ni des cibles, ni des valeurs par défaut, ni des seuils du produit.

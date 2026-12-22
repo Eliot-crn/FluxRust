@@ -126,7 +126,7 @@ Contrôle : chaque point, par relecture et par recherche de motifs sur les fichi
 ### Pas 8. L'assembler dans `app`
 Fichiers réels : `crates/app/Cargo.toml` (une ligne : `fluxrust-pack-<nom> = { path = "../../packs/<nom>" }`, sous `[dependencies]`, jamais `[dev-dependencies]`) et `crates/app/src/main.rs`. Un `ModuleALancer` par instance réunit l'`Inscription` (instance, manifeste, liaisons), le point d'entrée et la configuration.
 
-`crates/app/src/main.rs`, lignes 265 à 280 (`module` construit un `ModuleALancer` ; `liaison_pico`, lignes 282 à 297, l'appelle avec le `MANIFESTE` du pack et la liaison de son rôle `bus`) :
+`crates/app/src/main.rs`, lignes 281 à 296 (`module` construit un `ModuleALancer` ; `liaison_pico`, lignes 298 à 313, l'appelle avec le `MANIFESTE` du pack et la liaison de son rôle `bus`) :
 ```rust
 fn module(
     instance: &str,
@@ -154,7 +154,7 @@ Deux packs se relient par l'assemblage seul, sans dépendance de code (ADR-0004 
 
 Le fournisseur appelle `ctx.pret()` **avant** d'attendre son lien : ses consommateurs ne sont lancés qu'ensuite (`readmeIA.md` §6, « Fournir un lien »). Deux lignes d'assemblage suffisent :
 
-`crates/app/src/main.rs`, lignes 299 à 304 (la liaison du rôle `lien` du consommateur) :
+`crates/app/src/main.rs`, lignes 315 à 320 (la liaison du rôle `lien` du consommateur) :
 ```rust
 fn lien_pico(instance: &str) -> Liaison {
     Liaison {
@@ -164,7 +164,7 @@ fn lien_pico(instance: &str) -> Liaison {
 }
 ```
 
-L'autre ligne est le lien lui-même : un `LienAssemble { ressource: "<instance>.pico", genre: GenreLien::Memoire(REGLAGES_LIEN) }` par instance fournisseuse, dans `Ressources.liens` (`crates/app/src/main.rs`, lignes 434 à 437). Le même pack tourne sur un autre lien sans être modifié : il suffit de changer le `genre` du `LienAssemble` (`GenreLien::Virtuel { .. }` au lieu de `GenreLien::Memoire(..)`, MOD-32 ; `readmeIA.md` §7).
+L'autre ligne est le lien lui-même : un `LienAssemble { ressource: "<instance>.pico", genre: GenreLien::Memoire(REGLAGES_LIEN) }` par instance fournisseuse, dans `Ressources.liens` (`crates/app/src/main.rs`, lignes 451 à 454). Le même pack tourne sur un autre lien sans être modifié : il suffit de changer le `genre` du `LienAssemble` (`GenreLien::Virtuel { .. }` au lieu de `GenreLien::Memoire(..)`, MOD-32 ; `readmeIA.md` §7).
 
 ## 5. Ce qui surprend
 
@@ -209,7 +209,7 @@ Ces nombres sont des repères validés par le propriétaire le 22/12/2026. Ce ne
 - Un bus, un émetteur, un abonné, des trames de 8 octets, sans filtre.
 - Essais courts : 1 s par répétition pour le bus, deux passes de trois répétitions. Aucun essai de longue durée.
 - Machine plus calme, pas isolée : charge de 1,4 à 1,7.
-- Voie d'émission seulement : rien n'est mesuré en réception (VAL-05 à VAL-08). La correction D-11a est faite, après ces mesures : rien n'a été remesuré depuis.
+- Voie d'émission seulement : aucun repère validé en réception. La correction D-11a est faite et la réception a été remesurée le 22/12/2026 ; les valeurs qui en sortent sont proposées, pas validées (VAL-05 à VAL-08, VAL-44 à VAL-55, QP-16 dans `docs/PROFILES_AND_VALUES.md`). Elles n'entrent dans cette section qu'après la réponse du propriétaire.
 - Rien au-delà du profil stress.
 - C2 : un émetteur, un abonné de télémétrie de capacité 1 024, `capacite_emission` 16, `delai_frein` nul, trame de 8 octets.
 - C3 : `delai_frein` de 10 s, `enregistrer_bus`, émission en boucle fermée, SQLite `synchronous = FULL`, btrfs sur NVMe.
@@ -234,8 +234,8 @@ Pour un abonné de télémétrie, prévois 64 trames au moins (VAL-22). C'est un
 
 - Débit d'écriture le plus bas constaté : 39 318 trames par seconde en strict (VAL-27), 44 386 en télémétrie (VAL-28).
 - Le journal suit le profil stress (VAL-29). Il a été mesuré seul, pas pendant qu'un bus émet à ce débit.
-- Plancher du délai d'arrêt : 26 355 663 ns, soit 26,4 ms (VAL-31), pour une clôture par `Ferme`. L'arrêt sur signal n'est pas mesuré. Le démonstrateur garde 2 s.
-- La garde des captures est de 24 heures : c'est le choix du propriétaire (QP-07), pas une mesure. Pour l'ordre de grandeur du disque, vois `docs/PROFILES_AND_VALUES.md` §7.2.
+- Plancher du délai d'arrêt : 26 355 663 ns, soit 26,4 ms (VAL-31), pour une clôture par `Ferme`. L'arrêt sur signal a été mesuré le 22/12/2026 : 24,7 ms au pire, sous ce plancher ; valeur proposée, pas validée (VAL-56, QP-17). Le démonstrateur garde 2 s.
+- La garde des captures est de 24 heures, au sens « au moins 24 heures » : chaque trame est gardée au moins 24 heures, donc le disque porte jusqu'à environ 48 heures. C'est le choix du propriétaire (QP-07, confirmé le 22/12/2026), pas une mesure. Pour l'ordre de grandeur du disque, vois `docs/PROFILES_AND_VALUES.md` §7.2.
 
 ### Échange Pico (C4)
 

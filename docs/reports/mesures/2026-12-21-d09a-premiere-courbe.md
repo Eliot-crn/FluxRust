@@ -233,6 +233,8 @@ Une session = `ouvrir_session` puis `clore_session` (deux validations). Durées 
 
 ### 4.8 M5b (`m5_registre_profondeur_limite`, destructif, lancé seul)
 
+> **Note du 22/12/2026 : caduc depuis D-11b, voir le rapport du 22/12** ([`2026-12-22-reception-arret-registre.md`](2026-12-22-reception-arret-registre.md) §3.3). Le parcours du registre est itératif depuis la fusion `a29c9f2` : la pile ne déborde plus, l'essai n'est plus destructif. Le texte ci-dessous est gardé tel quel.
+
 Fil de 2 Mio de pile, ordre inverse, `N` doublé depuis 1 000. Extrait de la sortie brute (lignes `tentee` de 1 000 à 8 000 omises), dernières lignes de la commande :
 
 ```

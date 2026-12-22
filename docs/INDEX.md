@@ -17,8 +17,8 @@ Spécifications et décisions (les fichier:ligne cités dans les documents des p
 - `CAN_FABRIC_SPEC.md` — bus CAN logiciel et bus virtuel déterministe (FAB-01 à FAB-26).
 - `decisions/ADR-0004-carte-des-protocoles-et-pack-exemple.md` — carte des 7 familles de protocoles, protocole d'exemple Pico (tient lieu de `PROTOCOL_MODULES.md`).
 - `DEMONSTRATOR_AND_BENCHMARKS.md` — démonstrateur SDK et méthode de mesure.
-- `PROFILES_AND_VALUES.md` — profils, latences et valeurs proposés à partir de la campagne au calme de D-09a (D-09b). Réponses du propriétaire à QP-01 à QP-15 reçues le 22/12/2026 : valeurs validées comme repères (QP-14), aucune encore dans le code.
-- `DECISIONS_ATTENDUES.md` — résumé d'une page pour le propriétaire : les quinze questions sur `PROFILES_AND_VALUES.md`, en langage simple, et la trace de ses réponses du 22/12/2026.
+- `PROFILES_AND_VALUES.md` — profils, latences et valeurs proposés à partir de la campagne au calme de D-09a (D-09b). Réponses du propriétaire à QP-01 à QP-15 reçues le 22/12/2026 : valeurs validées comme repères (QP-14) ; dans le code depuis D-12a et D-12b : le plancher VAL-31 et la rétention de 24 heures, dans `crates/app` seulement. Complété le 22/12/2026 : profils et latences de réception et arrêt sur signal proposés (VAL-05 à VAL-08, VAL-44 à VAL-56), questions QP-16 et QP-17 sans réponse.
+- `DECISIONS_ATTENDUES.md` — résumé d'une page pour le propriétaire : les quinze questions sur `PROFILES_AND_VALUES.md`, en langage simple, et la trace de ses réponses du 22/12/2026 ; en fin de document, les deux questions nouvelles QP-16 et QP-17, sans réponse.
 - `decisions/ADR-0005-api-du-journal-v1.md` — API publique du journal v1 (erreurs sans SQLite, capture, sessions, trous).
 - `decisions/ADR-0006-delai-de-demarrage-et-cascade.md` — délai de démarrage au manifeste et cascade `Degrade`.
 - `decisions/ADR-0007-fin-abonnement-panne.md` — fin d'un abonnement : distinguer la panne du bus de son arrêt.
@@ -33,6 +33,7 @@ Rapports :
 - `reports/mesures/` — relevés de mesure, chacun avec sa sortie brute :
   - `2026-12-21-d09a-premiere-courbe.md` — outillage et première courbe (D-09a), machine non isolée ;
   - `2026-12-21-d09a-campagne-calme.md` — la même campagne, machine au calme ;
+  - `2026-12-22-reception-arret-registre.md` — M1 en réception refaite après D-11a, M6 (arrêt de l'enregistreur sur signal), M5b refait après D-11b ; remplace les §4.1 et §4.8 des deux rapports du 21/12 ;
   - `2026-12-19-mesures-anterieures.md` — mesures du banc externe et de l'ancien code, non refaites (sans sortie brute).
 
 Doc humaine : `../README.md`. CI (non exécutée, dépôt local) : `../.github/workflows/ci.yml`.

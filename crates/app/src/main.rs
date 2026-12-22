@@ -45,7 +45,7 @@ const DELAI_DEMARRAGE: Duration = Duration::from_secs(30);
 const DELAI_ARRET_CAPTURE: Duration = Duration::from_secs(2);
 const _: () = {
     /// Plancher du délai d'arrêt de la capture (VAL-31, repère) : pire clôture mesurée, 26,4 ms, fin par
-    /// `Ferme`. L'arrêt sur signal n'est pas encore mesuré.
+    /// `Ferme`. Arrêt sur signal mesuré en D-12c : au plus 24,7 ms au calme (VAL-56, proposé).
     const PLANCHER_ARRET_CAPTURE: Duration = Duration::from_nanos(26_355_663);
     assert!(
         PLANCHER_ARRET_CAPTURE.as_nanos() <= DELAI_ARRET_CAPTURE.as_nanos()

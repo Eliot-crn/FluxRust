@@ -38,14 +38,14 @@ Dépendances : `tokio` (workspace, option `signal` pour Ctrl+C : elle ajoute `si
 Les lignes de contrôle complètes (CI locale, MSRV, doc) sont dans `AGENTS.md` §5.
 ```
 cargo build
-cargo test --workspace            # attendu : 626 tests OK et 10 ignorés, les mesures (détail par crate : AGENTS.md §5)
+cargo test --workspace            # attendu : 647 tests OK et 11 ignorés, les mesures M0 à M6 (détail par crate : AGENTS.md §5)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # se termine seul par "démonstration complète", code 0 (contrôle : AGENTS.md §5)
 ```
 Avant de committer : fmt + clippy + tests doivent passer.
 
-Mesures, hors contrôles (machine au repos ; M5b seul et `MESURE_REDUITE` : `AGENTS.md` §5) :
+Mesures, hors contrôles (machine au repos ; `--skip` écarte M5b, qui se lance seul et dure plus de 30 s sans plus rien casser depuis D-11b ; M5b seul et `MESURE_REDUITE` : `AGENTS.md` §5) :
 ```
 cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite
 ```
@@ -125,7 +125,7 @@ Enregistrer (flux) :
 - `async fn enregistrer(chemin: PathBuf, flux: &'static str, reglages: ReglagesCapture, rx) -> Result<BilanCapture, ErreurCapture>` : écrit par lots (≤ 256 par transaction) hors thread async, en lisant pendant l'écriture ; `synchronous = FULL` : une coupure de courant ne perd pas les lots déjà écrits, mais les écritures sont plus lentes.
 - Horodatage = heure de dépilement du flux, pas de réception sur le bus (JRN-27) ; il est comprimé sous charge.
 - Strict = échec à la première perte (`Err(Perte { cause, bilan })`, session `echouee`) ; télémétrie = la capture continue ; dans les deux cas chaque perte est une ligne de `trous`.
-- `ReglagesCapture { niveau, tentatives }` : `tentatives` ≥ 1 (essais d'écriture d'un lot en strict) ; 0 = `ErreurCapture::Reglage`.
+- `ReglagesCapture { niveau, tentatives, retention }` : `tentatives` ≥ 1 (essais d'écriture d'un lot en strict) ; 0 = `ErreurCapture::Reglage`. `retention: Option<Duration>` (D-12b, JRN-30), sans valeur par défaut : `None` = rien n'est supprimé ; `Some(d)` = purge des fichiers du jour échus (§8.1) ; `Some(Duration::ZERO)` = `ErreurCapture::Reglage`.
 - `BilanCapture { session, etat, compteurs, trous, fin_incomplete, fusions_en_echec }` + `complet()` ; `observees = commitees + perdues`.
 - `ErreurCapture` : `Reglage`, `Ouverture(ErreurJournal)`, `Perte { cause, bilan }` (aussi pour une panique de la tâche d'écriture, cause `PaniqueEcriture`).
 - Une session par fichier du jour. Au démarrage : fusion des `-wal`, session `ouverte` laissée par un arrêt brutal passée à `interrompue`, trou `relance` après une session `echouee`. `Journal::derniere_trame(flux)` rend `(id, horodatage)` de la dernière trame.
@@ -181,6 +181,7 @@ Handshake :
 - Il affiche les compteurs, vérifie quatre constats et se termine seul ; code 1 sur préparation impossible, assemblage refusé ou écart ; Ctrl+C : « arrêt demandé », code 0.
 - Fonctions de `main.rs` : `demonstration(dossier, arret) -> Result<Releve, String>`, `ecarts(&Faits) -> Vec<String>`, `afficher(&Releve)`, `demandeur(depart) -> PointEntree` (module écrit dans `app`, sous `pico_requete::MANIFESTE`).
 - Bases dans `<dossier courant>/donnees/demonstration/run-<secondes>-<pid>/`. Valeurs chiffrées de démonstration, pas des cibles (Q-43).
+- Constantes de `main.rs` issues des repères (D-12a, D-12b) : `PLANCHER_ARRET_CAPTURE` (26 355 663 ns, VAL-31), dans un bloc `const _` dont l'assertion de compilation exige `PLANCHER_ARRET_CAPTURE <= DELAI_ARRET_CAPTURE < DELAI_ARRET_MODULE` : descendre `DELAI_ARRET_CAPTURE` sous le plancher ne compile plus. `RETENTION_CAPTURES` = 24 heures (QP-07), sans effet dans le démonstrateur : chaque lancement écrit dans un dossier neuf, et les dossiers `run-…` ne sont pas purgés.
 
 ## 6. Recettes
 Les recettes d'assemblage se lisent avec `crates/app/src/main.rs` ; pour un pack, le chemin suivi pas à pas est `docs/GUIDE_DEVELOPPEUR.md`.
@@ -226,14 +227,14 @@ Besoin `config.lire`, valeurs dans `ModuleALancer.config`, lecture par `ctx.conf
 ### Enregistrer un bus comme module (D-07b3)
 1. Un `static` par manifeste : `journal::manifeste_enregistreur(budgets, delai_arret, delai_demarrage)` ; budgets `sessions` ≥ 2, `file_entree` ≥ `capacite`, `disque_octets` non nul.
 2. Un `ModuleALancer` dont l'`Inscription` lie `ROLE_BUS` à un bus et `ROLE_ESPACE` à un `Espace` (dossier absolu, créé par l'assemblage hors du thread async).
-3. `entree: journal::module_enregistreur(ReglagesEnregistreur { .. })`, avec `horloge` = celle passée à `Fabric::new`.
+3. `entree: journal::module_enregistreur(ReglagesEnregistreur { .. })`, avec `horloge` = celle passée à `Fabric::new` ; son champ `capture` est un `ReglagesCapture { niveau, tentatives, retention }` : écrire `retention: None` (rien n'est supprimé) ou `Some(durée)` (dans `app` : `Some(RETENTION_CAPTURES)`, 24 heures).
 4. Rejeu : `manifeste_rejeu` et `module_rejeu`, liés à un **autre** bus. Voir `crates/app/src/main.rs`.
 
 ### Enregistrer un flux (hors module)
 ```rust
 let dossier = journal::Dossier::ouvrir("donnees")?;   // ou .expect
 let fichier = dossier.fichier("enregistreur")?;
-let reglages = journal::ReglagesCapture { niveau: journal::Niveau::Telemetrie, tentatives: 1 };
+let reglages = journal::ReglagesCapture { niveau: journal::Niveau::Telemetrie, tentatives: 1, retention: None };
 let (_suivi, fin) = superviser(reglages_module, adapter(move || { let rx = pour_journal.subscribe(); let (f, r) = (fichier.clone(), reglages); async move { journal::enregistrer(f, "bus", r, rx).await.map(|_| ()).map_err(|e| e.to_string()) } }));
 ```
 Le canal du flux se crée avec `canal::<CanFrame>(65_536)` (voir §5.3, capacité et rafale). `enregistrer` rend un `BilanCapture` : `adapter` attend `Result<(), String>`, d'où la conversion.
@@ -298,6 +299,7 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Les bases vont sous `dossier("etiquette")` (`CARGO_TARGET_TMPDIR`) et sont effacées par `effacer` (raison : §8.8).
 - Émetteur et abonné ont des identités différentes.
 - Aucune valeur proposée (Q-43).
+- Onze essais `#[ignore]`, M0 à M6. M6 (`m6_enregistreur_arret_sur_signal`, D-12c) mesure l'arrêt de l'enregistreur sur signal. M5b (`m5_registre_profondeur_limite`) n'est plus destructif depuis D-11b : il finit sur `etat=limite_de_temps`, code 0.
 
 ## 8. Pièges connus
 
@@ -311,7 +313,10 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Copier un `.db` sans son `-wal` perd les dernières trames : le rejeu le signale dans `fichiers_en_wal` du bilan.
 - Après un arrêt brutal, ou avec `enregistrer` (sans arrêt sur signal), les dernières trames peuvent être dans `-wal` : copier `.db`, `-wal`, `-shm` ensemble. Le démarrage suivant fusionne le `-wal` (point de contrôle).
 - Le module enregistreur sur le bus s'arrête sur signal et sort du WAL (JRN-23, JRN-24, D-07b2, D-07b3) ; les trames encore en file au signal d'arrêt ne sont pas écrites.
-- Rien ne supprime les anciens fichiers : un fichier par jour s'accumule. Les supprimer à la main ou par une tâche planifiée.
+- Rétention (D-12b, JRN-30) : avec `retention: None`, rien ne supprime les anciens fichiers, un fichier par jour s'accumule. Avec `Some(d)`, la purge tourne au démarrage de la capture et à chaque rotation (changement de jour), jamais entre les deux.
+- Rétention : `Some(24 h)` veut dire **au moins** 24 heures (confirmé par le propriétaire le 22/12/2026). Un fichier du jour n'est supprimé que quand sa dernière trame possible a plus de 24 heures : le disque porte jusqu'à environ 48 heures de captures. Prévoir le disque pour 48 heures, pas 24.
+- Rétention : la purge ne touche jamais le fichier ouvert, un nom qui n'est pas exactement un fichier du jour du flux, un lien, un dossier, ni un fichier accompagné d'un `-wal` ou d'un `-shm` : ces derniers sont gardés, sans limite de durée (une capture mal fermée reste sur le disque). Un échec de suppression est tracé, jamais une erreur.
+- Rétention : un nom de module finissant par une date peut coïncider avec un fichier du jour d'un autre flux du même dossier (D12B-02, ouvert) : un dossier par flux, ou pas de date en fin de nom. La durée de suppression d'un gros fichier à la rotation n'est pas mesurée (D12B-09).
 - Un horodatage vient de l'horloge système : un recul de l'horloge peut réduire un écart à 0 (géré), un saut en avant est plafonné à 10 s au rejeu.
 - `enregistrer_bus` : choisir la politique de l'abonnement selon `reglages.niveau` (strict avec strict, télémétrie avec télémétrie).
 - `enregistrer_bus` : un trou `Perte(n)` est daté à la lecture, donc après les trames qui le suivent.
@@ -344,7 +349,7 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Bus relancé : les trames reçues pendant la panne sont perdues sans être comptées.
 - `Instantane.abonnements` peut compter des abonnements lâchés (purge amortie, plancher 16).
 - `reveils_en_panique` non nul = un module a un `Waker` qui panique : à chercher à l'audit du pack. `abonner` s'appelle dans le runtime tokio.
-- Bus virtuel en horloge réelle : `recv` passe par la minuterie tokio même à latence nulle, jusqu'à 1 ms par réception (D09A-01, `virtuel.rs:388-393`).
+- Bus virtuel en horloge réelle : depuis D-11a, `recv` ne passe plus par la minuterie tokio quand l'échéance de la trame est déjà passée (D09A-10 corrigé). Avec une latence réglée non nulle, l'attente passe toujours par la minuterie, qui arrondit à la milliseconde supérieure.
 - `filtrees` d'un bus compte un refus par abonné : 3 trames de bruit refusées par les deux liaisons donnent 6. L'enregistreur, sans filtre, les prend (138 observées) (D-08d).
 
 ### 8.4 Liens
@@ -420,7 +425,7 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Configuration depuis fichier.
 - Quota disque du journal (Q-41).
 - Contrôle « bus du rejeu ≠ bus enregistré ».
-- Valeurs chiffrées et profils (D-09b).
+- Valeurs chiffrées et profils : repères validés pour l'émission, le journal et Pico (D-09b, guide §8) ; profils et latences de réception et arrêt sur signal proposés, en attente du propriétaire (QP-16, QP-17, `docs/PROFILES_AND_VALUES.md`).
 - Chiffrement des données enregistrées.
 - Le démonstrateur ne prouve rien sur du matériel (tout est en mémoire) ni sur les performances (les durées observées ne sont pas des mesures, D-09a).
 - Les étapes 6 à 8 du plan §16.4 (pannes injectées, module sans droit, conformité) sont prouvées par des essais, pas par le binaire.
