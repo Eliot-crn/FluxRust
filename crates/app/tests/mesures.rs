@@ -1,6 +1,6 @@
 //! Mesures D-09a, D-12c et D-15 : outillage et première courbe. Les mesures sont `#[ignore]` ; commande :
 //! `cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite --skip m8_purge_gros_fichier_a_la_rotation`
-//! (M5b, plus de 30 s, se lance seul avec `--exact m5_registre_profondeur_limite` ; M7, le journal v2 en
+//! (M5b, environ 1,2 Go de mémoire au sommet, se lance seul avec `--exact m5_registre_profondeur_limite` ; M7, le journal v2 en
 //! FD, se relance seul avec `--exact m7_journal_v2_trames_fd`).
 //! M8 se lance seul : `... --ignored --nocapture --exact m8_purge_gros_fichier_a_la_rotation`. Il écrit
 //! environ 113 Gio par campagne, 16 Gio au plus à la fois, sous `target/tmp` (`CARGO_TARGET_TMPDIR`).
@@ -2117,8 +2117,9 @@ fn m5_registre_duree_selon_la_profondeur() {
     }
 }
 
-/// Lancé seul (`--exact`) : il dure plus de 30 s. Depuis D-11b, le parcours est itératif : l'essai
-/// finit sur `etat=limite_de_temps` (le fil de mesure reste détaché jusqu'à la fin du processus).
+/// Lancé seul (`--exact`) : jusqu'à 1 024 000 inscriptions, environ 1,2 Go de mémoire au sommet. Depuis D-14b,
+/// `verifier` est linéaire : l'essai finit sur `etat=borne_atteinte_sans_debordement` (quelques secondes) ;
+/// `etat=limite_de_temps` ne sort plus que sur une machine très lente.
 /// Ordre inverse : c'est lui qui descend en profondeur.
 #[test]
 #[ignore]

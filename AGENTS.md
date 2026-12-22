@@ -54,19 +54,25 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo +1.85 check --workspace --locked
 ```
 
-Attendu : 670 tests réussis, 0 échec (7 app, 19 core, 7 pack-modele, 40 pack-pico-liaison, 32 pack-pico-requete, 394 runtime, 171 journal), plus 11 ignorés : les mesures M0 à M6 de `crates/app/tests/mesures.rs`. Total mesuré par `cargo test` à `1e2f7cc` (22/12/2026, après la fusion de D-13) ; détail par crate compté par `grep -rE '^\s*#\[(tokio::)?test' <crate> --include='*.rs'`, moins les `#[ignore]` : la somme retombe sur 670.
+Attendu : 681 tests réussis, 0 échec (8 app, 20 core, 7 pack-modele, 40 pack-pico-liaison, 32 pack-pico-requete, 400 runtime, 174 journal), plus 13 ignorés : les mesures M0 à M8 de `crates/app/tests/mesures.rs`. Total et détail par crate lus dans la sortie de `cargo test --workspace --locked --offline` à `426eb9d` (22/12/2026, après les fusions de D-14a, D-15 et D-14b) : la somme retombe sur 681. Les 8 de `app` : 5 dans `src/main.rs` et 3 essais non ignorés de `tests/mesures.rs`.
 `cargo run -p fluxrust --locked` se termine seul (moins d'une seconde sur ce poste, ce n'est pas une mesure). Contrôle : dernière ligne de la sortie standard « démonstration complète », code 0. Un écart à l'un des quatre constats donne « démonstration en échec », l'écart sur la sortie d'erreur et le code 1. Ctrl+C donne « arrêt demandé », code 0. Il écrit un dossier neuf `donnees/demonstration/run-<secondes>-<pid>/` sous le dossier courant (ignoré par git depuis la racine) et ne supprime rien : les dossiers s'accumulent, à retirer par le propriétaire. Les lignes `bus N : Actif -> Arrete` de la sortie d'erreur viennent de la `Fabric` : ne rien en exiger.
 Un contrôle non lancé se déclare « NON EXÉCUTÉ » avec la raison, jamais « OK ».
 Le job Windows de `ci.yml` (compilation seulement) n'est pas repris ici : aucun support Windows promis.
 
-Mesures (D-09a, D-12c) : hors contrôles, machine au repos, jamais en débogage.
+Mesures (D-09a, D-12c, D-15) : hors contrôles, machine au repos, jamais en débogage.
 
 ```
-cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite
+cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite --skip m8_purge_gros_fichier_a_la_rotation
 cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --exact m5_registre_profondeur_limite
+cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --exact m7_journal_v2_trames_fd
+cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --exact m8_purge_gros_fichier_a_la_rotation
 ```
 
-La première ligne lance tout sauf M5b (`--skip`). La seconde lance M5b seul : il dure plus de 30 s. Depuis D-11b (parcours itératif du registre) il n'est plus destructif : plus de SIGABRT ; il finit sur `etat=limite_de_temps` avec le code 0 (le 22/12/2026 : à 32 000 inscriptions, en 36 s).
+Quatre commandes. **Ne jamais retirer `--skip m8_purge_gros_fichier_a_la_rotation` de la première : sans lui, elle lance M8.**
+- La première lance tout sauf M5b et M8, M7 compris.
+- La deuxième lance M5b seul. Il n'est plus destructif depuis D-11b (plus de SIGABRT). Depuis D-14b (`verifier` linéaire), il ne finit plus sur `etat=limite_de_temps` : il va au bout de ses paliers et finit sur `etat=borne_atteinte_sans_debordement` à 1 024 000 inscriptions, code 0, en 4 s environ (mesure du paquet, machine non isolée). Sa crête mémoire est d'environ 1,2 Go : c'est pourquoi il reste lancé seul.
+- La troisième relance M7 seul (journal en format v2, trames FD) : environ une minute.
+- La quatrième lance M8 seul (durée de la purge à la rotation). **Il écrit environ 113 Gio par campagne, 16 Gio au plus à la fois, sous `target/tmp` (`CARGO_TARGET_TMPDIR`). Accord du propriétaire exigé avant chaque campagne** (le 22/12/2026 : « pas maintenant »). Avant de le lancer : vérifier l'espace libre par `df`, l'outil n'a pas de garde (D15-04). Après une panique : regarder `target/tmp/d09a-*`, un gros fichier peut y rester (D15-05) ; ne rien supprimer sans l'accord du propriétaire.
 `MESURE_REDUITE=1` devant la commande : essai de bout en bout en une vingtaine de secondes. Les lignes portent `reduit=1` et ne sont pas des mesures.
 Écrire une mesure : [`readmeIA.md`](readmeIA.md) §7. Rapports : [`docs/reports/mesures/`](docs/reports/mesures/).
 

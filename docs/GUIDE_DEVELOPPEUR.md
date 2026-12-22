@@ -245,6 +245,8 @@ Pour un abonné de télémétrie, prévois 64 trames au moins (VAL-22). C'est un
 
 ### Journal (C3)
 
+Ces repères ont été mesurés en format v1, avec des trames classiques. Le journal écrit le format v2 depuis D-13. Une mesure en v2 avec des trames CAN FD existe (M7, 22/12/2026, machine chargée) : elle n'est pas validée, et certains de ses chiffres passent sous les repères ci-dessous. Le propriétaire doit trancher (QP-18, `docs/PROFILES_AND_VALUES.md` §7.1). Pour le disque en v2, prends les tables v2 du §7.2 : environ 11 % de plus qu'en v1 pour des trames classiques.
+
 - Débit d'écriture le plus bas constaté : 39 318 trames par seconde en strict (VAL-27), 44 386 en télémétrie (VAL-28).
 - Le journal suit le profil stress (VAL-29). Il a été mesuré seul, pas pendant qu'un bus émet à ce débit.
 - Plancher du délai d'arrêt : 26 355 663 ns, soit 26,4 ms (VAL-31), pour une clôture par `Ferme`. Le démonstrateur garde 2 s.

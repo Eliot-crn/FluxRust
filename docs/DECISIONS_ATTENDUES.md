@@ -2,7 +2,7 @@
 
 - **Réponses données par le propriétaire le 22/12/2026.** Ce document est désormais la trace des réponses : chacune est écrite sous sa question. Elles sont consignées dans [`SDK_REQUIREMENTS.md`](SDK_REQUIREMENTS.md), « Réponses du propriétaire sur les valeurs (22/12/2026) ». Toutes suivent la recommandation de l'architecte, sauf QP-07, qui n'en avait pas.
 - Le texte du 21/12/2026 est gardé tel quel ci-dessous. Ses phrases « rien n'est décidé » et « aucune commencée » décrivent l'état d'avant les réponses.
-- **Aucune question n'attend plus de réponse.** QP-16 et QP-17, posées le 22/12/2026, ont reçu leur réponse le même jour (option A aux deux) ; elle est écrite sous chacune, en fin de document (« Nouvelles questions (22/12/2026) »).
+- **Une question attend votre réponse : QP-18**, posée le 22/12/2026, en fin de document (« Question en attente »). QP-16 et QP-17, posées le 22/12/2026, ont reçu leur réponse le même jour (option A aux deux) ; elle est écrite sous chacune, en fin de document (« Nouvelles questions (22/12/2026) »).
 - Le propriétaire a demandé le lancement immédiat des corrections acceptées : paquets D-11a (QP-15) et D-11b (QP-10). Les deux sont fusionnés depuis (22/12/2026), comme la rétention (D-12b) et la mesure de l'arrêt sur signal (D-12c). Les mentions « en cours, non fusionné » plus bas datent du matin du 22/12.
 - Date : 21/12/2026. Résumé d'une page de [`PROFILES_AND_VALUES.md`](PROFILES_AND_VALUES.md), qui fait foi : chaque question `QP-nn` y est détaillée (options, conséquences, ligne `VAL-nn` qui la fonde).
 - **Rien n'est dans le code, rien n'est décidé.** Toutes les valeurs sont au statut « Proposé » (Q-43). Les recommandations sont celles de l'architecte.
@@ -79,3 +79,21 @@ Pour information, sans question :
 
 - **QP-10, fait.** Le programme ne s'arrête plus net avec beaucoup de modules. La limite est maintenant le temps du contrôle : 5 s pour 16 000 modules, plus de 30 s pour 32 000 ; 12 à 14 ms pour 1 000.
 - **QP-07, fait.** Les captures sont gardées au moins 24 heures (voir la précision sous QP-07).
+- **Contrôle du registre, accéléré (D-14b, 22/12/2026).** Suite de QP-10 : le contrôle d'un assemblage n'est plus lent avec beaucoup de modules. De 0,8 à 1,75 ms pour 1 000 modules (25 ms avant), environ 4 s pour un million. Le résultat est le même qu'avant, vérifié sur dix millions d'assemblages tirés au hasard. Ce sont des mesures du paquet, pas une campagne.
+- **Noms finissant par une date, refusés (D-14a, 22/12/2026).** Un nom de module, de bus ou de fichier de capture qui finit par `-AAAA-MM-JJ` est maintenant refusé : il pouvait être pris pour le fichier du jour d'une autre capture, que la purge supprime.
+- **Purge à minuit (M8) : non mesurée.** L'outil est livré (D-15). Vous avez répondu « pas maintenant » le 22/12/2026 à la campagne (environ 113 Gio écrits) : elle attend votre accord.
+
+## Question en attente (22/12/2026)
+
+Le journal écrit un nouveau format depuis D-13 (format v2, qui enregistre les trames CAN FD). Vos repères du journal (QP-06) avaient été mesurés avec l'ancien format. La mesure a été refaite le 22/12/2026 avec le nouveau format et des trames CAN FD (trois lancements, 93 essais). **Rien n'est décidé ni validé.** Détail : [`PROFILES_AND_VALUES.md`](PROFILES_AND_VALUES.md) §7.1 et §7.2 ; mesures : [`reports/mesures/2026-12-22-journal-v2-fd.md`](reports/mesures/2026-12-22-journal-v2-fd.md).
+
+- **QP-18 — Journal en nouveau format : refaire la mesure au calme avant de toucher à vos repères, ou les réviser tout de suite ?** Pendant la mesure, le poste était chargé par d'autres programmes (charge de 3,1 à 3,4, contre environ 1,4 pour vos repères). Aucune trame n'a été perdue. Le débit habituel reste de 50 000 à 58 700 trames écrites par seconde. Mais les pires essais passent sous vos repères :
+  - niveau strict : 38 366 trames par seconde au plus bas, pour un repère de 39 318 ;
+  - niveau télémétrie : 31 447 au plus bas, pour un repère de 44 386. C'est aussi sous le profil stress de 32 000 que le journal est dit suivre ;
+  - fermeture de la capture : 6 essais sur 93 dépassent le plancher de 26,4 ms ; le pire vaut 32,8 ms. Le démonstrateur garde 2 s, largement au-dessus.
+  - À savoir : la mesure ne dit pas si ces écarts viennent du nouveau format, des trames CAN FD ou de la charge du poste. Les essais bas sont presque tous dans le premier des trois lancements (7 sur 8, aucun dans le deuxième).
+  - Options : A, refaire la mesure sur un poste au calme (environ 3 minutes, autres programmes arrêtés), puis décider ; vos repères restent tels quels d'ici là. B, réviser tout de suite : 38 366 et 31 447 trames par seconde, le journal ne suit plus que le profil lourd (16 000), plancher de fermeture à 32,8 ms (un petit changement dans l'application). C, ne rien changer : vos repères décrivent alors l'ancien format.
+  - Recommandation : aucune n'est écrite ici.
+  - **Réponse du propriétaire : en attente.**
+
+Pour information, sans question : avec le nouveau format, une trame classique de 8 octets prend environ 65 octets sur le disque au lieu de 59 (environ 11 % de plus), et une trame CAN FD de 64 octets en prend 124. Garder 24 heures de captures (QP-07) demande donc plus de disque : de 11 à 180 Go par jour et par bus en trames classiques, au lieu de 10 à 163 ; jusqu'à 344 Go par jour pour un bus qui n'émettrait que des trames CAN FD pleines au débit stress. Votre choix de 24 heures ne change pas.

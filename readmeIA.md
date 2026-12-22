@@ -38,16 +38,16 @@ Dépendances : `tokio` (workspace, option `signal` pour Ctrl+C : elle ajoute `si
 Les lignes de contrôle complètes (CI locale, MSRV, doc) sont dans `AGENTS.md` §5.
 ```
 cargo build
-cargo test --workspace            # attendu : 670 tests OK et 11 ignorés, les mesures M0 à M6 (détail par crate : AGENTS.md §5)
+cargo test --workspace            # attendu : 681 tests OK et 13 ignorés, les mesures M0 à M8 (détail par crate : AGENTS.md §5)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # se termine seul par "démonstration complète", code 0 (contrôle : AGENTS.md §5)
 ```
 Avant de committer : fmt + clippy + tests doivent passer.
 
-Mesures, hors contrôles (machine au repos ; `--skip` écarte M5b, qui se lance seul et dure plus de 30 s sans plus rien casser depuis D-11b ; M5b seul et `MESURE_REDUITE` : `AGENTS.md` §5) :
+Mesures, hors contrôles (machine au repos). Les deux `--skip` écartent M5b et M8, qui se lancent seuls : M5b prend environ 1,2 Go de mémoire ; **M8 écrit environ 113 Gio et demande l'accord du propriétaire**. Ne jamais retirer le `--skip` de M8. M5b seul, M7 seul, M8 seul et `MESURE_REDUITE` : `AGENTS.md` §5.
 ```
-cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite
+cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored --nocapture --test-threads=1 --skip m5_registre_profondeur_limite --skip m8_purge_gros_fichier_a_la_rotation
 ```
 
 ## 5. API par crate
@@ -60,6 +60,11 @@ cargo test -p fluxrust --release --locked --offline --test mesures -- --ignored 
 - Accesseurs de `CanFrame` : `is_fd`, `brs`, `esi`, `is_remote`, `dlc`.
 - `IdBus` (numéro de bus) ; `Sens` (`Recue`, `Emise`) ; `TrameBus` (enveloppe bus : séquence, horodatage, sens, trame ; remplie par le bus logiciel, `crates/runtime/src/bus.rs`).
 - `Manifeste`, `Version`, `Besoin`, `Dependance`, `Budgets`, `nom_valide`.
+- `nom_valide(nom)` : non vide ; lettres ASCII, chiffres, `-` et `_` seulement ; et, depuis D-14a, **le nom ne finit pas par `-AAAA-MM-JJ`** (onze derniers octets : tiret, quatre chiffres, tiret, deux chiffres, tiret, deux chiffres ; pas de contrôle de calendrier, `x-9999-99-99` est refusé aussi).
+  - Refusés : `bus-2026-12-01`, `-2026-12-01`. Acceptés : `bus-2026-12`, `bus_2026-12-01`, `2026-12-01`, `bus-2026-12-01-a`.
+  - Une seule règle pour tous les noms : `id` de module, instance, `fournit`, bus (`NomBus::new`), espace, `fichier` de l'enregistreur et du rejeu, `Dossier::fichier`.
+  - Raison : `<nom>.db` porterait le nom du fichier du jour d'un autre flux, que la rétention supprime (D12B-02). Seul `Dossier::fichier` fabrique `<nom>.db` ; les autres noms suivent la même règle par simplicité.
+  - Les messages d'erreur disent « nom invalide » sans dire pourquoi (D14A-04, ouvert).
 - `DriverError` (`Disconnected`, `Invalid`, `Timeout`) ; trait `CanDriver` (async `open`, `send`, `recv`, `close`, futurs `Send`).
 - `PointAcces` : trait des extrémités de lien (`envoyer`, `recevoir`).
 - `canal::<T>(cap)` : un émetteur et un premier abonné, sur `tokio::sync::broadcast` ; capacité par abonné, `cap` ≥ 1 ; `tx.subscribe()` donne un abonné par consommateur ; `tx.send` n'attend jamais.
@@ -109,7 +114,7 @@ Harnais (essais seulement, sans `pub use` : `fluxrust_runtime::harnais::…`) :
 - `Banc::{pair, reseau, suivi, etats, compteurs, instantane, attendre, demonter}` ; `RapportBanc` ; `ecarts_de_conformite(&rapport, instance) -> Vec<Ecart>`.
 
 ### 5.3 `journal`
-- `Dossier::ouvrir(racine)` crée le dossier. `dossier.fichier("nom")` → `<racine>/nom.db`. Nom : `[A-Za-z0-9_-]+` seulement, sinon `ErreurJournal::Nom`. Les droits sont ceux du système de fichiers : si l'utilisateur du programme n'a pas le droit d'écrire dans le fichier, l'erreur remonte au module (et au superviseur), sans contournement.
+- `Dossier::ouvrir(racine)` crée le dossier. `dossier.fichier("nom")` → `<racine>/nom.db`. Nom : la règle de `nom_valide` (§5.1 : `[A-Za-z0-9_-]+`, sans date `-AAAA-MM-JJ` finale, depuis D-14a), sinon `ErreurJournal::Nom`. Les droits sont ceux du système de fichiers : si l'utilisateur du programme n'a pas le droit d'écrire dans le fichier, l'erreur remonte au module (et au superviseur), sans contournement.
 - `Journal::ouvrir(chemin)` (crée + WAL + tables `trames`, `sessions`, `trous`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire_par(&self, flux, voir)` → `Enregistrement{flux, horodatage_us, trame, seq, session}` trame par trame (`voir` renvoie `false` pour arrêter). `ecrire_lot` accepte les trames FD et distantes (format v2, ADR-0008) et laisse `seq` et `session` à NULL. `seq: Option<u64>` (séquence de l'enveloppe du bus) et `session: Option<i64>` (`id` de la session de capture) valent `None` pour une ligne écrite avant la v2 ou par `ecrire_lot`. Pas de `ecrire` ni `lire` seuls : retirés de l'API, les tests ont leurs aides.
 - Lecture : `Journal::ouvrir_lecture(fichier)?.lire_par("bus", |e| { ...; true })?` ; le fichier est un fichier du jour, par exemple `donnees/enregistreur-2026-12-19.db`.
 - `ErreurJournal` (aucun type SQLite exposé) : `Base(String)`, `Occupee` (base tenue par un autre processus au-delà de l'attente), `Plein`, `Trame(DriverError)` (ligne relue invalide), `Dossier(io::Error)`, `Nom(String)`, `Version(i64)` (fichier plus récent que la version connue), `Schema(String)` (colonnes de `trames` inattendues, ou texte d'état ou de cause inconnu). La variante `NonRepresentable` est retirée depuis D-13a (ADR-0008 D3).
@@ -299,7 +304,11 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Les bases vont sous `dossier("etiquette")` (`CARGO_TARGET_TMPDIR`) et sont effacées par `effacer` (raison : §8.8).
 - Émetteur et abonné ont des identités différentes.
 - Aucune valeur proposée (Q-43).
-- Onze essais `#[ignore]`, M0 à M6. M6 (`m6_enregistreur_arret_sur_signal`, D-12c) mesure l'arrêt de l'enregistreur sur signal. M5b (`m5_registre_profondeur_limite`) n'est plus destructif depuis D-11b : il finit sur `etat=limite_de_temps`, code 0.
+- Treize essais `#[ignore]`, M0 à M8 (le binaire compte 16 essais : 3 ne sont pas ignorés).
+- M6 (`m6_enregistreur_arret_sur_signal`, D-12c) mesure l'arrêt de l'enregistreur sur signal.
+- M7 (`m7_journal_v2_trames_fd`, D-15) mesure le journal en format v2 avec des trames FD ; il réemploie `point_journal`, le point de M2.
+- M8 (`m8_purge_gros_fichier_a_la_rotation`, D-15) mesure la purge d'un gros fichier à la rotation. Il écrit environ 113 Gio : jamais sans l'accord du propriétaire, toujours seul (`--exact`).
+- M5b (`m5_registre_profondeur_limite`) n'est plus destructif depuis D-11b. Depuis D-14b il finit sur `etat=borne_atteinte_sans_debordement` (1 024 000 inscriptions), code 0. Le commentaire de l'essai et l'en-tête de `mesures.rs` disent encore « plus de 30 s » et `etat=limite_de_temps` (D14B-05, ouvert).
 
 ## 8. Pièges connus
 
@@ -316,7 +325,10 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Rétention (D-12b, JRN-30) : avec `retention: None`, rien ne supprime les anciens fichiers, un fichier par jour s'accumule. Avec `Some(d)`, la purge tourne au démarrage de la capture et à chaque rotation (changement de jour), jamais entre les deux.
 - Rétention : `Some(24 h)` veut dire **au moins** 24 heures (confirmé par le propriétaire le 22/12/2026). Un fichier du jour n'est supprimé que quand sa dernière trame possible a plus de 24 heures : le disque porte jusqu'à environ 48 heures de captures. Prévoir le disque pour 48 heures, pas 24.
 - Rétention : la purge ne touche jamais le fichier ouvert, un nom qui n'est pas exactement un fichier du jour du flux, un lien, un dossier, ni un fichier accompagné d'un `-wal` ou d'un `-shm` : ces derniers sont gardés, sans limite de durée (une capture mal fermée reste sur le disque). Un échec de suppression est tracé, jamais une erreur.
-- Rétention : un nom de module finissant par une date peut coïncider avec un fichier du jour d'un autre flux du même dossier (D12B-02, ouvert) : un dossier par flux, ou pas de date en fin de nom. La durée de suppression d'un gros fichier à la rotation n'est pas mesurée (D12B-09).
+- Rétention : un nom finissant par une date (`bus-2026-12-01`) est refusé depuis D-14a (`nom_valide`, §5.1 ; D12B-02 fermé). Il aurait porté le nom d'un fichier du jour d'un autre flux du même dossier. Un chemin libre passé à `enregistrer`, `enregistrer_bus`, `rejouer`, `rejouer_bus` ou `Journal::ouvrir` n'est pas contrôlé : garder un dossier par flux.
+- Depuis D-14a, un assemblage hors dépôt dont un nom finit par une date est refusé au contrôle (`IdInvalide`, `NomInvalide`).
+- Depuis D-14a, une capture faite avant avec un `fichier` finissant par une date ne se relit plus par `module_rejeu` (`Configuration("nom de fichier invalide")`) : la relire par `rejouer(chemin)`.
+- Rétention : la durée de suppression d'un gros fichier à la rotation n'est pas mesurée. L'outil existe (M8, D-15) ; la campagne attend l'accord du propriétaire (D12B-09).
 - Un horodatage vient de l'horloge système : un recul de l'horloge peut réduire un écart à 0 (géré), un saut en avant est plafonné à 10 s au rejeu.
 - `enregistrer_bus` : choisir la politique de l'abonnement selon `reglages.niveau` (strict avec strict, télémétrie avec télémétrie).
 - `enregistrer_bus` : un trou `Perte(n)` est daté à la lecture, donc après les trames qui le suivent.

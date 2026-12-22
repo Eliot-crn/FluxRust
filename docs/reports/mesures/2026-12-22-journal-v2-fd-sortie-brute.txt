@@ -1,0 +1,225 @@
+# m7-1.txt ; lancement 1 sur 3 ; commit 426eb9d ; ligne ajoutée à la copie, le reste est mot pour mot
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running tests/mesures.rs (.claude/worktrees/adr5/t-main/release/build/fluxrust/6c956f36659d13f1/out/mesures-6c956f36659d13f1)
+
+running 1 test
+bus 0 : Actif -> Arrete
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=155337198;cloture_ns=17818844;total_ns=173156042;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57751;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=233478636;cloture_ns=24164442;total_ns=257643078;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=38813;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=182473662;cloture_ns=17598563;total_ns=200072225;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=49981;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1780067002;cloture_ns=18523530;total_ns=1798590532;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=55599;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1722015190;cloture_ns=16235682;total_ns=1738250872;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57529;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1682188695;cloture_ns=13895394;total_ns=1696084089;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=58959;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1745134033;cloture_ns=17881645;total_ns=1763015678;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56720;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1561691636;cloture_ns=15850439;total_ns=1577542075;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=63389;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=2063785575;cloture_ns=17185619;total_ns=2080971194;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=48054;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1774463009;cloture_ns=17408622;total_ns=1791871631;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=55807;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1688803917;cloture_ns=20148512;total_ns=1708952429;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=58515;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1741636301;cloture_ns=17458752;total_ns=1759095053;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56847;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1745210392;cloture_ns=22645581;total_ns=1767855973;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56565;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2583300616;cloture_ns=23116065;total_ns=2606416681;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=38366;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1978084854;cloture_ns=22383989;total_ns=2000468843;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=49988;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=1000000;octets_utiles=64;emises_acceptees=1000000;emissions_refusees=0;emission_ns=18804821061;cloture_ns=22983014;total_ns=18827804075;taille_db_octets=124305408;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=1000000;commitees=1000000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=53112;octets_par_trame=124
+bus 0 : Actif -> Arrete
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=295870824;cloture_ns=22116208;total_ns=317987032;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=31447;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=194130192;cloture_ns=25618135;total_ns=219748327;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=45506;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=218060934;cloture_ns=23050495;total_ns=241111429;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=41474;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=2006115589;cloture_ns=27051176;total_ns=2033166765;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=49184;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1737281215;cloture_ns=19453798;total_ns=1756735013;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56923;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=2242350265;cloture_ns=21574633;total_ns=2263924898;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=44171;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=2054775577;cloture_ns=27683260;total_ns=2082458837;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=48020;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1815502815;cloture_ns=18756382;total_ns=1834259197;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=54517;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1757810340;cloture_ns=24338676;total_ns=1782149016;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56112;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2478127794;cloture_ns=15726719;total_ns=2493854513;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=40098;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1682863361;cloture_ns=18093618;total_ns=1700956979;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=58790;octets_par_trame=66
+test m7_journal_v2_trames_fd has been running for over 60 seconds
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2547413115;cloture_ns=27012975;total_ns=2574426090;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=38843;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1875748790;cloture_ns=16755277;total_ns=1892504067;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=52840;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1705923061;cloture_ns=22585022;total_ns=1728508083;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57853;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1768944625;cloture_ns=15182316;total_ns=1784126941;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56049;octets_par_trame=65
+MESURE;m7_journal_v2_trames_fd;vmhwm_octets=26337280
+test m7_journal_v2_trames_fd ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 67.06s
+
+# m7-2.txt ; lancement 2 sur 3 ; commit 426eb9d ; ligne ajoutée à la copie, le reste est mot pour mot
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running tests/mesures.rs (.claude/worktrees/adr5/t-main/release/build/fluxrust/6c956f36659d13f1/out/mesures-6c956f36659d13f1)
+
+running 1 test
+bus 0 : Actif -> Arrete
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=169671433;cloture_ns=19619239;total_ns=189290672;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=52828;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=197249143;cloture_ns=19159486;total_ns=216408629;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=46208;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=205940499;cloture_ns=17998417;total_ns=223938916;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=44655;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1756881389;cloture_ns=17758686;total_ns=1774640075;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56349;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1748580481;cloture_ns=18082777;total_ns=1766663258;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56603;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1637864181;cloture_ns=15045295;total_ns=1652909476;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=60499;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1617673931;cloture_ns=14520871;total_ns=1632194802;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=61267;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1673303838;cloture_ns=16305285;total_ns=1689609123;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=59185;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1640692373;cloture_ns=19512839;total_ns=1660205212;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=60233;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1793344203;cloture_ns=20022103;total_ns=1813366306;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=55146;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1690281610;cloture_ns=19609300;total_ns=1709890910;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=58483;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1712768625;cloture_ns=16707328;total_ns=1729475953;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57820;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1590766557;cloture_ns=23919653;total_ns=1614686210;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=61931;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1787549775;cloture_ns=19593840;total_ns=1807143615;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=55335;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1832645684;cloture_ns=20364996;total_ns=1853010680;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=53966;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=1000000;octets_utiles=64;emises_acceptees=1000000;emissions_refusees=0;emission_ns=17493810505;cloture_ns=19660231;total_ns=17513470736;taille_db_octets=124305408;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=1000000;commitees=1000000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57098;octets_par_trame=124
+bus 0 : Actif -> Arrete
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=163588525;cloture_ns=24753560;total_ns=188342085;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=53094;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=170228036;cloture_ns=19617171;total_ns=189845207;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=52674;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=169554341;cloture_ns=21685286;total_ns=191239627;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=52290;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1762777546;cloture_ns=22912856;total_ns=1785690402;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56000;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1627310310;cloture_ns=19755311;total_ns=1647065621;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=60714;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1703857560;cloture_ns=23022697;total_ns=1726880257;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57907;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1599338983;cloture_ns=22797605;total_ns=1622136588;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=61647;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1711850049;cloture_ns=16607348;total_ns=1728457397;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57855;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1763403730;cloture_ns=16143294;total_ns=1779547024;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=56194;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1653402508;cloture_ns=19337239;total_ns=1672739747;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=59782;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1734498065;cloture_ns=17437904;total_ns=1751935969;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57079;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2232011995;cloture_ns=17302463;total_ns=2249314458;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=44457;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1972675646;cloture_ns=22261331;total_ns=1994936977;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=50126;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1945811014;cloture_ns=32789973;total_ns=1978600987;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=50540;octets_par_trame=65
+test m7_journal_v2_trames_fd has been running for over 60 seconds
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2057767511;cloture_ns=16479287;total_ns=2074246798;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=48210;octets_par_trame=65
+MESURE;m7_journal_v2_trames_fd;vmhwm_octets=26587136
+test m7_journal_v2_trames_fd ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 61.97s
+
+# m7-3.txt ; lancement 3 sur 3 ; commit 426eb9d ; ligne ajoutée à la copie, le reste est mot pour mot
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running tests/mesures.rs (.claude/worktrees/adr5/t-main/release/build/fluxrust/6c956f36659d13f1/out/mesures-6c956f36659d13f1)
+
+running 1 test
+bus 0 : Actif -> Arrete
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=198199346;cloture_ns=25261864;total_ns=223461210;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=44750;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=167423649;cloture_ns=19191468;total_ns=186615117;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=53586;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=177254485;cloture_ns=21672167;total_ns=198926652;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=50269;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=2017087165;cloture_ns=25967670;total_ns=2043054835;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=48946;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=2063073364;cloture_ns=20230936;total_ns=2083304300;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=48000;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=2186900374;cloture_ns=19766482;total_ns=2206666856;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=45317;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=2322675507;cloture_ns=19757512;total_ns=2342433019;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=42690;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1901772837;cloture_ns=20251106;total_ns=1922023943;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=52028;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1686173897;cloture_ns=17611966;total_ns=1703785863;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=58692;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1872151236;cloture_ns=21339385;total_ns=1893490621;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=52812;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2013846615;cloture_ns=18832185;total_ns=2032678800;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=49196;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2263218415;cloture_ns=28730281;total_ns=2291948696;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=43630;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1857789618;cloture_ns=17386405;total_ns=1875176023;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=53328;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2050082479;cloture_ns=23432211;total_ns=2073514690;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=48227;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=false;brs=false;niveau=strict;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=2182717989;cloture_ns=27815955;total_ns=2210533944;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=45237;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=strict;n=1000000;octets_utiles=64;emises_acceptees=1000000;emissions_refusees=0;emission_ns=17982250395;cloture_ns=19152228;total_ns=18001402623;taille_db_octets=124305408;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=1000000;commitees=1000000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=55551;octets_par_trame=124
+bus 0 : Actif -> Arrete
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=139104898;cloture_ns=25720299;total_ns=164825197;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=60670;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=164290513;cloture_ns=17381965;total_ns=181672478;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=55044;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=10000;octets_utiles=64;emises_acceptees=10000;emissions_refusees=0;emission_ns=194530088;cloture_ns=25933051;total_ns=220463139;taille_db_octets=1236992;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=10000;commitees=10000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=45359;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1644874121;cloture_ns=19049858;total_ns=1663923979;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=60098;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=1709753687;cloture_ns=23121099;total_ns=1732874786;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=57707;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=64;emises_acceptees=100000;emissions_refusees=0;emission_ns=2266662871;cloture_ns=19041618;total_ns=2285704489;taille_db_octets=12382208;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=43750;octets_par_trame=123
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1677655906;cloture_ns=20897432;total_ns=1698553338;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=58873;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1668161496;cloture_ns=20592660;total_ns=1688754156;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=59215;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=32;emises_acceptees=100000;emissions_refusees=0;emission_ns=1623062778;cloture_ns=22299614;total_ns=1645362392;taille_db_octets=9023488;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=60776;octets_par_trame=90
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1824068632;cloture_ns=21515057;total_ns=1845583689;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=54183;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1900573520;cloture_ns=23847065;total_ns=1924420585;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=51963;octets_par_trame=66
+test m7_journal_v2_trames_fd has been running for over 60 seconds
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=true;brs=true;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1698293563;cloture_ns=16451617;total_ns=1714745180;taille_db_octets=6627328;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=58317;octets_par_trame=66
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=0;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1793017502;cloture_ns=22118512;total_ns=1815136014;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=55092;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=1;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1875474826;cloture_ns=20914263;total_ns=1896389089;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=52731;octets_par_trame=65
+bus 0 : Actif -> Arrete
+MESURE;m7_journal_v2_trames_fd;rep=2;fd=false;brs=false;niveau=telemetrie;n=100000;octets_utiles=8;emises_acceptees=100000;emissions_refusees=0;emission_ns=1834899445;cloture_ns=22624715;total_ns=1857524160;taille_db_octets=6524928;wal_present=false;taille_wal_octets=0;shm_present=false;etat_session=close;observees=100000;commitees=100000;perdues=0;observees_egal_commitees_plus_perdues=true;trous=0;ecrites_par_s=53835;octets_par_trame=65
+MESURE;m7_journal_v2_trames_fd;vmhwm_octets=26234880
+test m7_journal_v2_trames_fd ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 66.22s
+
