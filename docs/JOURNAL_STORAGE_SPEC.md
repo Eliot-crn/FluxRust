@@ -108,9 +108,21 @@ Doit : un log à l'entrée en panne et un à la sortie.
 État : acquis (D-07a1/D-07a2), `entrer_en_panne` / `sortir_de_panne` (J:939-955) : un log à l'entrée, un à la sortie ; test `un_log_par_panne` (J:3428).
 Essai : N lots en échec consécutifs produisent une ligne à l'entrée en panne, une à la sortie ; aucune par lot.
 
-Format du fichier du jour (accepté le 21/12/2026) :
+Format du fichier du jour (accepté le 21/12/2026 ; table `trames` en v2 : ADR-0008, accepté le 22/12/2026) :
 
 ```sql
+CREATE TABLE trames (
+    id INTEGER PRIMARY KEY,
+    flux TEXT NOT NULL,
+    horodatage_us INTEGER NOT NULL,
+    can_id INTEGER NOT NULL,
+    etendu INTEGER NOT NULL,
+    donnees BLOB NOT NULL,               -- 0 à 64 octets ; vide pour une trame distante
+    drapeaux INTEGER NOT NULL DEFAULT 0, -- bit 0 (1) FD, bit 1 (2) BRS, bit 2 (4) ESI, bit 3 (8) RTR
+    dlc_rtr INTEGER,                     -- longueur demandée (0 à 8) d'une trame distante ; NULL sinon
+    seq INTEGER,                         -- séquence de l'enveloppe (FAB-16) ; NULL si inconnue
+    session INTEGER                      -- sessions.id de la capture qui a écrit la ligne ; NULL si inconnue
+);
 CREATE TABLE sessions (
     id INTEGER PRIMARY KEY,
     flux TEXT NOT NULL,
@@ -132,9 +144,11 @@ CREATE TABLE trous (
 );
 ```
 
-Causes : `abonne_lent`, `ecriture_echec`, `base_occupee`, `disque_plein`, `panique_ecriture`, `relance`, `arret_delai`, `arret_non_propre`, `corruption`, `non_representable`.
+Causes : `abonne_lent`, `ecriture_echec`, `base_occupee`, `disque_plein`, `panique_ecriture`, `relance`, `arret_delai`, `arret_non_propre`, `corruption`, `non_representable`, `bus_en_panne`.
 
-`non_representable` : trame CAN FD ou RTR que le format v1 ne peut pas garder fidèlement (Q-21, ADR-0002 §7) ; elle n'est pas écrite dans `trames`, elle est comptée comme perte. La colonne `cause` est du texte : le schéma ne change pas.
+`drapeaux` et `dlc_rtr` : une trame classique vaut `drapeaux` 0 et `dlc_rtr` NULL (c'est aussi la valeur de toute ligne écrite avant la v2). Une trame FD porte le bit 1 (et 2, 4 selon BRS, ESI). Une trame distante porte le bit 8, `donnees` vide et `dlc_rtr`. Les bits 4 et suivants sont réservés, écrits à 0 ; une relecture refuse toute combinaison incohérente (`ErreurJournal::Trame`), rien n'est corrigé.
+
+`non_representable` : fichiers v1 seulement (trame CAN FD ou RTR que le format v1 ne pouvait pas garder, Q-21, ADR-0002 §7). Elle est toujours lue, plus jamais écrite par le format v2 (ADR-0008 D3) ; la capture de D-13a écrit encore ce trou, D-13b le retire. `bus_en_panne` : panne du bus pendant une capture (ADR-0008 D4, écrite par D-13b) ; les trous `relance` déjà écrits ne sont pas réécrits. La colonne `cause` est du texte : le schéma de `trous` ne change pas.
 
 `corruption` ne figure qu'au bilan du rejeu (JRN-36) ; elle n'est jamais écrite dans `trous` par le rejeu.
 
@@ -295,18 +309,18 @@ Essai : rejeu d'un dossier en lecture seule dont les fichiers sont hors WAL : au
 ## 12. Schéma
 
 **JRN-39 : version de schéma.**
-Doit : la version est dans `PRAGMA user_version`. v0 = fichiers actuels (table `trames` seule, J:126-134). v1 = v0 + `sessions` + `trous`. Colonnes CAN FD et séquence : migration v2 ultérieure, par ADR (Q-17, ADR-0002 §5).
-État : acquis (D-07a1/D-07a2), `VERSION_SCHEMA` = 1 (J:25), `PRAGMA user_version` écrit à l'ouverture (J:343), `Journal::version` (J:362) ; test `fichier_neuf_est_en_version_1` (J:2471).
-Essai : fichier neuf : `user_version` = 1 ; fichier actuel : 0.
+Doit : la version est dans `PRAGMA user_version`. v0 = fichiers actuels (table `trames` seule, J:126-134). v1 = v0 + `sessions` + `trous`. v2 = v1 + quatre colonnes de `trames` : `drapeaux`, `dlc_rtr`, `seq`, `session` (ADR-0008).
+État : acquis (D-13a), `VERSION_SCHEMA` = 2, `PRAGMA user_version` écrit par `migrer` à l'ouverture, `Journal::version` ; tests `fichier_neuf_est_en_version_2`, `aller_retour_fd_de_chaque_longueur`, `aller_retour_trame_distante`, `trame_classique_s_ecrit_avec_les_valeurs_par_defaut`, `ligne_v2_invalide_est_refusee_a_la_lecture`.
+Essai : fichier neuf : `user_version` = 2 et dix colonnes ; fichier v0 ou v1 relu tel quel.
 
 **JRN-40 : contrôle et migration.**
-Doit : à l'ouverture, une version plus récente est refusée et les colonnes de `trames` sont vérifiées. La migration v0 vers v1 est additive, faite à l'ouverture en écriture seulement, dans une transaction. Un fichier v0 ouvert en lecture seule est accepté, avec la mention « trous inconnus » au bilan.
-État : acquis (D-07a1/D-07a2), `controler` refuse une version plus récente et des colonnes inattendues (J:688-705), migration additive en transaction (J:316-345), lecture seule sans migration (J:353-359) ; tests J:2483, J:2498, J:2515.
-Essai : fichier d'un schéma futur refusé ; table `trames` altérée refusée ; fichier v0 migré en écriture, lu tel quel en lecture seule.
+Doit : à l'ouverture, une version plus récente est refusée et les colonnes de `trames` sont vérifiées (six pour v0 et v1, dix pour v2). La migration v0 ou v1 vers v2 est additive (`ALTER TABLE ... ADD COLUMN`, aucune ligne réécrite), faite à l'ouverture en écriture seulement, dans une transaction `IMMEDIATE` qui relit version et colonnes. Un fichier v0 ou v1 ouvert en lecture seule est accepté tel quel, avec la mention « trous inconnus » au bilan pour v0.
+État : acquis (D-13a), `controler`, `migrer`, `ouvrir_avec`, `ouvrir_lecture` ; essais `fichier_v1_est_migre_sans_perte`, `fichier_v0_est_migre_en_v2`, `fichiers_v0_et_v1_se_lisent_sans_migration`, `migration_abandonnee_ne_change_rien`, `migration_refusee_par_un_autre_ecrivain_ne_change_rien`, `deux_ouvertures_migrent_une_seule_fois`, `version_future_est_refusee_sans_ecriture`, `version_et_colonnes_incoherentes_sont_refusees`, `rejeu_mixte_v0_v1_v2`.
+Essai : fichier d'un schéma futur refusé ; table `trames` altérée refusée ; fichier v0 et v1 migrés en écriture sans perte, lus tels quels en lecture seule ; migration abandonnée sans effet.
 
 **JRN-41 : pas de migration destructive sans copie.**
 Doit : aucune migration destructive sans copie de sauvegarde et accord du propriétaire (plan §2.8, évolution de schéma).
-État : sans objet aujourd'hui (aucune migration).
+État : migration v2 additive : sans objet (ADR-0008 D2). Un fichier migré ne se relit plus par une version d'avant la v2.
 Essai : toute migration future qui retire une colonne exige une copie préalable vérifiée.
 
 ## 13. Table de couverture des défaillances

@@ -9,11 +9,11 @@ use fluxrust_runtime::{
     ErreurEmission, ErreurModule, FinAbonnement, Horloge, Livraison, PointEntree, Politique, API,
 };
 use rusqlite::ffi::ErrorCode;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -30,9 +30,34 @@ const ATTENTE_BASE: Duration = Duration::from_secs(5);
 pub const ECART_MAX: Duration = Duration::from_secs(10);
 
 /// Version du format de fichier écrite par cette version (JRN-39).
-const VERSION_SCHEMA: i64 = 1;
-/// Colonnes attendues de la table `trames`, dans l'ordre.
-const COLONNES_TRAMES: [&str; 6] = ["id", "flux", "horodatage_us", "can_id", "etendu", "donnees"];
+const VERSION_SCHEMA: i64 = 2;
+/// Colonnes de la table `trames` en v0 et v1, dans l'ordre.
+const COLONNES_V1: [&str; 6] = ["id", "flux", "horodatage_us", "can_id", "etendu", "donnees"];
+/// Colonnes de la table `trames` en v2, dans l'ordre (ADR-0008 D1).
+const COLONNES_V2: [&str; 10] = [
+    "id",
+    "flux",
+    "horodatage_us",
+    "can_id",
+    "etendu",
+    "donnees",
+    "drapeaux",
+    "dlc_rtr",
+    "seq",
+    "session",
+];
+/// Colonnes ajoutées par la migration v1 vers v2, dans l'ordre.
+const AJOUTS_V2: [(&str, &str); 4] = [
+    ("drapeaux", "INTEGER NOT NULL DEFAULT 0"),
+    ("dlc_rtr", "INTEGER"),
+    ("seq", "INTEGER"),
+    ("session", "INTEGER"),
+];
+/// Bits de `drapeaux` (ADR-0008 D1).
+const DRAPEAU_FD: i64 = 1;
+const DRAPEAU_BRS: i64 = 2;
+const DRAPEAU_ESI: i64 = 4;
+const DRAPEAU_RTR: i64 = 8;
 
 /// Erreur de la base locale.
 #[derive(Debug)]
@@ -45,8 +70,6 @@ pub enum ErreurJournal {
     Plein,
     /// Une ligne relue ne forme plus une trame valide.
     Trame(DriverError),
-    /// Trame FD ou distante : ce format ne la garde pas (Q-21).
-    NonRepresentable,
     /// Le dossier ou le fichier de données n'a pas pu être créé, ouvert ou lu.
     Dossier(std::io::Error),
     /// Nom de module refusé (caractères hors lettres, chiffres, `-`, `_`).
@@ -67,9 +90,6 @@ impl std::fmt::Display for ErreurJournal {
             ),
             Self::Plein => write!(f, "disque ou base pleine"),
             Self::Trame(e) => write!(f, "trame enregistrée invalide : {e}"),
-            Self::NonRepresentable => {
-                write!(f, "trame FD ou distante non enregistrable dans ce format")
-            }
             Self::Dossier(e) => write!(f, "dossier ou fichier de données : {e}"),
             Self::Nom(n) => write!(f, "nom de module invalide : {n:?}"),
             Self::Version(v) => write!(
@@ -156,11 +176,15 @@ pub enum Cause {
     BaseOccupee,
     DisquePlein,
     PaniqueEcriture,
+    /// Démarrage qui suit une session `echouee`. Avant le format v2, désignait aussi la panne du bus.
     Relance,
     ArretDelai,
     ArretNonPropre,
     Corruption,
+    /// Fichiers v1 seulement : plus jamais écrite depuis le format v2 (ADR-0008 D3).
     NonRepresentable,
+    /// Panne du bus pendant une capture (format v2, ADR-0008 D4).
+    BusEnPanne,
 }
 
 impl Cause {
@@ -177,6 +201,7 @@ impl Cause {
             Self::ArretNonPropre => "arret_non_propre",
             Self::Corruption => "corruption",
             Self::NonRepresentable => "non_representable",
+            Self::BusEnPanne => "bus_en_panne",
         }
     }
 
@@ -192,6 +217,7 @@ impl Cause {
             "arret_non_propre" => Ok(Self::ArretNonPropre),
             "corruption" => Ok(Self::Corruption),
             "non_representable" => Ok(Self::NonRepresentable),
+            "bus_en_panne" => Ok(Self::BusEnPanne),
             _ => Err(ErreurJournal::Schema(format!("cause inconnue : {t:?}"))),
         }
     }
@@ -248,6 +274,10 @@ pub struct Enregistrement {
     /// Microsecondes depuis l'époque Unix.
     pub horodatage_us: i64,
     pub trame: CanFrame,
+    /// Séquence de l'enveloppe du bus (FAB-16) ; `None` si inconnue (flux sans enveloppe, fichier v0 ou v1, `ecrire_lot`).
+    pub seq: Option<u64>,
+    /// `id` de la session de capture qui a écrit la ligne ; `None` si inconnue (fichier v0 ou v1, `ecrire_lot`).
+    pub session: Option<i64>,
 }
 
 /// Dossier commun de toutes les bases. Chaque module a son fichier `<nom>.db` dedans.
@@ -291,7 +321,7 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Ouvre (ou crée) le fichier, et le migre au format v1 si besoin. `":memory:"` donne une base temporaire.
+    /// Ouvre (ou crée) le fichier, et le migre au format v2 si besoin (v0 ou v1 vers v2, en place, sans toucher aux lignes). `":memory:"` donne une base temporaire.
     /// Une version plus récente ou une table `trames` inattendue est refusée avant toute écriture.
     pub fn ouvrir(chemin: impl AsRef<Path>) -> Result<Self, ErreurJournal> {
         Self::ouvrir_avec(chemin.as_ref(), ATTENTE_BASE)
@@ -311,46 +341,31 @@ impl Journal {
         conn.busy_timeout(attente).map_err(base)?;
         let version = controler(&conn)?;
         // WAL + synchronous FULL : un lot validé survit à une coupure de courant.
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")
-            .map_err(base)?;
-        // Un fichier déjà en v1 n'écrit rien (pas d'attente d'un autre écrivain).
+        // Le passage en WAL rend « occupé » tout de suite quand une autre ouverture le fait au même instant
+        // (le délai d'attente n'est pas appliqué) : on réessaie jusqu'à la fin de l'attente (R5).
+        let fin = Instant::now() + attente;
+        loop {
+            match conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;") {
+                Err(ref e)
+                    if matches!(
+                        e.sqlite_error_code(),
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                    ) && Instant::now() < fin =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                r => break r.map_err(base)?,
+            }
+        }
+        // Un fichier déjà en v2 n'écrit rien (pas d'attente d'un autre écrivain).
         if version >= VERSION_SCHEMA && table_presente(&conn, "trames")? {
             return Ok(Self { conn });
         }
         // Migration additive (JRN-40) : tout ou rien, rien n'est supprimé.
-        let tx = conn.transaction().map_err(base)?;
-        tx.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS trames (
-                 id INTEGER PRIMARY KEY,
-                 flux TEXT NOT NULL,
-                 horodatage_us INTEGER NOT NULL,
-                 can_id INTEGER NOT NULL,
-                 etendu INTEGER NOT NULL,
-                 donnees BLOB NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS trames_flux ON trames(flux, id);
-             CREATE TABLE IF NOT EXISTS sessions (
-                 id INTEGER PRIMARY KEY,
-                 flux TEXT NOT NULL,
-                 niveau TEXT NOT NULL,
-                 debut_us INTEGER NOT NULL,
-                 fin_us INTEGER,
-                 etat TEXT NOT NULL,
-                 observees INTEGER, commitees INTEGER, perdues INTEGER
-             );
-             CREATE TABLE IF NOT EXISTS trous (
-                 id INTEGER PRIMARY KEY,
-                 session INTEGER NOT NULL,
-                 flux TEXT NOT NULL,
-                 apres_trame INTEGER,
-                 debut_us INTEGER NOT NULL,
-                 fin_us INTEGER NOT NULL,
-                 nombre INTEGER,
-                 cause TEXT NOT NULL
-             );
-             PRAGMA user_version = {VERSION_SCHEMA};"
-        ))
-        .map_err(base)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(base)?;
+        migrer(&tx)?;
         tx.commit().map_err(base)?;
         Ok(Self { conn })
     }
@@ -373,15 +388,12 @@ impl Journal {
 
     /// Ajoute un lot de trames (horodatage en µs, trame) en une seule transaction.
     pub fn ecrire_lot(&mut self, flux: &str, lot: &[(i64, CanFrame)]) -> Result<(), ErreurJournal> {
-        if lot.iter().any(|(_, t)| non_representable(t)) {
-            return Err(ErreurJournal::NonRepresentable);
-        }
         let tx = self.conn.transaction().map_err(base)?;
         {
             let mut insertion = tx
                 .prepare_cached(
-                    "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees, drapeaux, dlc_rtr)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
                 .map_err(base)?;
             for (horodatage_us, trame) in lot {
@@ -391,7 +403,9 @@ impl Journal {
                         horodatage_us,
                         trame.id(),
                         trame.is_extended(),
-                        trame.data()
+                        trame.data(),
+                        drapeaux_de(trame),
+                        trame.is_remote().then(|| trame.dlc())
                     ])
                     .map_err(base)?;
             }
@@ -412,12 +426,18 @@ impl Journal {
         flux: &str,
         mut voir: impl FnMut(Enregistrement) -> bool,
     ) -> Result<(), ErreurJournal> {
-        let mut requete = self
-            .conn
-            .prepare_cached(
-                "SELECT horodatage_us, can_id, etendu, donnees FROM trames
-             WHERE flux = ?1 ORDER BY id",
-            )
+        // Version et lignes dans une même transaction de lecture : une migration concurrente ne change pas le sens des lignes.
+        let tx = self.conn.unchecked_transaction().map_err(base)?;
+        let colonnes = if version_de(&tx)? >= 2 {
+            "drapeaux, dlc_rtr, seq, session"
+        } else {
+            "0, NULL, NULL, NULL"
+        };
+        let mut requete = tx
+            .prepare_cached(&format!(
+                "SELECT horodatage_us, can_id, etendu, donnees, {colonnes} FROM trames
+             WHERE flux = ?1 ORDER BY id"
+            ))
             .map_err(base)?;
         let lignes = requete
             .query_map(params![flux], |l| {
@@ -426,15 +446,28 @@ impl Journal {
                     l.get::<_, u32>(1)?,
                     l.get::<_, bool>(2)?,
                     l.get::<_, Vec<u8>>(3)?,
+                    l.get::<_, i64>(4)?,
+                    l.get::<_, Option<i64>>(5)?,
+                    l.get::<_, Option<i64>>(6)?,
+                    l.get::<_, Option<i64>>(7)?,
                 ))
             })
             .map_err(base)?;
         for ligne in lignes {
-            let (horodatage_us, id, etendu, donnees) = ligne.map_err(base)?;
+            let (horodatage_us, id, etendu, donnees, drapeaux, dlc_rtr, seq, session) =
+                ligne.map_err(base)?;
             let enregistrement = Enregistrement {
                 flux: flux.to_string(),
                 horodatage_us,
-                trame: CanFrame::new(id, etendu, &donnees).map_err(ErreurJournal::Trame)?,
+                trame: trame_de_ligne(id, etendu, &donnees, drapeaux, dlc_rtr)?,
+                // R8 : une séquence négative est une ligne abîmée (`Trame`), pas un défaut de schéma.
+                seq: seq
+                    .map(|n| {
+                        u64::try_from(n)
+                            .map_err(|_| ErreurJournal::Trame(DriverError::Invalid("seq négative")))
+                    })
+                    .transpose()?,
+                session,
             };
             if !voir(enregistrement) {
                 break;
@@ -687,24 +720,151 @@ fn table_presente(conn: &Connection, nom: &str) -> Result<bool, ErreurJournal> {
     .map_err(base)
 }
 
-fn version_de(conn: &Connection) -> Result<i64, ErreurJournal> {
-    conn.query_row("PRAGMA user_version", [], |l| l.get(0))
-        .map_err(base)
+/// Bits de `drapeaux` d'une trame (R8, ADR-0008 D1).
+fn drapeaux_de(t: &CanFrame) -> i64 {
+    [
+        (t.is_fd(), DRAPEAU_FD),
+        (t.brs(), DRAPEAU_BRS),
+        (t.esi(), DRAPEAU_ESI),
+        (t.is_remote(), DRAPEAU_RTR),
+    ]
+    .iter()
+    .filter(|(vrai, _)| *vrai)
+    .fold(0, |acc, (_, bit)| acc | bit)
 }
 
-/// Contrôles d'ouverture, sans rien écrire : version connue, colonnes de `trames` (JRN-40). Rend la version.
-fn controler(conn: &Connection) -> Result<i64, ErreurJournal> {
-    let version = version_de(conn)?;
-    if version > VERSION_SCHEMA {
-        return Err(ErreurJournal::Version(version));
+/// Reconstruit une trame depuis une ligne ; tout champ incohérent est refusé, rien n'est corrigé (R8, R9).
+fn trame_de_ligne(
+    id: u32,
+    etendu: bool,
+    donnees: &[u8],
+    drapeaux: i64,
+    dlc_rtr: Option<i64>,
+) -> Result<CanFrame, ErreurJournal> {
+    let refus = |m: &'static str| ErreurJournal::Trame(DriverError::Invalid(m));
+    if !(0..=15).contains(&drapeaux) {
+        return Err(refus("drapeaux hors de 0 à 15"));
     }
+    let (fd, brs, esi, rtr) = (
+        drapeaux & DRAPEAU_FD != 0,
+        drapeaux & DRAPEAU_BRS != 0,
+        drapeaux & DRAPEAU_ESI != 0,
+        drapeaux & DRAPEAU_RTR != 0,
+    );
+    if rtr {
+        if fd || brs || esi || !donnees.is_empty() {
+            return Err(refus("trame distante avec FD, BRS, ESI ou des données"));
+        }
+        let dlc = dlc_rtr
+            .and_then(|d| u8::try_from(d).ok())
+            .filter(|d| *d <= 8)
+            .ok_or_else(|| refus("dlc_rtr absent ou hors de 0 à 8"))?;
+        return CanFrame::new_remote(id, etendu, dlc).map_err(ErreurJournal::Trame);
+    }
+    if dlc_rtr.is_some() {
+        return Err(refus("dlc_rtr sur une trame non distante"));
+    }
+    if fd {
+        return CanFrame::new_fd(id, etendu, donnees, brs, esi).map_err(ErreurJournal::Trame);
+    }
+    if brs || esi {
+        return Err(refus("BRS ou ESI sans FD"));
+    }
+    CanFrame::new(id, etendu, donnees).map_err(ErreurJournal::Trame)
+}
+
+fn colonnes_de(conn: &Connection) -> Result<Vec<String>, ErreurJournal> {
     let mut requete = conn.prepare("PRAGMA table_info(trames)").map_err(base)?;
     let colonnes = requete
         .query_map([], |l| l.get::<_, String>(1))
         .map_err(base)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(base)?;
-    if !colonnes.is_empty() && colonnes != COLONNES_TRAMES {
+    Ok(colonnes)
+}
+
+/// Migration v0 ou v1 vers v2 (JRN-40, ADR-0008 D2) dans la transaction de l'appelant, qui la valide.
+/// Version et colonnes sont relues ici : un autre processus a pu migrer entre-temps. Rien n'est supprimé ni réécrit.
+fn migrer(tx: &Connection) -> Result<(), ErreurJournal> {
+    controler_dans(tx)?;
+    let colonnes = colonnes_de(tx)?;
+    if colonnes.is_empty() {
+        tx.execute_batch(
+            "CREATE TABLE trames (
+                 id INTEGER PRIMARY KEY,
+                 flux TEXT NOT NULL,
+                 horodatage_us INTEGER NOT NULL,
+                 can_id INTEGER NOT NULL,
+                 etendu INTEGER NOT NULL,
+                 donnees BLOB NOT NULL,
+                 drapeaux INTEGER NOT NULL DEFAULT 0,
+                 dlc_rtr INTEGER,
+                 seq INTEGER,
+                 session INTEGER
+             );",
+        )
+        .map_err(base)?;
+    } else {
+        for (nom, definition) in AJOUTS_V2 {
+            if !colonnes.iter().any(|c| c == nom) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE trames ADD COLUMN {nom} {definition};"
+                ))
+                .map_err(base)?;
+            }
+        }
+    }
+    tx.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS trames_flux ON trames(flux, id);
+         CREATE TABLE IF NOT EXISTS sessions (
+             id INTEGER PRIMARY KEY,
+             flux TEXT NOT NULL,
+             niveau TEXT NOT NULL,
+             debut_us INTEGER NOT NULL,
+             fin_us INTEGER,
+             etat TEXT NOT NULL,
+             observees INTEGER, commitees INTEGER, perdues INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS trous (
+             id INTEGER PRIMARY KEY,
+             session INTEGER NOT NULL,
+             flux TEXT NOT NULL,
+             apres_trame INTEGER,
+             debut_us INTEGER NOT NULL,
+             fin_us INTEGER NOT NULL,
+             nombre INTEGER,
+             cause TEXT NOT NULL
+         );
+         PRAGMA user_version = {VERSION_SCHEMA};"
+    ))
+    .map_err(base)
+}
+
+fn version_de(conn: &Connection) -> Result<i64, ErreurJournal> {
+    conn.query_row("PRAGMA user_version", [], |l| l.get(0))
+        .map_err(base)
+}
+
+/// Contrôles d'ouverture, sans rien écrire : version connue, colonnes de `trames` (JRN-40). Rend la version.
+/// Version et colonnes sont lues dans une même transaction de lecture : une migration concurrente ne les sépare pas.
+fn controler(conn: &Connection) -> Result<i64, ErreurJournal> {
+    let tx = conn.unchecked_transaction().map_err(base)?;
+    controler_dans(&tx)
+}
+
+/// `controler` dans la transaction de l'appelant.
+fn controler_dans(conn: &Connection) -> Result<i64, ErreurJournal> {
+    let version = version_de(conn)?;
+    if version > VERSION_SCHEMA {
+        return Err(ErreurJournal::Version(version));
+    }
+    let colonnes = colonnes_de(conn)?;
+    let attendues: &[&str] = if version >= 2 {
+        &COLONNES_V2
+    } else {
+        &COLONNES_V1
+    };
+    if !colonnes.is_empty() && colonnes != attendues {
         return Err(ErreurJournal::Schema(format!(
             "colonnes de trames : {colonnes:?}"
         )));
@@ -3524,18 +3684,29 @@ mod tests {
     }
 
     #[test]
-    fn ecrire_lot_refuse_une_trame_fd_ou_distante() {
-        let fd = CanFrame::new_fd(0x1, false, &[1], false, false).unwrap();
-        let distante = CanFrame::new_remote(0x1, false, 2).unwrap();
-        for refusee in [fd, distante] {
-            let mut j = Journal::ouvrir(":memory:").unwrap();
-            let lot = [(1, trame(1)), (2, refusee)];
-            assert!(matches!(
-                j.ecrire_lot("bus", &lot),
-                Err(ErreurJournal::NonRepresentable)
-            ));
-            assert!(j.lire("bus").unwrap().is_empty());
-        }
+    fn ecrire_lot_accepte_un_lot_mixte() {
+        let fd = CanFrame::new_fd(0x1, false, &[1; 12], true, true).unwrap();
+        let distante = CanFrame::new_remote(0x1, true, 2).unwrap();
+        let lot = [(1, trame(1)), (2, fd), (3, distante), (4, trame(4))];
+        let mut j = Journal::ouvrir(":memory:").unwrap();
+        j.ecrire_lot("bus", &lot).unwrap();
+        let ids: Vec<i64> = j
+            .conn
+            .prepare("SELECT id FROM trames ORDER BY id")
+            .unwrap()
+            .query_map([], |l| l.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.windows(2).all(|p| p[0] < p[1]));
+        let relues: Vec<CanFrame> = j
+            .lire("bus")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.trame)
+            .collect();
+        assert_eq!(relues, vec![trame(1), fd, distante, trame(4)]);
     }
 
     #[tokio::test]
@@ -3600,68 +3771,608 @@ mod tests {
         .unwrap();
     }
 
+    /// Fichier v1 fait à la main (schéma v1 recopié en dur) : trois trames, deux sessions dont une `echouee`, trois trous.
+    fn fichier_v1(chemin: &Path) {
+        let c = Connection::open(chemin).unwrap();
+        c.execute_batch(
+            "CREATE TABLE trames (
+                 id INTEGER PRIMARY KEY, flux TEXT NOT NULL, horodatage_us INTEGER NOT NULL,
+                 can_id INTEGER NOT NULL, etendu INTEGER NOT NULL, donnees BLOB NOT NULL
+             );
+             CREATE INDEX trames_flux ON trames(flux, id);
+             CREATE TABLE sessions (
+                 id INTEGER PRIMARY KEY, flux TEXT NOT NULL, niveau TEXT NOT NULL,
+                 debut_us INTEGER NOT NULL, fin_us INTEGER, etat TEXT NOT NULL,
+                 observees INTEGER, commitees INTEGER, perdues INTEGER
+             );
+             CREATE TABLE trous (
+                 id INTEGER PRIMARY KEY, session INTEGER NOT NULL, flux TEXT NOT NULL,
+                 apres_trame INTEGER, debut_us INTEGER NOT NULL, fin_us INTEGER NOT NULL,
+                 nombre INTEGER, cause TEXT NOT NULL
+             );
+             INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees) VALUES
+                 ('bus', 10, 291, 0, x'01'),
+                 ('bus', 20, 292, 0, x'0203'),
+                 ('bus', 30, 536870911, 1, x'');
+             INSERT INTO sessions (flux, niveau, debut_us, fin_us, etat, observees, commitees, perdues) VALUES
+                 ('bus', 'telemetrie', 5, 25, 'close', 3, 3, 0),
+                 ('bus', 'strict', 26, 40, 'echouee', 3, 3, 0);
+             INSERT INTO trous (session, flux, apres_trame, debut_us, fin_us, nombre, cause) VALUES
+                 (1, 'bus', 1, 12, 13, 1, 'non_representable'),
+                 (2, 'bus', 2, 27, 28, 5, 'relance'),
+                 (2, 'bus', 3, 29, 30, NULL, 'abonne_lent');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+
+    fn trames_v1() -> Vec<CanFrame> {
+        vec![
+            CanFrame::new(291, false, &[1]).unwrap(),
+            CanFrame::new(292, false, &[2, 3]).unwrap(),
+            CanFrame::new(0x1FFF_FFFF, true, &[]).unwrap(),
+        ]
+    }
+
+    type Lignes = Vec<Vec<rusqlite::types::Value>>;
+
+    fn lignes(c: &Connection, sql: &str) -> Lignes {
+        let mut r = c.prepare(sql).unwrap();
+        let n = r.column_count();
+        r.query_map([], |l| {
+            (0..n)
+                .map(|i| l.get::<_, rusqlite::types::Value>(i))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    /// Toutes les lignes de `trames` (six colonnes d'origine), `sessions` et `trous`, lues par une connexion brute.
+    fn contenu(chemin: &Path) -> (Lignes, Lignes, Lignes) {
+        let c = Connection::open(chemin).unwrap();
+        let autre = |nom: &str| {
+            if table_presente(&c, nom).unwrap() {
+                lignes(&c, &format!("SELECT * FROM {nom} ORDER BY id"))
+            } else {
+                Vec::new()
+            }
+        };
+        (
+            lignes(
+                &c,
+                "SELECT id, flux, horodatage_us, can_id, etendu, donnees FROM trames ORDER BY id",
+            ),
+            autre("sessions"),
+            autre("trous"),
+        )
+    }
+
+    fn colonnes_brutes(chemin: &Path) -> Vec<String> {
+        colonnes_de(&Connection::open(chemin).unwrap()).unwrap()
+    }
+
+    const DIX_COLONNES: [&str; 10] = [
+        "id",
+        "flux",
+        "horodatage_us",
+        "can_id",
+        "etendu",
+        "donnees",
+        "drapeaux",
+        "dlc_rtr",
+        "seq",
+        "session",
+    ];
+
+    fn sessions_et_trous(chemin: &Path) -> (Vec<Session>, Vec<Trou>) {
+        let j = Journal::ouvrir_lecture(chemin).unwrap();
+        let mut trous = Vec::new();
+        j.trous_par("bus", |t| {
+            trous.push(t);
+            true
+        })
+        .unwrap();
+        (j.sessions("bus").unwrap(), trous)
+    }
+
     #[test]
-    fn fichier_neuf_est_en_version_1() {
-        let chemin = chemin_test("v1");
+    fn fichier_neuf_est_en_version_2() {
+        let chemin = chemin_test("v2");
         effacer(&chemin);
         let j = Journal::ouvrir(&chemin).unwrap();
-        assert_eq!(j.version().unwrap(), 1);
+        assert_eq!(j.version().unwrap(), 2);
         assert!(j.sessions("bus").unwrap().is_empty());
         drop(j);
-        assert_eq!(version_brute(&chemin), 1);
+        assert_eq!(version_brute(&chemin), 2);
+        assert_eq!(colonnes_brutes(&chemin), DIX_COLONNES);
         effacer(&chemin);
     }
 
     #[test]
-    fn fichier_v0_est_migre_a_l_ouverture_en_ecriture() {
+    fn aller_retour_fd_de_chaque_longueur() {
+        let mut trames = Vec::new();
+        for n in (0..=8).chain([12, 16, 20, 24, 32, 48, 64]) {
+            let octets: Vec<u8> = (0..n as u8)
+                .map(|i| i.wrapping_mul(3).wrapping_add(n as u8))
+                .collect();
+            trames.push(CanFrame::new_fd(0x100 + n as u32, false, &octets, false, false).unwrap());
+        }
+        let octets: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(5).wrapping_add(1))
+            .collect();
+        for (brs, esi) in [(false, false), (true, false), (false, true), (true, true)] {
+            trames.push(CanFrame::new_fd(0x200, false, &octets, brs, esi).unwrap());
+        }
+        trames.push(CanFrame::new_fd(0x01AB_CDEF, true, &octets, true, true).unwrap());
+        let mut j = Journal::ouvrir(":memory:").unwrap();
+        let lot: Vec<(i64, CanFrame)> = trames.iter().map(|t| (1, *t)).collect();
+        j.ecrire_lot("bus", &lot).unwrap();
+        let relues = j.lire("bus").unwrap();
+        assert_eq!(relues.len(), trames.len());
+        for (e, t) in relues.iter().zip(&trames) {
+            assert_eq!(&e.trame, t);
+            assert!(e.trame.is_fd());
+            assert!(!e.trame.is_remote());
+            assert_eq!(e.trame.brs(), t.brs());
+            assert_eq!(e.trame.esi(), t.esi());
+            assert_eq!(e.trame.data(), t.data());
+            assert_eq!(e.trame.is_extended(), t.is_extended());
+        }
+        let drapeaux: Vec<i64> = j
+            .conn
+            .prepare("SELECT drapeaux FROM trames ORDER BY id")
+            .unwrap()
+            .query_map([], |l| l.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(&drapeaux[16..20], &[1, 3, 5, 7]);
+    }
+
+    #[test]
+    fn aller_retour_trame_distante() {
+        let mut trames = Vec::new();
+        for dlc in [0u8, 3, 8] {
+            for etendu in [false, true] {
+                trames.push(CanFrame::new_remote(0x55, etendu, dlc).unwrap());
+            }
+        }
+        let mut j = Journal::ouvrir(":memory:").unwrap();
+        let lot: Vec<(i64, CanFrame)> = trames.iter().map(|t| (1, *t)).collect();
+        j.ecrire_lot("bus", &lot).unwrap();
+        let relues = j.lire("bus").unwrap();
+        for (e, t) in relues.iter().zip(&trames) {
+            assert!(e.trame.is_remote());
+            assert_eq!(e.trame.dlc(), t.dlc());
+            assert!(e.trame.data().is_empty());
+            assert_eq!(&e.trame, t);
+        }
+        let brut = lignes(
+            &j.conn,
+            "SELECT length(donnees), dlc_rtr, drapeaux FROM trames ORDER BY id",
+        );
+        use rusqlite::types::Value::Integer;
+        for (ligne, t) in brut.iter().zip(&trames) {
+            assert_eq!(
+                ligne,
+                &vec![Integer(0), Integer(i64::from(t.dlc())), Integer(8)]
+            );
+        }
+        assert_eq!(brut.len(), 6);
+    }
+
+    #[test]
+    fn trame_classique_s_ecrit_avec_les_valeurs_par_defaut() {
+        let mut j = Journal::ouvrir(":memory:").unwrap();
+        j.ecrire("bus", &trame(7)).unwrap();
+        j.ecrire(
+            "bus",
+            &CanFrame::new_fd(0x1, false, &[0; 8], false, false).unwrap(),
+        )
+        .unwrap();
+        use rusqlite::types::Value::{Integer, Null};
+        let brut = lignes(
+            &j.conn,
+            "SELECT drapeaux, dlc_rtr, seq, session FROM trames ORDER BY id",
+        );
+        assert_eq!(brut[0], vec![Integer(0), Null, Null, Null]);
+        assert_eq!(brut[1], vec![Integer(1), Null, Null, Null]);
+        let relues = j.lire("bus").unwrap();
+        assert!(relues
+            .iter()
+            .all(|e| e.seq.is_none() && e.session.is_none()));
+        assert!(!relues[0].trame.is_fd() && relues[1].trame.is_fd());
+    }
+
+    #[test]
+    fn fichier_v1_est_migre_sans_perte() {
+        let chemin = chemin_test("migre-v1");
+        effacer(&chemin);
+        fichier_v1(&chemin);
+        let avant = contenu(&chemin);
+        let (sessions_avant, trous_avant) = sessions_et_trous(&chemin);
+        assert_eq!((sessions_avant.len(), trous_avant.len()), (2, 3));
+        let mut j = Journal::ouvrir(&chemin).unwrap();
+        assert_eq!(j.version().unwrap(), 2);
+        assert_eq!(contenu(&chemin), avant);
+        assert_eq!(colonnes_brutes(&chemin), DIX_COLONNES);
+        use rusqlite::types::Value::{Integer, Null};
+        let nouvelles = lignes(
+            &j.conn,
+            "SELECT drapeaux, dlc_rtr, seq, session FROM trames",
+        );
+        assert_eq!(nouvelles.len(), 3);
+        assert!(nouvelles
+            .iter()
+            .all(|l| l == &vec![Integer(0), Null, Null, Null]));
+        assert_eq!(sessions_et_trous(&chemin), (sessions_avant, trous_avant));
+        let fd = CanFrame::new_fd(0x7FF, false, &[9; 64], true, true).unwrap();
+        j.ecrire_lot("bus", &[(99, fd)]).unwrap();
+        let mut attendues = trames_v1();
+        attendues.push(fd);
+        let relues: Vec<CanFrame> = j
+            .lire("bus")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.trame)
+            .collect();
+        assert_eq!(relues, attendues);
+        drop(j);
+        effacer(&chemin);
+    }
+
+    #[test]
+    fn fichier_v0_est_migre_en_v2() {
         let chemin = chemin_test("v0-ecriture");
         effacer(&chemin);
         fichier_v0(&chemin);
+        let avant = contenu(&chemin);
+        assert!(avant.1.is_empty() && avant.2.is_empty());
         let j = Journal::ouvrir(&chemin).unwrap();
-        assert_eq!(j.version().unwrap(), 1);
+        assert_eq!(j.version().unwrap(), 2);
         let lues = j.lire("bus").unwrap();
         assert_eq!(lues.len(), 1);
         assert_eq!(lues[0].horodatage_us, 42);
         assert_eq!(lues[0].trame, CanFrame::new(291, false, &[1]).unwrap());
+        assert!((lues[0].seq, lues[0].session) == (None, None));
         assert!(j.sessions("bus").unwrap().is_empty());
+        drop(j);
+        assert_eq!(contenu(&chemin), avant);
+        assert_eq!(colonnes_brutes(&chemin), DIX_COLONNES);
+        let c = Connection::open(&chemin).unwrap();
+        assert!(table_presente(&c, "sessions").unwrap() && table_presente(&c, "trous").unwrap());
         effacer(&chemin);
     }
 
     #[test]
-    fn fichier_v0_se_lit_en_lecture_seule_sans_migration() {
-        let chemin = chemin_test("v0-lecture");
+    fn fichiers_v0_et_v1_se_lisent_sans_migration() {
+        for (nom, version, fabriquer) in [
+            ("lecture-v0", 0, fichier_v0 as fn(&Path)),
+            ("lecture-v1", 1, fichier_v1 as fn(&Path)),
+        ] {
+            let chemin = chemin_test(nom);
+            effacer(&chemin);
+            fabriquer(&chemin);
+            let avant = std::fs::read(&chemin).unwrap();
+            let j = Journal::ouvrir_lecture(&chemin).unwrap();
+            assert_eq!(j.version().unwrap(), version);
+            let lues = j.lire("bus").unwrap();
+            assert_eq!(lues.len(), if version == 0 { 1 } else { 3 });
+            assert!(lues.iter().all(|e| e.seq.is_none() && e.session.is_none()));
+            assert!(lues
+                .iter()
+                .all(|e| !e.trame.is_fd() && !e.trame.is_remote()));
+            assert_eq!(j.derniere_session("bus").unwrap().is_some(), version == 1);
+            j.trous_par("bus", |_| true).unwrap();
+            drop(j);
+            assert_eq!(std::fs::read(&chemin).unwrap(), avant, "{nom}");
+            assert_eq!(version_brute(&chemin), version);
+            for ext in ["db-wal", "db-shm", "db-journal"] {
+                assert!(!chemin.with_extension(ext).exists(), "{nom} : {ext}");
+            }
+            effacer(&chemin);
+        }
+    }
+
+    #[test]
+    fn migration_abandonnee_ne_change_rien() {
+        for (nom, version, fabriquer) in [
+            ("abandon-v0", 0, fichier_v0 as fn(&Path)),
+            ("abandon-v1", 1, fichier_v1 as fn(&Path)),
+        ] {
+            let chemin = chemin_test(nom);
+            effacer(&chemin);
+            fabriquer(&chemin);
+            let (colonnes, avant) = (colonnes_brutes(&chemin), contenu(&chemin));
+            {
+                let mut c = Connection::open(&chemin).unwrap();
+                let tx = c
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                migrer(&tx).unwrap();
+                assert_eq!(version_de(&tx).unwrap(), 2);
+            } // transaction lâchée sans COMMIT
+            assert_eq!(version_brute(&chemin), version, "{nom}");
+            assert_eq!(colonnes_brutes(&chemin), colonnes, "{nom}");
+            assert_eq!(contenu(&chemin), avant, "{nom}");
+            let j = Journal::ouvrir(&chemin).unwrap();
+            assert_eq!(j.version().unwrap(), 2);
+            drop(j);
+            assert_eq!(colonnes_brutes(&chemin), DIX_COLONNES);
+            effacer(&chemin);
+        }
+    }
+
+    #[test]
+    fn migration_refusee_par_un_autre_ecrivain_ne_change_rien() {
+        let chemin = chemin_test("migration-occupee");
         effacer(&chemin);
-        fichier_v0(&chemin);
-        let j = Journal::ouvrir_lecture(&chemin).unwrap();
-        assert_eq!(j.version().unwrap(), 0);
-        assert_eq!(j.lire("bus").unwrap().len(), 1);
-        assert!(j.sessions("bus").unwrap().is_empty());
-        assert_eq!(j.derniere_session("bus").unwrap(), None);
-        j.trous_par("bus", |_| panic!("aucun trou attendu"))
-            .unwrap();
+        fichier_v1(&chemin);
+        let avant = contenu(&chemin);
+        let autre = Connection::open(&chemin).unwrap();
+        autre.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let r = Journal::ouvrir_avec(&chemin, Duration::from_millis(50));
+        assert!(matches!(r, Err(ErreurJournal::Occupee)), "{:?}", r.err());
+        assert_eq!(version_brute(&chemin), 1);
+        assert_eq!(contenu(&chemin), avant);
+        assert_eq!(colonnes_brutes(&chemin).len(), 6);
+        autre.execute_batch("ROLLBACK;").unwrap();
+        drop(autre);
+        let j = Journal::ouvrir(&chemin).unwrap();
+        assert_eq!(j.version().unwrap(), 2);
         drop(j);
-        assert_eq!(version_brute(&chemin), 0);
+        assert_eq!(contenu(&chemin), avant);
+        effacer(&chemin);
+    }
+
+    #[test]
+    fn deux_ouvertures_migrent_une_seule_fois() {
+        let chemin = chemin_test("migration-double");
+        effacer(&chemin);
+        fichier_v1(&chemin);
+        let avant = contenu(&chemin);
+        let depart = Arc::new(std::sync::Barrier::new(2));
+        let fils: Vec<_> = (0..2)
+            .map(|_| {
+                let (chemin, depart) = (chemin.clone(), depart.clone());
+                std::thread::spawn(move || {
+                    depart.wait();
+                    Journal::ouvrir(&chemin).map(drop)
+                })
+            })
+            .collect();
+        for f in fils {
+            let r = f.join().unwrap();
+            assert!(r.is_ok(), "{:?}", r.err());
+        }
+        assert_eq!(version_brute(&chemin), 2);
+        assert_eq!(colonnes_brutes(&chemin), DIX_COLONNES);
+        assert_eq!(contenu(&chemin), avant);
         effacer(&chemin);
     }
 
     #[test]
     fn version_future_est_refusee_sans_ecriture() {
-        let chemin = chemin_test("v-future");
-        effacer(&chemin);
-        Connection::open(&chemin)
+        for version in [3, 99] {
+            let chemin = chemin_test(&format!("v-future-{version}"));
+            effacer(&chemin);
+            Connection::open(&chemin)
+                .unwrap()
+                .execute_batch(&format!("PRAGMA user_version = {version};"))
+                .unwrap();
+            let avant = std::fs::read(&chemin).unwrap();
+            assert!(matches!(
+                Journal::ouvrir(&chemin),
+                Err(ErreurJournal::Version(v)) if v == version
+            ));
+            assert!(matches!(
+                Journal::ouvrir_lecture(&chemin),
+                Err(ErreurJournal::Version(v)) if v == version
+            ));
+            assert_eq!(mode_brut(&chemin), "delete");
+            assert_eq!(version_brute(&chemin), version);
+            assert_eq!(std::fs::read(&chemin).unwrap(), avant);
+            effacer(&chemin);
+        }
+    }
+
+    #[test]
+    fn version_et_colonnes_incoherentes_sont_refusees() {
+        let mut autre_ordre = DIX_COLONNES;
+        autre_ordre.swap(6, 7);
+        let mut onze = DIX_COLONNES.to_vec();
+        onze.push("en_trop");
+        let cas: Vec<(i64, Vec<&str>)> = vec![
+            (1, DIX_COLONNES.to_vec()),
+            (2, DIX_COLONNES[..6].to_vec()),
+            (2, onze),
+            (2, autre_ordre.to_vec()),
+        ];
+        for (i, (version, colonnes)) in cas.into_iter().enumerate() {
+            let chemin = chemin_test(&format!("incoherent-{i}"));
+            effacer(&chemin);
+            Connection::open(&chemin)
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TABLE trames ({}); PRAGMA user_version = {version};",
+                    colonnes.join(", ")
+                ))
+                .unwrap();
+            let avant = std::fs::read(&chemin).unwrap();
+            assert!(matches!(
+                Journal::ouvrir(&chemin),
+                Err(ErreurJournal::Schema(_))
+            ));
+            assert!(matches!(
+                Journal::ouvrir_lecture(&chemin),
+                Err(ErreurJournal::Schema(_))
+            ));
+            assert_eq!(std::fs::read(&chemin).unwrap(), avant, "cas {i}");
+            effacer(&chemin);
+        }
+    }
+
+    #[test]
+    fn ligne_v2_invalide_est_refusee_a_la_lecture() {
+        // (données, drapeaux, dlc_rtr, seq)
+        type Cas = (Vec<u8>, i64, Option<i64>, Option<i64>);
+        let cas: Vec<Cas> = vec![
+            (vec![], 16, None, None),
+            (vec![], -1, None, None),
+            (vec![], 9, Some(3), None),
+            (vec![1], 2, None, None),
+            (vec![1], 4, None, None),
+            (vec![], 8, None, None),
+            (vec![1], 8, Some(1), None),
+            (vec![1], 0, Some(3), None),
+            (vec![], 8, Some(9), None),
+            (vec![1], 0, None, Some(-1)),
+            (vec![0; 9], 1, None, None),
+            (vec![0; 12], 0, None, None),
+        ];
+        for (i, (donnees, drapeaux, dlc_rtr, seq)) in cas.into_iter().enumerate() {
+            let mut j = Journal::ouvrir(":memory:").unwrap();
+            j.ecrire("bus", &trame(1)).unwrap();
+            j.conn
+                .execute(
+                    "INSERT INTO trames (flux, horodatage_us, can_id, etendu, donnees, drapeaux, dlc_rtr, seq)
+                     VALUES ('bus', 2, 5, 0, ?1, ?2, ?3, ?4)",
+                    params![donnees, drapeaux, dlc_rtr, seq],
+                )
+                .unwrap();
+            let mut remises = Vec::new();
+            let r = j.lire_par("bus", |e| {
+                remises.push(e);
+                true
+            });
+            assert!(matches!(r, Err(ErreurJournal::Trame(_))), "cas {i} : {r:?}");
+            assert_eq!(remises.len(), 1, "cas {i}");
+            assert_eq!(remises[0].trame, trame(1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_mixte_v0_v1_v2() {
+        let chemin = chemin_test("rejeu-mixte");
+        effacer_jours(&chemin, &[0, 1, 2]);
+        fichier_v0(&fichier_du_jour(&chemin, 0));
+        let v1 = fichier_du_jour(&chemin, 1);
+        fichier_v1(&v1);
+        Connection::open(&v1)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 2;")
+            .execute_batch("DELETE FROM trous WHERE id > 1;")
             .unwrap();
-        assert!(matches!(
-            Journal::ouvrir(&chemin),
-            Err(ErreurJournal::Version(2))
-        ));
-        assert!(matches!(
-            Journal::ouvrir_lecture(&chemin),
-            Err(ErreurJournal::Version(2))
-        ));
-        assert_eq!(mode_brut(&chemin), "delete");
-        assert_eq!(version_brute(&chemin), 2);
+        let v2 = [
+            trame(7),
+            CanFrame::new_fd(0x300, true, &[0xAB; 64], true, true).unwrap(),
+            CanFrame::new_remote(0x44, false, 5).unwrap(),
+        ];
+        {
+            let mut j = Journal::ouvrir(fichier_du_jour(&chemin, 2)).unwrap();
+            let lot: Vec<(i64, CanFrame)> = v2
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (2 * JOUR_US + i as i64 * 1_000, *t))
+                .collect();
+            j.ecrire_lot("bus", &lot).unwrap();
+            finir(j).unwrap();
+        }
+        let (bilan, recues) = rejouer_et_lire(&chemin, 1.0).await;
+        let versions: Vec<i64> = (0..3)
+            .map(|j| version_brute(&fichier_du_jour(&chemin, j)))
+            .collect();
+        effacer_jours(&chemin, &[0, 1, 2]);
+        let mut attendues = vec![CanFrame::new(291, false, &[1]).unwrap()];
+        attendues.extend(trames_v1());
+        attendues.extend(v2);
+        assert_eq!(recues, attendues);
+        assert_eq!(
+            (bilan.fichiers_lus, bilan.fichiers_v0, bilan.trous),
+            (3, 1, 1)
+        );
+        assert!(bilan.fichiers_abimes.is_empty(), "{bilan:?}");
+        assert_eq!(versions, vec![0, 1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejeu_signale_un_fichier_futur_et_continue() {
+        let chemin = chemin_test("rejeu-futur");
+        effacer_jours(&chemin, &[0, 1, 2]);
+        ecrire_jour(&chemin, 0, &[(1_000, 1)]);
+        let futur = fichier_du_jour(&chemin, 1);
+        fichier_v1(&futur);
+        Connection::open(&futur)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 3;")
+            .unwrap();
+        let avant = std::fs::read(&futur).unwrap();
+        ecrire_jour(&chemin, 2, &[(1_000, 3)]);
+        let (bilan, recues) = rejouer_et_lire(&chemin, 1.0).await;
+        let apres = std::fs::read(&futur).unwrap();
+        effacer_jours(&chemin, &[0, 1, 2]);
+        assert_eq!(recues, vec![trame(1), trame(3)]);
+        assert_eq!(bilan.fichiers_abimes, vec![futur]);
+        assert_eq!(bilan.fichiers_lus, 2);
+        assert!(!bilan.complet());
+        assert_eq!(apres, avant);
+    }
+
+    #[tokio::test]
+    async fn capture_demarre_sur_un_fichier_du_jour_v1() {
+        let chemin = chemin_test("cap-v1");
+        effacer(&chemin);
+        let fichier = du_jour(&chemin);
+        fichier_v1(&fichier);
+        let avant = contenu(&fichier);
+        let (tx, rx) = canal::<CanFrame>(16);
+        tx.send(trame(9)).unwrap();
+        drop(tx);
+        let bilan = enregistrer(chemin.clone(), "bus", telemetrie(), rx)
+            .await
+            .unwrap();
+        assert_eq!(version_brute(&fichier), 2);
+        let apres = contenu(&fichier);
+        assert_eq!(apres.0[..3], avant.0[..]);
+        assert_eq!(apres.1[..2], avant.1[..]);
+        assert_eq!(apres.2[..3], avant.2[..]);
+        let trous = trous_de(&fichier, "bus");
+        assert_eq!(trous.len(), 4);
+        assert_eq!(trous[3].cause, Cause::Relance);
+        assert_eq!(trous[3].session, bilan.session);
+        let relues: Vec<CanFrame> = Journal::ouvrir(&fichier)
+            .unwrap()
+            .lire("bus")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.trame)
+            .collect();
+        let mut attendues = trames_v1();
+        attendues.push(trame(9));
+        assert_eq!(relues, attendues);
+        effacer(&chemin);
+    }
+
+    #[tokio::test]
+    async fn capture_refuse_un_fichier_du_jour_futur() {
+        let chemin = chemin_test("cap-futur");
+        effacer(&chemin);
+        let fichier = du_jour(&chemin);
+        fichier_v1(&fichier);
+        Connection::open(&fichier)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 3;")
+            .unwrap();
+        let avant = std::fs::read(&fichier).unwrap();
+        let (tx, rx) = canal::<CanFrame>(16);
+        drop(tx);
+        let r = enregistrer(chemin.clone(), "bus", telemetrie(), rx).await;
+        assert!(
+            matches!(r, Err(ErreurCapture::Ouverture(ErreurJournal::Version(3)))),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read(&fichier).unwrap(), avant);
         effacer(&chemin);
     }
 
@@ -3794,6 +4505,7 @@ mod tests {
             (Cause::ArretNonPropre, "arret_non_propre"),
             (Cause::Corruption, "corruption"),
             (Cause::NonRepresentable, "non_representable"),
+            (Cause::BusEnPanne, "bus_en_panne"),
         ];
         for (c, t) in causes {
             assert_eq!(c.texte(), t);
@@ -3935,8 +4647,8 @@ mod tests {
     }
 
     #[test]
-    fn ouvrir_un_fichier_v1_n_ecrit_rien() {
-        let chemin = chemin_test("v1-occupe");
+    fn fichier_v2_n_ecrit_rien_a_l_ouverture() {
+        let chemin = chemin_test("v2-occupe");
         effacer(&chemin);
         let j = Journal::ouvrir(&chemin).unwrap();
         let autre = Connection::open(&chemin).unwrap();
