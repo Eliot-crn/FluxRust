@@ -53,15 +53,15 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
 
   msrv:
-    name: MSRV 1.85
+    name: MSRV 1.89
     runs-on: ubuntu-latest
-    # Version minimale déclarée dans Cargo.toml (rust-version) ; tokio 1.54 l'impose.
+    # Version minimale déclarée dans Cargo.toml (rust-version) ; rusqlite 0.41 (libsqlite3-sys 0.39, SQLite 3.54, RUSTSEC-2026-0459) l'impose.
     steps:
       - name: Récupérer le code
         uses: actions/checkout@v4
 
-      - name: Installer la toolchain 1.85
-        uses: dtolnay/rust-toolchain@1.85
+      - name: Installer la toolchain 1.89
+        uses: dtolnay/rust-toolchain@1.89
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2

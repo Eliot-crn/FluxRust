@@ -3,7 +3,7 @@
 Ce fichier est la maison des règles de code, de l'API actuelle, des recettes et des pièges. Carte du dépôt pour un humain : [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Ajouter un pack pas à pas : [`docs/GUIDE_DEVELOPPEUR.md`](docs/GUIDE_DEVELOPPEUR.md). Règles des agents : [`AGENTS.md`](AGENTS.md). Les numéros de section de ce fichier sont cités ailleurs : ne pas les changer.
 
 ## 1. Projet
-- Workspace Rust, édition 2021, `rust-version` 1.85. Runtime : `tokio`.
+- Workspace Rust, édition 2021, `rust-version` 1.89. Runtime : `tokio`.
 - But : application découpée en **modules supervisés** qui lisent et émettent des **trames CAN** sur un bus logiciel (`Fabric`) et s'échangent des messages par des liens. Un module qui tombe est relancé ; les autres ne bougent pas.
 - État : le runtime existe (registre, superviseur, orchestre, contexte de module, bus logiciel, bus virtuel, liens de messages, harnais d'essai), ainsi que le journal (enregistreur et rejeu, modules supervisés), le démonstrateur `app` et trois packs (`modele`, `pico-liaison`, `pico-requete`).
 - Pas de pilote CAN dans le dépôt (décision C-01) ; SocketCAN reste dans le banc externe. Pas de module métier.
@@ -432,7 +432,7 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Dans `bus.rs`, ne jamais lâcher à la main un `Sender` qui mène à un module (passer par `Enveloppe`) : sinon le réveil du module tourne dans la tâche du bus (P1).
 - Dans `bus.rs`, ne jamais faire attendre un futur de module sur un canal borné ou un sémaphore dont la tâche du bus rend les places (passer par le relais, qui dépose lui-même la commande) : sinon un module oublieux vole les places des autres (V1).
 - Dans `contexte.rs` : ne jamais rendre `true` depuis un `send_if_modified` appelé dans un `Drop` (réveil non gardé) ; tout réveil d'une table de lien passe par `gardee`.
-- `fetch_update` des atomiques est déprécié sur la chaîne récente et `try_update` n'existe pas en 1.85 : écrire la boucle `compare_exchange_weak`.
+- `fetch_update` des atomiques est déprécié sur la chaîne récente et `try_update` n'est pas stable en 1.89 (version minimale) : écrire la boucle `compare_exchange_weak`.
 
 ## 9. Non fait / hors périmètre actuel
 - Pilote d'interface (hors périmètre, C-01).

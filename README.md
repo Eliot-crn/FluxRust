@@ -30,7 +30,7 @@ Le dépôt reste local : pas de push. Aucun port ouvert, aucun fichier supprimé
 
 ## Prérequis
 
-- Rust 1.85 ou plus récent avec `cargo` (par `rustup` ou par le paquet de ta distribution), édition 2021.
+- Rust 1.89 ou plus récent avec `cargo` (par `rustup` ou par le paquet de ta distribution), édition 2021.
 - Un compilateur C : SQLite est embarqué dans le journal et compilé avec le projet.
 - Linux : seule plateforme validée (Windows : compilation seulement, OWN-06).
 
