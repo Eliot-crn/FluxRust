@@ -14,7 +14,7 @@ Spécifications et décisions (les fichier:ligne cités dans les documents des p
 - `decisions/ADR-0002-trame-can-fd-et-enveloppe.md` — trame CAN classique et FD, enveloppe horodatée à la source.
 - `decisions/ADR-0003-crates-manifeste-et-modules.md` — un seul crate runtime, manifeste en valeur Rust, inscription statique.
 - `MODULE_CONTRACTS.md` — contrat des modules (MOD-01 à MOD-44) : manifeste, cycle de vie, `ModuleContext`, liens, budgets.
-- `CAN_FABRIC_SPEC.md` — bus CAN logiciel et bus virtuel déterministe (FAB-01 à FAB-26).
+- `CAN_FABRIC_SPEC.md` — bus CAN logiciel et bus virtuel déterministe (FAB-01 à FAB-26 ; FAB-26 levée par l'ADR-0008).
 - `decisions/ADR-0004-carte-des-protocoles-et-pack-exemple.md` — carte des 7 familles de protocoles, protocole d'exemple Pico (tient lieu de `PROTOCOL_MODULES.md`).
 - `DEMONSTRATOR_AND_BENCHMARKS.md` — démonstrateur SDK et méthode de mesure.
 - `PROFILES_AND_VALUES.md` — profils, latences et valeurs proposés à partir de la campagne au calme de D-09a (D-09b). Réponses du propriétaire à QP-01 à QP-15 reçues le 22/12/2026 : valeurs validées comme repères (QP-14) ; dans le code depuis D-12a et D-12b : le plancher VAL-31 et la rétention de 24 heures, dans `crates/app` seulement. Complété le 22/12/2026 : profils et latences de réception et arrêt sur signal (VAL-05 à VAL-08, VAL-44 à VAL-56), validés comme repères le même jour (QP-16 et QP-17 : A).
@@ -22,6 +22,7 @@ Spécifications et décisions (les fichier:ligne cités dans les documents des p
 - `decisions/ADR-0005-api-du-journal-v1.md` — API publique du journal v1 (erreurs sans SQLite, capture, sessions, trous).
 - `decisions/ADR-0006-delai-de-demarrage-et-cascade.md` — délai de démarrage au manifeste et cascade `Degrade`.
 - `decisions/ADR-0007-fin-abonnement-panne.md` — fin d'un abonnement : distinguer la panne du bus de son arrêt.
+- `decisions/ADR-0008-journal-v2-can-fd.md` — format v2 du journal : trames CAN FD et distantes enregistrées, séquence et session, migration en place, cause `bus_en_panne`.
 
 Guides :
 - `ARCHITECTURE.md` — carte des crates, couches, trajets d'une trame et d'un message, domaines de panne.

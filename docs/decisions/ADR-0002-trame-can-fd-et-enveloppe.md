@@ -174,6 +174,8 @@ Tous compilent inchangés : mêmes signatures, mêmes types. Autres effets :
 
 ## 5. Compatibilité du journal (Q-17 = plus tard)
 
+Renvoi (22/12/2026) : la migration v2 annoncée ici est faite. Voir l'[ADR-0008](ADR-0008-journal-v2-can-fd.md) (colonnes `drapeaux`, `dlc_rtr`, `seq`, `session` ; paquet D-13). Le texte de cette section décrit le format v1.
+
 Le format v1 du journal, accepté le 21/12/2026 (tables `sessions` et `trous`, `user_version` : JRN-39 et
 JRN-40), n'est pas modifié par cet ADR. Q-17 le confirme : pas de colonnes FD maintenant.
 
@@ -207,7 +209,7 @@ Conséquences :
   trame de 64 octets. Le coût de copie est à mesurer en phase D (Q-18) ; aucune valeur ici.
 - Un code DLC de 9 à 15 reçu sur un bus classique (qui signifie 8 octets) n'a pas de valeur propre : il se
   normalise en 8 octets, et le code d'origine est perdu. Choix à confirmer à l'implémentation.
-- **Trame FD ou RTR devant un enregistreur v1 (Q-21, décidé le 21/12/2026).** La trame n'est pas écrite. Elle est comptée et inscrite comme un trou de cause `non_representable` (`JOURNAL_STORAGE_SPEC.md` §3 et §4). En strict, la première fait échouer la capture ; en télémétrie, la capture continue. Aucune ligne fausse n'est écrite. Alternative rejetée : enregistrement tronqué sans drapeaux (lignes fausses, format v1 à rouvrir).
+- **Trame FD ou RTR devant un enregistreur v1 (Q-21, décidé le 21/12/2026).** La trame n'est pas écrite. Elle est comptée et inscrite comme un trou de cause `non_representable` (`JOURNAL_STORAGE_SPEC.md` §3 et §4). En strict, la première fait échouer la capture ; en télémétrie, la capture continue. Aucune ligne fausse n'est écrite. Alternative rejetée : enregistrement tronqué sans drapeaux (lignes fausses, format v1 à rouvrir). Renvoi (22/12/2026) : depuis le format v2, ces trames sont enregistrées et ce trou n'est plus écrit ; il reste lu dans les fichiers v1 ([ADR-0008](ADR-0008-journal-v2-can-fd.md) D1, D3).
 
 Points ouverts :
 

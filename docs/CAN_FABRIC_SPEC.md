@@ -307,13 +307,15 @@ flux rejoué (JRN-35) reste reporté : le rejeu émet des trames et ne peut pas 
 restent au bilan du rejeu. Le rejeu republie sur un bus qui n'est pas celui enregistré (ADR-0001 D5, P6).
 État actuel : le journal lit un `broadcast` (J:346-349) et date à la sortie de la file (J:350).
 Essai : abonné `Telemetrie` lent : trou égal au nombre perdu ; abonné `Strict` : session `echouee`, trou présent.
+Mise à jour D-13b (format v2, ADR-0008) : séquence écrite. L'enregistreur écrit la séquence de l'enveloppe (FAB-16) dans la colonne `seq`, sans calcul : un saut n'est pas un trou. Le sens n'est pas écrit (décision du propriétaire du 22/12/2026).
 
-**FAB-26 : le format du journal ne change pas.**
+**FAB-26 : le format du journal ne change pas.** Levée le 22/12/2026 par l'ADR-0008 (format v2, D-13) ; le texte qui suit est gardé pour l'historique.
 Doit : le format v1 du journal, accepté le 21/12, n'est pas modifié (Q-17 : plus tard). Les drapeaux FD, la séquence
 et la longueur RTR n'ont pas de colonne : la Fabric ne les écrit pas dans le journal tant qu'une migration v2 n'est pas
 décidée par ADR. Devant une trame FD ou RTR, l'enregistreur applique Q-21 : trou `non_representable` (ADR-0002 §7).
 État actuel : colonnes de `trames` : `flux`, `horodatage_us`, `can_id`, `etendu`, `donnees` (J:126-134).
 Essai : contrôle documentaire ; aucune colonne ajoutée dans le code du journal.
+Depuis D-13 : `trames` porte `drapeaux`, `dlc_rtr`, `seq` et `session` ; les trames FD et distantes sont enregistrées ; le trou `non_representable` n'est plus écrit (`docs/JOURNAL_STORAGE_SPEC.md` §3, §4, JRN-39, JRN-40).
 
 ## 13. Table de couverture
 
@@ -397,7 +399,7 @@ Scénarios du plan §8.3 :
 
 - `AbonnementCan::suivante_sans_attente` : mêmes compteurs que `suivante` ; en strict, la file est rendue en entier avant `Debordement`.
 - Côté enregistreur, au débordement : une perte comptée (`observees = commitees + perdues`, bilan non `complet()`) et un trou de nombre NULL (FAB-11) ; ce compte est un minimum connu. `Debordement` fait échouer la capture aux deux niveaux. `Ferme` (arrêt demandé, registre lâché) donne une fin normale ; une panique de la tâche du bus donne `Panne` (précisions D-07b2).
-- Le sens et la séquence ne sont pas écrits (FAB-26). Un bus `Deconnecte` pendant la capture n'invente aucun trou.
+- Le sens et la séquence ne sont pas écrits (FAB-26). Depuis D-13b (ADR-0008), la séquence est écrite ; le sens ne l'est toujours pas. Un bus `Deconnecte` pendant la capture n'invente aucun trou.
 - Horloges : trames et trous de lecture suivent l'horloge du bus ; début et fin de session, choix du fichier du jour au démarrage et fin d'un trou `panique_ecriture` restent à l'heure système, les deux peuvent s'écarter.
 - D07B1-05 : le trou `Perte(n)` est daté à la lecture, donc après les trames qui le suivent dans la file ; à minuit, il peut tomber dans le fichier du lendemain (déclencheur de l'écart JRN-28).
 - D07B1-06 : si la tâche d'écriture panique sur le lot qui porte la marque de débordement, le trou `panique_ecriture` a un nombre exact et le « nombre inconnu » disparaît ; la session reste `echouee`.

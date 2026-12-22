@@ -38,7 +38,7 @@ Dépendances : `tokio` (workspace, option `signal` pour Ctrl+C : elle ajoute `si
 Les lignes de contrôle complètes (CI locale, MSRV, doc) sont dans `AGENTS.md` §5.
 ```
 cargo build
-cargo test --workspace            # attendu : 647 tests OK et 11 ignorés, les mesures M0 à M6 (détail par crate : AGENTS.md §5)
+cargo test --workspace            # attendu : 670 tests OK et 11 ignorés, les mesures M0 à M6 (détail par crate : AGENTS.md §5)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p fluxrust             # se termine seul par "démonstration complète", code 0 (contrôle : AGENTS.md §5)
@@ -110,15 +110,15 @@ Harnais (essais seulement, sans `pub use` : `fluxrust_runtime::harnais::…`) :
 
 ### 5.3 `journal`
 - `Dossier::ouvrir(racine)` crée le dossier. `dossier.fichier("nom")` → `<racine>/nom.db`. Nom : `[A-Za-z0-9_-]+` seulement, sinon `ErreurJournal::Nom`. Les droits sont ceux du système de fichiers : si l'utilisateur du programme n'a pas le droit d'écrire dans le fichier, l'erreur remonte au module (et au superviseur), sans contournement.
-- `Journal::ouvrir(chemin)` (crée + WAL + tables `trames`, `sessions`, `trous`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire_par(&self, flux, voir)` → `Enregistrement{flux, horodatage_us, trame}` trame par trame (`voir` renvoie `false` pour arrêter). Pas de `ecrire` ni `lire` seuls : retirés de l'API, les tests ont leurs aides.
+- `Journal::ouvrir(chemin)` (crée + WAL + tables `trames`, `sessions`, `trous`, attente base 5 s) ; `Journal::ouvrir_lecture(chemin)` (lecture seule, ne crée rien) ; `ecrire_lot(&mut, flux, &[(horodatage_us, trame)])` ; `lire_par(&self, flux, voir)` → `Enregistrement{flux, horodatage_us, trame, seq, session}` trame par trame (`voir` renvoie `false` pour arrêter). `ecrire_lot` accepte les trames FD et distantes (format v2, ADR-0008) et laisse `seq` et `session` à NULL. `seq: Option<u64>` (séquence de l'enveloppe du bus) et `session: Option<i64>` (`id` de la session de capture) valent `None` pour une ligne écrite avant la v2 ou par `ecrire_lot`. Pas de `ecrire` ni `lire` seuls : retirés de l'API, les tests ont leurs aides.
 - Lecture : `Journal::ouvrir_lecture(fichier)?.lire_par("bus", |e| { ...; true })?` ; le fichier est un fichier du jour, par exemple `donnees/enregistreur-2026-12-19.db`.
-- `ErreurJournal` (aucun type SQLite exposé) : `Base(String)`, `Occupee` (base tenue par un autre processus au-delà de l'attente), `Plein`, `Trame(DriverError)` (ligne relue invalide), `NonRepresentable`, `Dossier(io::Error)`, `Nom(String)`, `Version(i64)` (fichier plus récent que la version connue), `Schema(String)` (colonnes de `trames` inattendues, ou texte d'état ou de cause inconnu).
+- `ErreurJournal` (aucun type SQLite exposé) : `Base(String)`, `Occupee` (base tenue par un autre processus au-delà de l'attente), `Plein`, `Trame(DriverError)` (ligne relue invalide), `Dossier(io::Error)`, `Nom(String)`, `Version(i64)` (fichier plus récent que la version connue), `Schema(String)` (colonnes de `trames` inattendues, ou texte d'état ou de cause inconnu). La variante `NonRepresentable` est retirée depuis D-13a (ADR-0008 D3).
 - Un processus qui attend une base occupée par un autre processus patiente jusqu'à 5 s, puis renvoie une erreur.
-- Format v1 : tables `sessions` et `trous`, `PRAGMA user_version` = 1 ; un fichier v0 est migré à l'ouverture en écriture et lu tel quel en lecture seule. Une version plus récente ou une table `trames` inattendue est refusée avant toute écriture, sans que le fichier soit modifié.
+- Format v2 (ADR-0008) : tables `trames`, `sessions` et `trous`, `PRAGMA user_version` = 2 ; `trames` a quatre colonnes de plus qu'en v1 (`drapeaux`, `dlc_rtr`, `seq`, `session`). Un fichier v0 ou v1 est migré en place à l'ouverture en écriture (`Journal::ouvrir`), sans toucher aux lignes, et lu tel quel en lecture seule (`ouvrir_lecture` ne migre jamais). Une version plus récente ou une table `trames` inattendue est refusée avant toute écriture, sans que le fichier soit modifié.
 - L'index `trames_flux` est créé à l'ouverture en écriture : un fichier ancien l'obtient à sa prochaine écriture. Une ouverture en lecture seule ne le crée pas.
 - La compilation demande un compilateur C (`cc`) : SQLite est embarqué (`rusqlite` en mode `bundled`), un fichier local, aucun serveur, aucun port réseau.
 - Sessions et trous : `version()` ; `ouvrir_session(flux, Niveau, debut_us) -> id` ; `clore_session(id, EtatSession, fin_us, Compteurs)` (refuse `Ouverte` et une session déjà close) ; `ecrire_trou(&Trou)` ; `derniere_session(flux)` ; `sessions(flux)` ; `trous_par(flux, voir)`.
-- `interrompre_session(id, maintenant_us)` passe une session `ouverte` à `interrompue` et écrit le trou `arret_non_propre`, en une transaction. Types : `Niveau`, `EtatSession`, `Cause` (méthode `texte()`), `Compteurs`, `Session`, `Trou`.
+- `interrompre_session(id, maintenant_us)` passe une session `ouverte` à `interrompue` et écrit le trou `arret_non_propre`, en une transaction. Types : `Niveau`, `EtatSession`, `Cause` (méthode `texte()`), `Compteurs`, `Session`, `Trou`. `Cause::BusEnPanne` (`bus_en_panne`) est écrite depuis le format v2 ; `Cause::NonRepresentable` est seulement lue (trous de fichiers v1), plus jamais écrite.
 - Fichier v0 en lecture : `sessions` vide, `trous_par` sans appel, `version()` = 0.
 
 Enregistrer (flux) :
@@ -133,14 +133,14 @@ Enregistrer (flux) :
 - Les trames perdues (module trop lent) ne sont pas écrites : elles sont comptées dans le bilan et inscrites dans `trous` avec leur cause. Une erreur d'écriture fait perdre le lot en cours : en télémétrie la capture continue, en strict elle échoue après les essais prévus.
 - Un trou qui ne peut pas lui-même être écrit est gardé en mémoire (un par cause) et réessayé ; s'il en reste un à la fin, la session reste `ouverte` et le bilan le dit (`fin_incomplete`).
 - La capacité du canal fixe la taille de rafale absorbée (mesure : dans le fichier des mesures antérieures, §A) ; l'exemple de recette utilise 65 536, soit environ 5 Mo (65 536 × 76 octets).
-- `enregistrer` et `ecrire_lot` n'enregistrent pas une trame FD ou distante (Q-21) : `ecrire_lot` rend `ErreurJournal::NonRepresentable` sans rien écrire, `enregistrer` l'écarte, la compte perdue et écrit un trou `non_representable`.
+- Les trames FD et distantes sont enregistrées comme les autres (format v2, D-13b). `enregistrer` écrit `session` et laisse `seq` à NULL (un flux `broadcast` n'a pas d'enveloppe).
 
 Enregistrer (bus) :
 - `async fn enregistrer_bus(chemin, flux, reglages, horloge: Horloge, abonnement: AbonnementCan, arret: impl Future<Output = ()>, delai_arret: Duration) -> Result<BilanCapture, ErreurCapture>` (D-07b1, D-07b2) : même capture, mais lit un `AbonnementCan` du bus logiciel.
-- Chaque trame est datée par `TrameBus.horodatage_us` (JRN-27 acquis sur ce chemin). Le sens et la séquence ne sont pas écrits. `horloge` = celle de la `Fabric` qui a donné l'abonnement.
+- Chaque trame est datée par `TrameBus.horodatage_us` (JRN-27 acquis sur ce chemin). La séquence de l'enveloppe est écrite dans `seq`, sans calcul (un saut n'est pas un trou) ; le sens n'est pas écrit (décision du propriétaire du 22/12/2026, ADR-0008). `horloge` = celle de la `Fabric` qui a donné l'abonnement.
 - `Perte(n)` = trou `abonne_lent` de `n` trames exactement ; `Ferme` = fin normale.
 - `Debordement` = trou de nombre inconnu, une perte comptée, session `echouee`, `Err(Perte)` aux deux niveaux.
-- `Panne` = trou `relance` de nombre inconnu, une perte comptée, `Err(Perte)` aux deux niveaux (le superviseur relance).
+- `Panne` = trou `bus_en_panne` de nombre inconnu, une perte comptée, `Err(Perte)` aux deux niveaux (le superviseur relance).
 - Arrêt sur signal : la capture s'arrête quand `arret` se termine (`std::future::pending()` = jamais), écrit ce qu'elle a lu, clôt la session, sort du WAL, sans fermer le bus.
 - Passé `delai_arret` (aucune valeur par défaut), le reste est compté perdu (trou `arret_delai` ; strict : `Err(Perte)`, télémétrie : `Ok` non complet).
 - `AbonnementCan::suivante_sans_attente` : lecture sans attente, mêmes compteurs que `suivante`.
@@ -320,7 +320,9 @@ Commandes : `AGENTS.md` §5. Rapports : `docs/reports/mesures/`.
 - Un horodatage vient de l'horloge système : un recul de l'horloge peut réduire un écart à 0 (géré), un saut en avant est plafonné à 10 s au rejeu.
 - `enregistrer_bus` : choisir la politique de l'abonnement selon `reglages.niveau` (strict avec strict, télémétrie avec télémétrie).
 - `enregistrer_bus` : un trou `Perte(n)` est daté à la lecture, donc après les trames qui le suivent.
-- Une trame FD ou distante n'est pas enregistrée par le journal actuel (comptée perdue, trou `non_representable`).
+- Pas de retour à un ancien binaire : dès qu'un fichier a été ouvert en écriture par un binaire v2, un binaire d'avant D-13 le refuse (`Version(2)`), en écriture comme en lecture. Aucune copie de sauvegarde n'est faite par le code (ADR-0008 D2).
+- Un même dossier peut mêler durablement des fichiers v0, v1 et v2 : seul le fichier rouvert en écriture est migré ; la lecture et le rejeu les acceptent tous.
+- Un trou `relance` écrit avant le format v2 reste ambigu (panne du bus, ou démarrage après un échec) : il n'est ni réécrit ni réinterprété. Un trou `non_representable` ne se trouve que dans un fichier écrit en v1.
 - Modules du journal (D-07b3) : `delai_arret` des réglages plus court que celui du manifeste, sinon le superviseur coupe la capture avant sa clôture.
 - Modules du journal (D-07b3) : `delai_demarrage` du manifeste plus long que l'ouverture (plusieurs appels SQLite bornés chacun à 5 s), sinon une base occupée arrête l'enregistreur pour de bon.
 - Modules du journal (D-07b3) : ne jamais lier le rejeu au bus enregistré (rien ne le contrôle) ; un `static` de manifeste par module, pas par instance.

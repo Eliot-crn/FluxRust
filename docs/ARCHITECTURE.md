@@ -120,12 +120,12 @@ Renvois : ADR-0001 D1 à D3 ; `docs/SDK_REQUIREMENTS.md` Q-10.
 ## 9. Journal
 
 - Place : `crates/journal`, optionnel. SQLite local (`rusqlite`, mode `bundled`), un fichier par jour UTC et par base, aucun serveur ni port.
-- Format v1 : tables `sessions` et `trous` en plus des trames ; une perte vue par la capture est comptée et inscrite dans `trous` (limites : trames encore en file au signal d'arrêt, trames reçues pendant la panne d'un bus, `readmeIA.md` §8.1 et §8.3) ; l'ordre fait foi par l'identifiant dans le fichier, puis par la date du fichier.
+- Format v2 (ADR-0008) : tables `sessions` et `trous` en plus des trames ; une perte vue par la capture est comptée et inscrite dans `trous` (limites : trames encore en file au signal d'arrêt, trames reçues pendant la panne d'un bus, `readmeIA.md` §8.1 et §8.3) ; l'ordre fait foi par l'identifiant dans le fichier, puis par la date du fichier.
 - Deux niveaux : strict (échec à la première perte) et télémétrie (la capture continue, chaque perte est un trou) ; le niveau choisit la politique de l'abonnement.
 - Deux modules supervisés : l'enregistreur (`can.lire` et `stockage.ecrire`) et le rejeu (`can.emettre` et `stockage.lire`). Le rejeu émet sur un autre bus que celui qui est enregistré.
-- Une trame FD ou distante n'est pas écrite : elle est comptée perdue (Q-21, Q-17).
+- Une trame FD ou distante est enregistrée comme les autres. Chaque ligne porte la séquence du bus quand elle est connue, et la session de capture. Les fichiers v0 et v1 se relisent tels quels ; un fichier rouvert en écriture passe en v2, sans retour possible à un ancien binaire.
 
-Renvois : `docs/JOURNAL_STORAGE_SPEC.md` §2, §7, §9 ; ADR-0005 ; `docs/SDK_REQUIREMENTS.md` Q-08, Q-09, Q-21, Q-23 ; `readmeIA.md` §5.3.
+Renvois : `docs/JOURNAL_STORAGE_SPEC.md` §2, §7, §9 ; ADR-0005 ; ADR-0008 ; `docs/SDK_REQUIREMENTS.md` Q-08, Q-09, Q-17, Q-21, Q-23, Q-45 ; `readmeIA.md` §5.3.
 
 ## 10. Ce qui n'existe pas
 
@@ -133,7 +133,7 @@ Renvois : `docs/JOURNAL_STORAGE_SPEC.md` §2, §7, §9 ; ADR-0005 ; `docs/SDK_RE
 - Un protocole réel : la carte des sept familles (ISO-TP, UDS, OBD-II, KWP2000, DoIP, CANopen, J1939) est un ADR ; seul l'exemple Pico, en deux couches (liaison et requête), est codé (ADR-0004 §3, §7 ; Q-16).
 - Des processus séparés (N2) ; un quota disque du journal (Q-41) ; un fichier de configuration d'assemblage.
 - Windows au-delà de la compilation : jamais lancé ici (OWN-06 ; `AGENTS.md` §5).
-- CAN FD dans le journal (Q-17, Q-21).
+- Le sens d'une trame (reçue ou émise) dans le journal (ADR-0008 §6).
 - Une garantie d'isolation, de temps réel ou de « zéro perte » (`AGENTS.md` §4).
 - **Des mesures du code actuel** : aucune à ce jour ; les cibles chiffrées ne sont pas choisies (OWN-08). Les relevés d'avant la phase D sont gardés, non refaits : `docs/reports/mesures/2026-12-19-mesures-anterieures.md`.
 
@@ -155,6 +155,7 @@ Renvois : `docs/DEMONSTRATOR_AND_BENCHMARKS.md` §1 (table « étape → preuve 
 | ADR-0005 | API publique du journal v1 |
 | ADR-0006 | délai de démarrage et cascade `Degrade` |
 | ADR-0007 | fin d'un abonnement : `Ferme`, `Debordement`, `Panne` |
+| ADR-0008 | format v2 du journal : CAN FD, trame distante, séquence, migration |
 | `docs/MODULE_CONTRACTS.md` | contrat des modules (MOD-01 à MOD-44) et liste d'audit des packs |
 | `docs/CAN_FABRIC_SPEC.md` | bus logiciel et bus virtuel (FAB-01 à FAB-26) |
 | `docs/JOURNAL_STORAGE_SPEC.md` | durabilité du journal (JRN-01 à JRN-42) |

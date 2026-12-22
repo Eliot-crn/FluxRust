@@ -143,7 +143,7 @@ N1 à N6 dépassaient le texte de Q-36 ; le propriétaire les a acceptés un par
 
 ## 6. Points ouverts
 
-- Cause dédiée `bus_en_panne` dans le fichier : à décider avec la migration v2 (D-11), Q-45.
+- Cause dédiée `bus_en_panne` dans le fichier : à décider avec la migration v2 (D-11), Q-45. Tranché le 22/12/2026 : la cause existe depuis le format v2 ([ADR-0008](ADR-0008-journal-v2-can-fd.md) D4, paquet D-13).
 - Le recalage sur le code de D-05d est fait : la purge ne retire que des abonnés partis ; l'abonné fautif (réveil en
   panique) a sa propre raison, `RAISON_REVEIL`, et lit `Ferme` (D05D-10).
 - Un abonné ne sait pas, par sa poignée, si le bus reviendra : inchangé (D3).
