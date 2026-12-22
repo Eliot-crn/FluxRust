@@ -1847,6 +1847,7 @@ mod tests {
             "i9.l1",
             "sans_point",
             "i0.nope",
+            "i0.a.l1", // D14B-02 : ressource à deux points
         ];
         let inscriptions = (0..n)
             .map(|_| {
