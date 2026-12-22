@@ -14,17 +14,17 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | OWN-05 | Aucune interface physique ni adaptateur fournisseur. CAN et transports virtuels seulement. | DECIDED |
 | OWN-06 | Linux d'abord ; Windows préparé (compilation), sans parité promise. | DECIDED |
 | OWN-07 | Montée en charge jusqu'à la capacité de l'hôte, ressources toujours bornées. | DECIDED |
-| OWN-08 | Cibles chiffrées (hôte, débits, latences, durabilité) non choisies. | OPEN |
+| OWN-08 | Cibles chiffrées (hôte, débits, latences, durabilité) non choisies. Depuis le 22/12/2026 : repères validés (QP-01 à QP-15), pas des cibles (QP-14). | OPEN |
 
 ## Réponses du propriétaire (phase B, 21/12/2026)
 
 | ID | Question | Décision | Statut |
 |---|---|---|---|
 | Q-05 | Machine de référence | Ce poste : Manjaro, noyau 7.3.4, 8 cœurs, 12 Gio. Les chiffres ne valent que pour lui. | DECIDED |
-| Q-06 | Profils de trafic | Les agents mesurent sur la machine de référence et proposent léger / nominal / lourd / stress ; le propriétaire valide. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b), statut « Proposé ». Valeurs `OPEN` jusqu'à la réponse du propriétaire (QP-01, QP-02). | DECIDED (méthode) ; valeurs OPEN |
-| Q-07 | Latences prioritaires | Même méthode que Q-06 : mesurer, proposer p50/p95/p99, faire valider. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b), statut « Proposé ». Valeurs `OPEN` jusqu'à la réponse du propriétaire (QP-03). | DECIDED (méthode) ; valeurs OPEN |
+| Q-06 | Profils de trafic | Les agents mesurent sur la machine de référence et proposent léger / nominal / lourd / stress ; le propriétaire valide. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b). Validés le 22/12/2026 (QP-01, QP-02) : léger 2 000, nominal 8 000, lourd 16 000, stress 32 000 trames par seconde, voie d'émission, comme repères (QP-14). Voie de réception : non proposée, attend D-11a (QP-15). | DECIDED (repères, 22/12/2026) ; réception OPEN |
+| Q-07 | Latences prioritaires | Même méthode que Q-06 : mesurer, proposer p50/p95/p99, faire valider. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b). Validées le 22/12/2026 (QP-03) : pires valeurs mesurées, sans marge, voie d'émission (VAL-09 à VAL-20), comme repères (QP-14). La latence de réception attend D-11a, puis une nouvelle mesure M1 (QP-15). | DECIDED (repères, 22/12/2026) ; réception OPEN |
 | Q-08 | Classes de perte | Deux niveaux. **Strict** : aucune perte silencieuse, on freine ou on échoue explicitement. **Télémétrie** : perte permise si comptée et marquée comme trou. | DECIDED |
-| Q-09 | Place du journal | Module optionnel (pas un service du cœur), avec les deux niveaux de Q-08. Débits, rétention et disque : mesurés puis proposés. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b), statut « Proposé ». Valeurs `OPEN` jusqu'à la réponse du propriétaire (QP-06, QP-07). | DECIDED ; valeurs OPEN |
+| Q-09 | Place du journal | Module optionnel (pas un service du cœur), avec les deux niveaux de Q-08. Débits, rétention et disque : mesurés puis proposés. Proposition déposée le 21/12/2026 : `PROFILES_AND_VALUES.md` (D-09b). Décidé le 22/12/2026 (QP-06, QP-07) : débit d'écriture de 39 318 (strict) et 44 386 (télémétrie) trames par seconde, profil stress suivi, plancher du délai d'arrêt de 26,4 ms, comme repères (QP-14) ; rétention des captures de 24 heures. Restent à faire : mesure de l'arrêt sur signal ; quota en octets et seuil d'espace libre. | DECIDED (22/12/2026) ; quota et espace libre OPEN |
 | Q-10 | Isolation par processus | ADR seulement. Modules dans un seul processus, avec droits et quotas ; processus séparés conçus, pas codés. | DECIDED |
 | Q-11 | Budgets de ressources | Mesurés + refus : files, sessions et travail en cours bornés par module, refus explicite au-delà, compteurs visibles. Pas de limite dure mémoire/CPU. | DECIDED |
 | Q-12 | Distribution des modules | Intégrés au workspace, déclarés par manifeste. Pas de signature ni de chargement externe. | DECIDED |
@@ -66,6 +66,28 @@ Aucune cible chiffrée n'est fixée tant que les questions `OPEN` ne sont pas tr
 | Q-48 | D-05d après quatre tours de relecture : V1 (un module immobilise les places de la file de commandes d'un bus partagé) | Corriger V1 dans D-05d (borne de places propre à chaque module), puis fusionner D-05d sur accord du propriétaire. | DECIDED (phase D, 22/12/2026) |
 | Q-49 | Liste d'audit des packs : classe « réveils piégés et avortement » (D-05d) | Quatre points ajoutés à la liste de Q-35, désormais dans `MODULE_CONTRACTS.md` « Liste d'audit des packs » : aucun `Waker` écrit à la main ; aucun `Drop` qui panique ni `panic_any` ; aucun futur de `can_lire` ou d'`emettre` gardé sans être sondé ; aucun `std::process::{abort, exit}`. | DECIDED (phase D, 22/12/2026) |
 | Q-50 | Nuit du 22/12/2026 : autonomie complète | « je m'en vais, valide tous les choix selon tes décisions. Il ne faut pas que tu te bloques cette nuit. TERMINE LE CODE. » Le coordinateur tranche seul tout choix non couvert (recommandation de l'architecte par défaut, consignée en décision du coordinateur), fusionne après relecture et correction de tous les constats moyens ou plus, sans limite de tours ; un constat qu'il juge hors de portée d'un paquet est consigné et confié à un paquet suivant plutôt que de bloquer. Restent interdits : ouvrir un port, télécharger, supprimer hors des fichiers de travail autorisés (Q-38), changer une valeur de réglage par défaut sans mesure (Q-43). | DECIDED (phase D, 22/12/2026) |
+
+## Réponses du propriétaire sur les valeurs (22/12/2026)
+
+Réponses aux questions QP-01 à QP-15 de `PROFILES_AND_VALUES.md` (D-09b ; trace : `DECISIONS_ATTENDUES.md`). Chaque réponse suit la recommandation de l'architecte, sauf QP-07, qui n'en avait pas. Les valeurs validées sont des repères pour la machine de référence (Q-05), pas des cibles (QP-14). Aucune n'est encore dans le code. Le propriétaire a demandé le lancement immédiat des corrections acceptées (D-11a, D-11b).
+
+| ID | Question | Décision | Statut |
+|---|---|---|---|
+| QP-14 | Portée des chiffres mesurés | Repères, pas des seuils, tant qu'aucun essai de longue durée n'a tourné. Cette réponse fixe la portée de toutes les autres. | DECIDED (22/12/2026) |
+| QP-01 | Profil stress | 32 000 trames par seconde, voie d'émission : accepté (VAL-01). | DECIDED (22/12/2026) |
+| QP-02 | Profils léger, nominal, lourd | 2 000, 8 000 et 16 000 trames par seconde : acceptés (VAL-02 à VAL-04). | DECIDED (22/12/2026) |
+| QP-03 | Latences | Pires valeurs mesurées, sans marge, de l'envoi à la lecture, voie d'émission (VAL-09 à VAL-20). | DECIDED (22/12/2026) |
+| QP-04 | Frein du niveau strict | Laissé à zéro tant qu'il n'est pas mesuré (Q-35). | DECIDED (22/12/2026) |
+| QP-05 | File d'un abonné de 64 trames | Conseil du guide. Le code n'est pas modifié (VAL-22). | DECIDED (22/12/2026) |
+| QP-06 | Journal : débit d'écriture et délai d'arrêt | Acceptés : 39 318 (strict) et 44 386 (télémétrie) trames par seconde ; le journal suit le profil stress ; plancher du délai d'arrêt de 26,4 ms (VAL-27 à VAL-29, VAL-31). Une mesure de l'arrêt sur signal est à prévoir. | DECIDED (22/12/2026) |
+| QP-07 | Rétention des captures | 24 heures. Choix du propriétaire, sans recommandation de l'architecte. Ordre de grandeur : 10 à 163 Go par jour et par bus selon le profil (`PROFILES_AND_VALUES.md` §7.2). Quota en octets et seuil d'espace libre : non fixés (VAL-34, VAL-35). | DECIDED (22/12/2026) |
+| QP-08 | Durées d'échange de l'exemple Pico | Repères seulement ; les packs ne changent pas (VAL-36 à VAL-39). | DECIDED (22/12/2026) |
+| QP-09 | D07A1-04 : journal lent à l'ouverture avec beaucoup de sessions | Laissé en l'état. Aucun paquet. | DECIDED (22/12/2026) |
+| QP-10 | D02-05 : parcours récursif du registre | Corrigé par un parcours itératif. Paquet D-11b lancé, en cours, non fusionné. | DECIDED (22/12/2026) |
+| QP-11 | Plafonds de sûreté | Plafonds actuels gardés, faute de mesure contraire (Q-37, Q-40, Q-46, Q-36). | DECIDED (22/12/2026) |
+| QP-12 | Ordre des campagnes de mesure | Ordre déjà accepté gardé (`DEMONSTRATOR_AND_BENCHMARKS.md` §7, Q-24). | DECIDED (22/12/2026) |
+| QP-13 | Emplacement des valeurs validées | Dans l'application (`crates/app`) et le guide, pas dans les bibliothèques. | DECIDED (22/12/2026) |
+| QP-15 | D09A-10 : mesure en réception faussée par le bus virtuel | Corrigé : le bus virtuel n'attend plus la minuterie quand l'échéance est passée. Paquet D-11a lancé, en cours, non fusionné. M1 en réception est à refaire ensuite ; VAL-05 à VAL-08 restent non proposées jusque-là. | DECIDED (22/12/2026) |
 
 ## Contradictions relevées en phase A
 
