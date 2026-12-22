@@ -5,3 +5,7 @@
 
 # Copies de travail des agents (worktrees) et réglages locaux de Claude Code
 .claude/
+
+# Plan de développement local et graphe graphify (régénéré)
+/FLUXRUST_MASTER_DEVELOPMENT_v2.2.md
+/graphify-out/
