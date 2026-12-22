@@ -270,9 +270,9 @@ pub struct Enregistrement {
     /// Microsecondes depuis l'époque Unix.
     pub horodatage_us: i64,
     pub trame: CanFrame,
-    /// Séquence de l'enveloppe du bus (FAB-16) ; `None` si inconnue (flux sans enveloppe, fichier v0 ou v1, `ecrire_lot`).
+    /// Séquence de l'enveloppe du bus (FAB-16) ; `None` si inconnue (flux sans enveloppe, ligne écrite avant la v2, `ecrire_lot`).
     pub seq: Option<u64>,
-    /// `id` de la session de capture qui a écrit la ligne ; `None` si inconnue (fichier v0 ou v1, `ecrire_lot`).
+    /// `id` de la session de capture qui a écrit la ligne ; `None` si inconnue (ligne écrite avant la v2, `ecrire_lot`).
     pub session: Option<i64>,
 }
 
@@ -291,13 +291,9 @@ impl Dossier {
     }
 
     /// Chemin du fichier du module `module` : `<racine>/<module>.db`.
-    /// Le nom ne peut contenir que lettres, chiffres, `-` et `_` : pas de `/` ni de `..`.
+    /// Règle de `nom_valide` : lettres, chiffres, `-` et `_` (pas de `/` ni de `..`), sans date `-AAAA-MM-JJ` finale.
     pub fn fichier(&self, module: &str) -> Result<PathBuf, ErreurJournal> {
-        let valide = !module.is_empty()
-            && module
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        if !valide {
+        if !nom_valide(module) {
             return Err(ErreurJournal::Nom(module.to_string()));
         }
         Ok(self.racine.join(format!("{module}.db")))
@@ -2659,7 +2655,7 @@ pub const fn manifeste_rejeu(
 /// Réglages du module enregistreur. Aucune valeur par défaut.
 #[derive(Debug, Clone, Copy)]
 pub struct ReglagesEnregistreur {
-    /// Nom de la base dans l'espace : `<dossier de l'espace>/<fichier>-AAAA-MM-JJ.db`. Règle de `nom_valide`.
+    /// Nom de la base dans l'espace : `<dossier de l'espace>/<fichier>-AAAA-MM-JJ.db`. Règle de `nom_valide` (sans date finale).
     pub fichier: &'static str,
     pub flux: &'static str,
     pub capture: ReglagesCapture,
@@ -2884,6 +2880,28 @@ mod tests {
                 "{mauvais}"
             );
         }
+        let _ = std::fs::remove_dir_all(&racine);
+    }
+
+    #[test]
+    fn dossier_refuse_un_nom_finissant_par_une_date() {
+        let racine =
+            std::env::temp_dir().join(format!("journal-dossier-date-{}", std::process::id()));
+        let d = Dossier::ouvrir(&racine).unwrap();
+        assert!(matches!(
+            d.fichier("bus-2026-12-01"),
+            Err(ErreurJournal::Nom(_))
+        ));
+        // La raison : c'est le nom du fichier du 1er décembre 2026 du flux `bus`.
+        let jour = 20_788; // 2026-12-01 en jours depuis 1970-01-01
+        assert_eq!(
+            fichier_du_jour(&racine.join("bus.db"), jour),
+            racine.join("bus-2026-12-01.db")
+        );
+        assert_eq!(
+            d.fichier("bus-2026-12").unwrap(),
+            racine.join("bus-2026-12.db")
+        );
         let _ = std::fs::remove_dir_all(&racine);
     }
 
@@ -7846,6 +7864,45 @@ mod tests {
                 &M_REJEU,
                 "rejeu",
                 module_rejeu(reglages_mod_rejeu("../dehors")),
+            )],
+        );
+        refus_de_configuration(&o, "rejeu").await;
+        assert_eq!(o.compteurs("rejeu").unwrap().sessions.maximum, 0);
+        o.arreter().await;
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_enregistreur_refuse_un_nom_finissant_par_une_date() {
+        let m = montage("nom-enreg-date", &["capture"], false).await;
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "enreg",
+                &M_ENREG,
+                "capture",
+                module_enregistreur(ReglagesEnregistreur {
+                    fichier: "bus-2026-12-01",
+                    ..reglages_enreg(&m)
+                }),
+            )],
+        );
+        refus_de_configuration(&o, "enreg").await;
+        assert_eq!(o.compteurs("enreg").unwrap().sessions.maximum, 0);
+        o.arreter().await;
+        fin_montage(m);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn module_rejeu_refuse_un_nom_finissant_par_une_date() {
+        let m = montage("nom-rejeu-date", &["rejeu"], false).await;
+        let o = lancer(
+            &m,
+            vec![a_lancer(
+                "rejeu",
+                &M_REJEU,
+                "rejeu",
+                module_rejeu(reglages_mod_rejeu("bus-2026-12-01")),
             )],
         );
         refus_de_configuration(&o, "rejeu").await;

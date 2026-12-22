@@ -605,6 +605,14 @@ Les 29 scénarios du plan §8.3 (MOD-44 n'exige que les neuf ci-dessus ; noms ho
 - Preuve d'OWN-04 : le paquet n'a modifié aucun fichier sous `crates/` ; de la fusion de D-08a à celle de D-08c, `git diff --stat 3446587 a2b9e2a -- crates/` est vide. Elle ne dit rien d'un appareil réel.
 - Non essayé : la place du vidage sous la borne commune (il faudrait du temps réel ; mesuré à la relecture) ; l'échange de `ecoute` et `echeance_reponse` ; `pret()` appelé avant `lien`.
 
+## Précisions de la phase D (D-14a, nom sans date finale, niveau 2, 22/12/2026)
+
+- `nom_valide` refuse un nom qui finit par `-AAAA-MM-JJ` (onze octets : tiret et chiffres ASCII, sans contrôle de calendrier : `x-9999-99-99` est refusé aussi).
+- Pourquoi : `<nom>.db` porterait le même nom que le fichier du jour d'un autre flux, que la purge de D-12b (JRN-30) supprime et que le rejeu lit (D12B-02).
+- Concernés : `id`, instance, `fournit`, bus, espace, `fichier` de l'enregistreur et du rejeu, `Dossier::fichier` (qui appelle désormais `nom_valide`, une seule règle).
+- Limite : un chemin libre passé à `enregistrer`, `enregistrer_bus`, `rejouer`, `rejouer_bus` ou `Journal::ouvrir` n'est pas contrôlé ; l'assembleur garde un dossier par flux.
+- Compatibilité : un assemblage dont un nom finit par une date est refusé au contrôle (`IdInvalide`, `NomInvalide`) ; aucun nom du dépôt n'est concerné.
+
 ## Liste d'audit des packs (Q-35, Q-49)
 
 La frontière des droits est une frontière d'API : un module Rust du même processus peut la contourner. Elle ne vaut que si chaque pack est relu avec cette liste, obligatoire dès `packs/modele` (D-08a). Tout point non tenu est un refus de l'audit, sauf accord écrit du propriétaire.
