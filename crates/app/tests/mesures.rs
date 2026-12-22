@@ -1323,6 +1323,7 @@ async fn point_purge(
         ));
     }
     if let Some(i) = obs.inst {
+        // D15-02 : M8 n'émet que par son propre émetteur, donc bus_recues vaut toujours 0 ici.
         ch.push(c("bus_recues", i.recues));
         ch.push(c("bus_emises", i.emises));
     }
@@ -1349,23 +1350,30 @@ async fn ligne_purge(
             ch.insert(0, c("rep", rep));
             ligne(mesure, &ch);
         }
-        Ok(None) => ligne(
-            mesure,
-            &[
-                c("rep", rep),
-                c("cas", "rotation"),
-                c("niveau", niveau.texte()),
-                c("capacite_abonne", capacite),
-                c("gros_octets", octets),
-                c("etat", "non_terminee"),
-            ],
-        ),
+        Ok(None) => {
+            // D15-03 : la capture attardée partage le dossier du point suivant ; on arrête là.
+            *plafond = 0;
+            ligne(
+                mesure,
+                &[
+                    c("rep", rep),
+                    c("cas", "rotation"),
+                    c("niveau", niveau.texte()),
+                    c("capacite_abonne", capacite),
+                    c("gros_octets", octets),
+                    c("etat", "non_terminee"),
+                ],
+            )
+        }
         Err(e) => {
             *plafond = octets;
             ligne(
                 mesure,
                 &[
+                    c("rep", rep),
+                    c("cas", "rotation"),
                     c("niveau", niveau.texte()),
+                    c("capacite_abonne", capacite),
                     c("gros_octets", octets),
                     c("etat", "fabrication_impossible"),
                     c("erreur", format!("{:?}", e.kind())),
