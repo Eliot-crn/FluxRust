@@ -31,6 +31,7 @@ Guides :
 Rapports :
 - `reports/PHASE_A_BASELINE.md` — état de départ vérifié et défaillances du journal.
 - `reports/audits/` — registre des audits.
+  - `audits/2026-12-22-dependances.md` — sécurité des dépendances à `924f153`, **sans réseau** (ni `cargo-audit` ni base RustSec) : inventaire des 43 crates, SQLite embarqué 3.46.0 et ses CVE connues, surface d'usage, constats DEP-01 à DEP-10 (aucun bloquant).
 - `reports/mesures/` — relevés de mesure, chacun avec sa sortie brute :
   - `2026-12-21-d09a-premiere-courbe.md` — outillage et première courbe (D-09a), machine non isolée ;
   - `2026-12-21-d09a-campagne-calme.md` — la même campagne, machine au calme ;
