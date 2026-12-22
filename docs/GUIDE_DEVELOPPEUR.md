@@ -209,7 +209,7 @@ Ces nombres sont des repères validés par le propriétaire le 22/12/2026. Ce ne
 - Un bus, un émetteur, un abonné, des trames de 8 octets, sans filtre.
 - Essais courts : 1 s par répétition pour le bus, deux passes de trois répétitions. Aucun essai de longue durée.
 - Machine plus calme, pas isolée : charge de 1,4 à 1,7.
-- Voie d'émission seulement : rien n'est mesuré en réception (VAL-05 à VAL-08). La correction D-11a est faite ; la nouvelle mesure reste à faire.
+- Voie d'émission seulement : rien n'est mesuré en réception (VAL-05 à VAL-08). La correction D-11a est faite, après ces mesures : rien n'a été remesuré depuis.
 - Rien au-delà du profil stress.
 - C2 : un émetteur, un abonné de télémétrie de capacité 1 024, `capacite_emission` 16, `delai_frein` nul, trame de 8 octets.
 - C3 : `delai_frein` de 10 s, `enregistrer_bus`, émission en boucle fermée, SQLite `synchronous = FULL`, btrfs sur NVMe.
