@@ -761,7 +761,9 @@ pub struct ReglagesCapture {
     /// Rétention des fichiers du jour de ce flux. `None` : rien n'est jamais supprimé (JRN-30).
     /// `Some(d)` (non nul) : au démarrage et à chaque changement de jour, les fichiers du jour échus sont
     /// supprimés. Un fichier du jour `J` couvre `[J 00:00, J+1 00:00[` UTC ; il est échu quand
-    /// `(J + 1) × 86 400 s + d <= maintenant` (l'égalité supprime). Chaque trame est donc gardée au moins `d`.
+    /// `(J + 1) × 86 400 s + d <= instant` (l'égalité supprime), où `instant` est l'heure système, bornée au
+    /// début du jour ouvert (heure des trames). Chaque trame est donc gardée au moins `d`, même si l'heure
+    /// des trames retarde sur l'heure système pendant la capture.
     /// Jamais supprimés : le fichier ouvert, tout nom qui n'est pas exactement `<nom>-AAAA-MM-JJ.db` d'une
     /// date réelle, tout ce qui n'est pas un fichier ordinaire (lien symbolique, dossier), tout fichier d'un
     /// autre dossier, un fichier qui a encore un `-wal` ou un `-shm`, un jour futur. Un échec de suppression
@@ -769,11 +771,12 @@ pub struct ReglagesCapture {
     ///
     /// Limites : avec 24 h, le disque porte jusqu'à environ 48 heures de trames ; la purge n'a lieu qu'au
     /// démarrage et à la rotation (un flux sans trafic garde ses fichiers jusqu'au prochain démarrage) ;
-    /// l'heure système fait foi (une heure fausse en avant supprime trop tôt) ; une `Fabric` dont l'époque
-    /// n'est pas le jour courant écrit dans des fichiers de jours anciens, supprimés dès qu'ils sont quittés
-    /// et échus ; un vieux fichier copié à la main au nom du flux est supprimé comme les autres ; un rejeu en
-    /// cours sur un fichier supprimé continue sur POSIX ; un fichier gardé pour cause d'annexe reste jusqu'à
-    /// la réussite de la fusion ou son retrait par le propriétaire ; ni quota ni seuil d'espace libre (JRN-31).
+    /// au démarrage, l'heure système fait foi (une heure fausse en avant supprime trop tôt) ; une `Fabric`
+    /// dont l'époque n'est pas le jour courant écrit dans des fichiers de jours anciens, jugés pendant la
+    /// capture à l'heure des trames, puis à l'heure système au démarrage suivant ; un vieux fichier copié
+    /// à la main au nom du flux est supprimé comme les autres ; un rejeu en cours sur un fichier supprimé
+    /// continue sur POSIX ; un fichier gardé pour cause d'annexe reste jusqu'à la réussite de la fusion ou
+    /// son retrait par le propriétaire ; ni quota ni seuil d'espace libre (JRN-31).
     pub retention: Option<Duration>,
 }
 
@@ -1049,7 +1052,13 @@ impl Ecrivain {
         self.suivi.session = id;
         self.suivi.etat = EtatSession::Ouverte;
         if let Some(d) = self.reglages.retention {
-            purger(&self.base, self.flux, Some(jour), d, maintenant_us());
+            // L'instant de purge ne dépasse jamais le début du jour ouvert. Les jours des fichiers viennent
+            // de l'heure des trames (pour un bus : `Horloge`, lue une fois puis monotone), qui peut retarder
+            // sur l'heure système (mise en veille, heure corrigée) : sans cette borne, le fichier quitté à
+            // l'instant serait jugé à l'heure système et supprimé avec des trames de quelques secondes.
+            let debut_du_jour = jour.saturating_mul(86_400_000_000);
+            let instant = maintenant_us().min(debut_du_jour);
+            purger(&self.base, self.flux, Some(jour), d, instant);
         }
         Ok(())
     }
@@ -1633,7 +1642,8 @@ pub async fn enregistrer(
 ///   heure murale et peuvent s'écarter si l'heure système est corrigée ;
 /// - une `Fabric` dont l'époque n'est pas le jour courant fait écrire dans le fichier du jour de
 ///   l'enveloppe (rotation existante, par `jour_de(h)`), en plus du fichier ouvert au démarrage ;
-///   avec `retention`, ces fichiers anciens sont supprimés dès qu'ils sont quittés et échus ;
+///   avec `retention`, ces fichiers anciens sont jugés à l'heure des trames pendant la capture, puis à
+///   l'heure système au démarrage suivant ;
 /// - `arret` n'a pas de borne `Send` : le futur rendu est `Send` si celui de l'appelant l'est.
 pub async fn enregistrer_bus(
     chemin: PathBuf,
@@ -1944,14 +1954,12 @@ fn purger(
             purge.echecs += 1;
             continue;
         }
-        #[cfg(test)]
-        let resultat = if flux == "purge-echec" {
+        // Une seule ligne de suppression, la même en essai et en production (D12B-03).
+        let resultat = if cfg!(test) && flux == "purge-echec" {
             Err(std::io::Error::other("échec simulé"))
         } else {
             std::fs::remove_file(&fichier)
         };
-        #[cfg(not(test))]
-        let resultat = std::fs::remove_file(&fichier);
         match resultat {
             Ok(()) => {
                 eprintln!("[enregistrement] {flux} : rétention : {nom} supprimé (rétention)");
@@ -2981,6 +2989,12 @@ mod tests {
             Duration::from_secs(1 << 40)
         ));
         assert!(!echu(0, i64::MIN, VINGT_QUATRE_H));
+        // La fin du jour tient dans un i64, la somme avec la rétention non : pas de retour à zéro.
+        assert!(!echu(
+            JOUR_J,
+            midi_de_j(),
+            Duration::from_micros(i64::MAX as u64)
+        ));
         assert!(echu(0, i64::MAX, Duration::from_secs(1)));
     }
 
@@ -3199,8 +3213,12 @@ mod tests {
         assert!(tardif.exists());
         ec.changer_de_jour(11).unwrap();
         assert!(!tardif.exists());
-        assert!(!fichier_du_jour(&base, 10).exists(), "jour quitté et échu");
+        // L'heure système est loin devant le jour 11 : le jour quitté est jugé au début du jour ouvert.
+        assert!(fichier_du_jour(&base, 10).exists(), "jour quitté : gardé");
         assert!(fichier_du_jour(&base, 11).exists(), "jour ouvert");
+        ec.changer_de_jour(12).unwrap();
+        assert!(!fichier_du_jour(&base, 10).exists(), "24 h après sa fin");
+        assert!(fichier_du_jour(&base, 11).exists(), "jour quitté : gardé");
         ec.terminer(false);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -3231,7 +3249,9 @@ mod tests {
         let chemin = chemin_test("ret-nulle");
         effacer(&chemin);
         let vieux = vieux_fichier(&chemin);
-        let (_tx, rx) = canal::<CanFrame>(4);
+        // Source fermée : si le contrôle saute, l'essai échoue au lieu d'attendre sans fin.
+        let (tx, rx) = canal::<CanFrame>(4);
+        drop(tx);
         let r = enregistrer(
             chemin.clone(),
             "bus",
