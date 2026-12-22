@@ -2,7 +2,7 @@
 
 use crate::API;
 use fluxrust_core::{nom_valide, Manifeste, Version};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -245,25 +245,77 @@ fn durees_bornees(m: &Manifeste) -> Result<(), ErreurRegistre> {
     })
 }
 
-/// Indice de l'instance fournissant le lien `<instance>.<lien>`, si elle existe.
-fn fournisseur(a: &Assemblage, ressource: &str) -> Option<usize> {
-    let (inst, lien) = ressource.split_once('.')?;
-    a.inscriptions
-        .iter()
-        .position(|i| i.instance == inst && i.manifeste.fournit.contains(&lien))
+/// Index de lecture d'un assemblage, construit une fois par `verifier` (D11B-03) : les recherches par
+/// `id`, par instance, par bus et par espace ne balaient plus `inscriptions`.
+/// - `par_id` : pour chaque `manifeste.id`, les indices d'inscriptions, en ordre croissant (ordre d'inscription,
+///   dont dépendent `aretes`, donc `ordre` et le chemin d'un `Cycle`) ;
+/// - `par_instance` : pour chaque nom d'instance, **tous** les indices, en ordre croissant (les doublons ne sont
+///   refusés qu'au fil de la première boucle de `verifier`, `fournisseur` doit voir les mêmes inscriptions
+///   que l'ancien balayage) ;
+/// - `bus`, `espaces` : ensembles de noms ; `nom_invalide` : premier nom invalide parmi bus puis espaces.
+///
+/// Les tables ne servent qu'à des recherches par clé : aucune itération dessus ne produit un résultat (déterminisme).
+/// Le temps reste proportionnel aux inscriptions, aux liaisons et aux arêtes rendues : `k` instances d'un `id`
+/// dont dépendent `m` modules donnent `k × m` arêtes, taille de la sortie et non un balayage.
+struct Index<'a> {
+    a: &'a Assemblage,
+    par_id: HashMap<&'a str, Vec<usize>>,
+    par_instance: HashMap<&'a str, Vec<usize>>,
+    bus: HashSet<&'a str>,
+    espaces: HashSet<&'a str>,
+    nom_invalide: Option<&'a str>,
 }
 
-fn ressource_existe(a: &Assemblage, capacite: &str, ressource: &str) -> bool {
-    if capacite.starts_with("can.") {
-        a.bus.iter().any(|b| b == ressource)
-    } else if capacite.starts_with("stockage.") {
-        a.espaces.iter().any(|e| e == ressource)
-    } else {
-        fournisseur(a, ressource).is_some()
+impl<'a> Index<'a> {
+    fn new(a: &'a Assemblage) -> Self {
+        let mut par_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut par_instance: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, ins) in a.inscriptions.iter().enumerate() {
+            par_id.entry(ins.manifeste.id).or_default().push(i);
+            par_instance.entry(&ins.instance).or_default().push(i);
+        }
+        Index {
+            a,
+            par_id,
+            par_instance,
+            bus: a.bus.iter().map(String::as_str).collect(),
+            espaces: a.espaces.iter().map(String::as_str).collect(),
+            nom_invalide: a
+                .bus
+                .iter()
+                .chain(&a.espaces)
+                .map(String::as_str)
+                .find(|n| !nom_valide(n)),
+        }
+    }
+
+    /// Indices des inscriptions d'un `id`, en ordre d'inscription.
+    fn instances_de(&self, id: &str) -> &[usize] {
+        self.par_id.get(id).map_or(&[], Vec::as_slice)
     }
 }
 
-fn roles(a: &Assemblage, ins: &Inscription) -> Result<(), ErreurRegistre> {
+/// Indice de l'instance fournissant le lien `<instance>.<lien>`, si elle existe.
+fn fournisseur(x: &Index, ressource: &str) -> Option<usize> {
+    let (inst, lien) = ressource.split_once('.')?;
+    x.par_instance
+        .get(inst)?
+        .iter()
+        .copied()
+        .find(|&i| x.a.inscriptions[i].manifeste.fournit.contains(&lien))
+}
+
+fn ressource_existe(x: &Index, capacite: &str, ressource: &str) -> bool {
+    if capacite.starts_with("can.") {
+        x.bus.contains(ressource)
+    } else if capacite.starts_with("stockage.") {
+        x.espaces.contains(ressource)
+    } else {
+        fournisseur(x, ressource).is_some()
+    }
+}
+
+fn roles(x: &Index, ins: &Inscription) -> Result<(), ErreurRegistre> {
     for (i, l) in ins.liaisons.iter().enumerate() {
         if ins.liaisons[..i].iter().any(|p| p.role == l.role) {
             return Err(ErreurRegistre::LiaisonSansBesoin {
@@ -272,7 +324,7 @@ fn roles(a: &Assemblage, ins: &Inscription) -> Result<(), ErreurRegistre> {
             });
         }
     }
-    if let Some(nom) = a.bus.iter().chain(&a.espaces).find(|n| !nom_valide(n)) {
+    if let Some(nom) = x.nom_invalide {
         return Err(invalide(nom));
     }
     let non_lie = |role: &str| ErreurRegistre::RoleNonLie {
@@ -289,7 +341,7 @@ fn roles(a: &Assemblage, ins: &Inscription) -> Result<(), ErreurRegistre> {
             .liaisons
             .iter()
             .find(|l| l.role == b.role)
-            .is_some_and(|l| ressource_existe(a, b.capacite, &l.ressource));
+            .is_some_and(|l| ressource_existe(x, b.capacite, &l.ressource));
         if !ok {
             return Err(non_lie(b.role));
         }
@@ -364,8 +416,9 @@ fn visiter(
 /// Accepte ou refuse un assemblage. Pure : rend la première erreur, toujours la même.
 pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
     let a = assemblage;
+    let x = Index::new(a);
     let mut instances: HashSet<&str> = HashSet::new();
-    let mut vus: Vec<&Manifeste> = Vec::new();
+    let mut vus: HashMap<&str, &Manifeste> = HashMap::new();
     for ins in &a.inscriptions {
         let m = ins.manifeste;
         if !nom_valide(&ins.instance) {
@@ -382,12 +435,13 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
         if let Some(nom) = m.fournit.iter().find(|n| !nom_valide(n)) {
             return Err(invalide(nom));
         }
-        if vus.iter().any(|v| v.id == m.id && **v != *m) {
+        // Tant qu'aucune erreur n'est rendue, les manifestes déjà vus d'un même `id` sont égaux : comparer au premier, c'est comparer à tous.
+        let premier = *vus.entry(m.id).or_insert(m);
+        if *premier != *m {
             return Err(ErreurRegistre::IdDuplique {
                 id: m.id.to_string(),
             });
         }
-        vus.push(m);
         if !API.satisfait(m.api) {
             return Err(ErreurRegistre::ApiIncompatible {
                 id: m.id.to_string(),
@@ -405,7 +459,7 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
         }
         budgets_requis(m)?;
         durees_bornees(m)?;
-        roles(a, ins)?;
+        roles(&x, ins)?;
     }
 
     // Un seul écrivain par espace de stockage ; bus et liens se partagent.
@@ -430,17 +484,16 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
     for ins in &a.inscriptions {
         let m = ins.manifeste;
         for d in m.dependances {
-            let mut candidats = a
-                .inscriptions
-                .iter()
-                .filter(|i| i.manifeste.id == d.id)
-                .peekable();
+            let candidats = x.instances_de(d.id);
             let (id, dependance) = (m.id.to_string(), d.id.to_string());
-            if candidats.peek().is_none() {
+            if candidats.is_empty() {
                 if !d.optionnelle {
                     return Err(ErreurRegistre::DependanceAbsente { id, dependance });
                 }
-            } else if !candidats.any(|i| i.manifeste.version.satisfait(d.version_min)) {
+            } else if !candidats
+                .iter()
+                .any(|&j| a.inscriptions[j].manifeste.version.satisfait(d.version_min))
+            {
                 return Err(ErreurRegistre::DependanceIncompatible { id, dependance });
             }
         }
@@ -452,13 +505,7 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
         .map(|ins| {
             let mut v: Vec<usize> = Vec::new();
             for d in ins.manifeste.dependances {
-                v.extend(
-                    a.inscriptions
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, i)| i.manifeste.id == d.id)
-                        .map(|(j, _)| j),
-                );
+                v.extend(x.instances_de(d.id));
             }
             for b in ins
                 .manifeste
@@ -467,7 +514,7 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
                 .filter(|b| b.capacite.starts_with("flux."))
             {
                 if let Some(l) = ins.liaisons.iter().find(|l| l.role == b.role) {
-                    v.extend(fournisseur(a, &l.ressource));
+                    v.extend(fournisseur(&x, &l.ressource));
                 }
             }
             v
@@ -504,13 +551,7 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
         .map(|ins| {
             let mut v: Vec<usize> = Vec::new();
             for d in ins.manifeste.dependances.iter().filter(|d| !d.optionnelle) {
-                v.extend(
-                    a.inscriptions
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, i)| i.manifeste.id == d.id)
-                        .map(|(j, _)| j),
-                );
+                v.extend(x.instances_de(d.id));
             }
             for b in ins
                 .manifeste
@@ -519,7 +560,7 @@ pub fn verifier(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
                 .filter(|b| b.capacite.starts_with("flux."))
             {
                 if let Some(l) = ins.liaisons.iter().find(|l| l.role == b.role) {
-                    v.extend(fournisseur(a, &l.ressource));
+                    v.extend(fournisseur(&x, &l.ressource));
                 }
             }
             v.sort_unstable();
@@ -1278,5 +1319,768 @@ mod tests {
             ins("b", m("b", &["a"]), &[]),
         ]);
         assert_eq!(verifier(&a), Err(cycle(&["a", "b", "a"])));
+    }
+
+    /// Copie figée de `eed6f2e` : témoin de D-14b. Ne pas la corriger ni l'améliorer.
+    mod reference {
+        use crate::registre::{
+            budgets_requis, durees_bornees, invalide, ressource_du_besoin, visiter, Assemblage,
+            Droit, ErreurRegistre, Inscription, Plan, CAPACITES,
+        };
+        use crate::API;
+        use fluxrust_core::{nom_valide, Manifeste};
+        use std::collections::HashSet;
+
+        /// Indice de l'instance fournissant le lien `<instance>.<lien>`, si elle existe.
+        fn fournisseur(a: &Assemblage, ressource: &str) -> Option<usize> {
+            let (inst, lien) = ressource.split_once('.')?;
+            a.inscriptions
+                .iter()
+                .position(|i| i.instance == inst && i.manifeste.fournit.contains(&lien))
+        }
+
+        fn ressource_existe(a: &Assemblage, capacite: &str, ressource: &str) -> bool {
+            if capacite.starts_with("can.") {
+                a.bus.iter().any(|b| b == ressource)
+            } else if capacite.starts_with("stockage.") {
+                a.espaces.iter().any(|e| e == ressource)
+            } else {
+                fournisseur(a, ressource).is_some()
+            }
+        }
+
+        fn roles(a: &Assemblage, ins: &Inscription) -> Result<(), ErreurRegistre> {
+            for (i, l) in ins.liaisons.iter().enumerate() {
+                if ins.liaisons[..i].iter().any(|p| p.role == l.role) {
+                    return Err(ErreurRegistre::LiaisonSansBesoin {
+                        instance: ins.instance.clone(),
+                        role: l.role.to_string(),
+                    });
+                }
+            }
+            if let Some(nom) = a.bus.iter().chain(&a.espaces).find(|n| !nom_valide(n)) {
+                return Err(invalide(nom));
+            }
+            let non_lie = |role: &str| ErreurRegistre::RoleNonLie {
+                instance: ins.instance.clone(),
+                role: role.to_string(),
+            };
+            for b in ins
+                .manifeste
+                .besoins
+                .iter()
+                .filter(|b| b.capacite != "config.lire")
+            {
+                let ok = ins
+                    .liaisons
+                    .iter()
+                    .find(|l| l.role == b.role)
+                    .is_some_and(|l| ressource_existe(a, b.capacite, &l.ressource));
+                if !ok {
+                    return Err(non_lie(b.role));
+                }
+            }
+            for l in &ins.liaisons {
+                let besoin = ins
+                    .manifeste
+                    .besoins
+                    .iter()
+                    .any(|b| b.role == l.role && b.capacite != "config.lire");
+                if !besoin {
+                    return Err(ErreurRegistre::LiaisonSansBesoin {
+                        instance: ins.instance.clone(),
+                        role: l.role.to_string(),
+                    });
+                }
+            }
+            Ok(())
+        }
+        /// Accepte ou refuse un assemblage. Pure : rend la première erreur, toujours la même.
+        pub fn verifier_reference(assemblage: &Assemblage) -> Result<Plan, ErreurRegistre> {
+            let a = assemblage;
+            let mut instances: HashSet<&str> = HashSet::new();
+            let mut vus: Vec<&Manifeste> = Vec::new();
+            for ins in &a.inscriptions {
+                let m = ins.manifeste;
+                if !nom_valide(&ins.instance) {
+                    return Err(invalide(&ins.instance));
+                }
+                if !instances.insert(&ins.instance) {
+                    return Err(ErreurRegistre::InstanceDupliquee {
+                        instance: ins.instance.clone(),
+                    });
+                }
+                if !nom_valide(m.id) {
+                    return Err(invalide(m.id));
+                }
+                if let Some(nom) = m.fournit.iter().find(|n| !nom_valide(n)) {
+                    return Err(invalide(nom));
+                }
+                if vus.iter().any(|v| v.id == m.id && **v != *m) {
+                    return Err(ErreurRegistre::IdDuplique {
+                        id: m.id.to_string(),
+                    });
+                }
+                vus.push(m);
+                if !API.satisfait(m.api) {
+                    return Err(ErreurRegistre::ApiIncompatible {
+                        id: m.id.to_string(),
+                        api: m.api,
+                    });
+                }
+                for b in m.besoins {
+                    let (id, capacite) = (m.id.to_string(), b.capacite.to_string());
+                    if b.capacite.starts_with("privilegie.") {
+                        return Err(ErreurRegistre::Privilegie { id, capacite });
+                    }
+                    if !CAPACITES.contains(&b.capacite) {
+                        return Err(ErreurRegistre::CapaciteInconnue { id, capacite });
+                    }
+                }
+                budgets_requis(m)?;
+                durees_bornees(m)?;
+                roles(a, ins)?;
+            }
+
+            // Un seul écrivain par espace de stockage ; bus et liens se partagent.
+            let mut ecrivains: HashSet<&str> = HashSet::new();
+            for ins in &a.inscriptions {
+                for b in ins
+                    .manifeste
+                    .besoins
+                    .iter()
+                    .filter(|b| b.capacite == "stockage.ecrire")
+                {
+                    if let Some(l) = ins.liaisons.iter().find(|l| l.role == b.role) {
+                        if !ecrivains.insert(&l.ressource) {
+                            return Err(ErreurRegistre::RessourceExclusive {
+                                ressource: l.ressource.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            for ins in &a.inscriptions {
+                let m = ins.manifeste;
+                for d in m.dependances {
+                    let mut candidats = a
+                        .inscriptions
+                        .iter()
+                        .filter(|i| i.manifeste.id == d.id)
+                        .peekable();
+                    let (id, dependance) = (m.id.to_string(), d.id.to_string());
+                    if candidats.peek().is_none() {
+                        if !d.optionnelle {
+                            return Err(ErreurRegistre::DependanceAbsente { id, dependance });
+                        }
+                    } else if !candidats.any(|i| i.manifeste.version.satisfait(d.version_min)) {
+                        return Err(ErreurRegistre::DependanceIncompatible { id, dependance });
+                    }
+                }
+            }
+
+            let aretes: Vec<Vec<usize>> = a
+                .inscriptions
+                .iter()
+                .map(|ins| {
+                    let mut v: Vec<usize> = Vec::new();
+                    for d in ins.manifeste.dependances {
+                        v.extend(
+                            a.inscriptions
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, i)| i.manifeste.id == d.id)
+                                .map(|(j, _)| j),
+                        );
+                    }
+                    for b in ins
+                        .manifeste
+                        .besoins
+                        .iter()
+                        .filter(|b| b.capacite.starts_with("flux."))
+                    {
+                        if let Some(l) = ins.liaisons.iter().find(|l| l.role == b.role) {
+                            v.extend(fournisseur(a, &l.ressource));
+                        }
+                    }
+                    v
+                })
+                .collect();
+            let noms: Vec<&str> = a.inscriptions.iter().map(|i| i.instance.as_str()).collect();
+            let mut etat = vec![0u8; noms.len()];
+            let mut ordre = Vec::with_capacity(noms.len());
+            for i in 0..noms.len() {
+                if etat[i] == 0 {
+                    visiter(i, &aretes, &mut etat, &mut ordre, &noms)?;
+                }
+            }
+
+            let droits = a
+                .inscriptions
+                .iter()
+                .map(|ins| {
+                    ins.manifeste
+                        .besoins
+                        .iter()
+                        .map(|b| Droit {
+                            capacite: b.capacite,
+                            ressource: ressource_du_besoin(ins, b.role, b.capacite),
+                        })
+                        .collect()
+                })
+                .collect();
+            // Prérequis : instances de chaque dépendance obligatoire et fournisseur de chaque lien.
+            // Une dépendance optionnelle pèse sur `ordre` mais n'est pas un prérequis.
+            let prerequis = a
+                .inscriptions
+                .iter()
+                .map(|ins| {
+                    let mut v: Vec<usize> = Vec::new();
+                    for d in ins.manifeste.dependances.iter().filter(|d| !d.optionnelle) {
+                        v.extend(
+                            a.inscriptions
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, i)| i.manifeste.id == d.id)
+                                .map(|(j, _)| j),
+                        );
+                    }
+                    for b in ins
+                        .manifeste
+                        .besoins
+                        .iter()
+                        .filter(|b| b.capacite.starts_with("flux."))
+                    {
+                        if let Some(l) = ins.liaisons.iter().find(|l| l.role == b.role) {
+                            v.extend(fournisseur(a, &l.ressource));
+                        }
+                    }
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                })
+                .collect();
+            Ok(Plan {
+                ordre,
+                droits,
+                prerequis,
+            })
+        }
+    }
+
+    // ----- Générateur déterministe (splitmix64) -----
+
+    struct Gen(u64);
+
+    impl Gen {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn sous(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pct(&mut self, p: u64) -> bool {
+            self.next() % 100 < p
+        }
+        fn choisir<T: Copy>(&mut self, v: &[T]) -> T {
+            v[self.sous(v.len())]
+        }
+    }
+
+    const IDS: [&str; 4] = ["a", "b", "c", "d"];
+    const R1: [&str; 3] = ["can.lire", "flux.abonner", "config.lire"];
+    const R2: [&str; 2] = ["can.emettre", "flux.publier"];
+    const R3: [&str; 2] = ["stockage.lire", "stockage.ecrire"];
+    const VERSIONS: [Version; 3] = [
+        Version::new(1, 0, 0),
+        Version::new(1, 2, 0),
+        Version::new(2, 0, 0),
+    ];
+
+    /// Un manifeste par `id` valide, sans cycle possible (les dépendances vont vers les `id` suivants).
+    fn canon(g: &mut Gen) -> Vec<&'static Manifeste> {
+        (0..4)
+            .map(|k| {
+                let mut besoins = Vec::new();
+                for (r, caps) in [("r1", &R1[..]), ("r2", &R2[..]), ("r3", &R3[..])] {
+                    let c = g.choisir(caps);
+                    if g.pct(50) && !(k == 3 && c.starts_with("flux.")) {
+                        besoins.push(bs(c, r));
+                    }
+                }
+                let mut deps = Vec::new();
+                for id in IDS.iter().skip(k + 1) {
+                    if g.pct(40) {
+                        let min = g.choisir(&VERSIONS[..2]);
+                        deps.push(dep(id, min, g.pct(30)));
+                    }
+                }
+                let fournit: &'static [&'static str] = if k == 3 || g.pct(50) {
+                    &["l1"]
+                } else if g.pct(30) {
+                    &["l1", "l2"]
+                } else {
+                    &[]
+                };
+                lie(Manifeste {
+                    version: Version::new(1, 2, 0),
+                    ..man(IDS[k], sl(besoins), sl(deps), fournit)
+                })
+            })
+            .collect()
+    }
+
+    /// Manifeste tiré librement : peut être invalide de bien des façons.
+    fn libre(g: &mut Gen) -> &'static Manifeste {
+        let id = if g.pct(6) {
+            "id invalide"
+        } else {
+            g.choisir(&IDS)
+        };
+        let caps = [
+            "can.lire",
+            "can.emettre",
+            "flux.abonner",
+            "flux.publier",
+            "stockage.lire",
+            "stockage.ecrire",
+            "config.lire",
+        ];
+        let mut besoins = Vec::new();
+        for _ in 0..g.sous(4) {
+            let c = if g.pct(6) {
+                g.choisir(&["privilegie.x", "zzz.inconnue"])
+            } else {
+                g.choisir(&caps)
+            };
+            besoins.push(bs(c, g.choisir(&["r1", "r2", "r3"])));
+        }
+        let mut deps = Vec::new();
+        for _ in 0..g.sous(3) {
+            let (i, min) = (g.choisir(&IDS), g.choisir(&VERSIONS));
+            deps.push(dep(i, min, g.pct(25)));
+        }
+        let mut fournit = Vec::new();
+        for _ in 0..g.sous(3) {
+            fournit.push(if g.pct(5) {
+                "lien invalide"
+            } else {
+                g.choisir(&["l1", "l2"])
+            });
+        }
+        let mut budgets = B;
+        if g.pct(10) {
+            match g.sous(6) {
+                0 => budgets.sessions = 0,
+                1 => budgets.file_entree = 0,
+                2 => budgets.travaux = 0,
+                3 => budgets.relances = 0,
+                4 => budgets.disque_octets = 0,
+                _ => budgets.fenetre_relances = Duration::ZERO,
+            }
+        }
+        lie(Manifeste {
+            version: g.choisir(&VERSIONS),
+            api: if g.pct(8) { Version::new(9, 0, 0) } else { API },
+            budgets,
+            delai_arret: Duration::from_secs(if g.pct(5) { 61 } else { 1 }),
+            delai_demarrage: if g.pct(4) {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(1)
+            },
+            battement_max: g.pct(5).then(|| Duration::from_secs(61)),
+            ..man(id, sl(besoins), sl(deps), sl(fournit))
+        })
+    }
+
+    fn liaison(role: &'static str, ressource: &str) -> Liaison {
+        Liaison {
+            role,
+            ressource: ressource.into(),
+        }
+    }
+
+    /// Assemblage valide par construction : plusieurs instances par `id`, liens `flux.*` vers un fournisseur.
+    fn valide(g: &mut Gen, canon: &[&'static Manifeste]) -> Assemblage {
+        let gros = g.pct(4);
+        let mut compte = [0usize; 4];
+        for c in &mut compte {
+            if g.pct(55) {
+                *c = 1 + g.sous(if gros { 60 } else { 3 });
+            }
+        }
+        compte[g.sous(4)] += 1;
+        for k in 0..4 {
+            if compte[k] > 0 {
+                for d in canon[k].dependances.iter().filter(|d| !d.optionnelle) {
+                    let j = IDS.iter().position(|x| *x == d.id).unwrap_or(3);
+                    compte[j] = compte[j].max(1);
+                }
+            }
+        }
+        if (0..4).any(|k| {
+            compte[k] > 0
+                && canon[k]
+                    .besoins
+                    .iter()
+                    .any(|b| b.capacite.starts_with("flux."))
+        }) {
+            compte[3] = compte[3].max(1);
+        }
+        let mut ks: Vec<usize> = (0..4).flat_map(|k| vec![k; compte[k]]).collect();
+        for i in (1..ks.len()).rev() {
+            ks.swap(i, g.sous(i + 1));
+        }
+        let mut espaces = vec!["e_lecture".to_string()];
+        let mut inscriptions = Vec::new();
+        for (n, &k) in ks.iter().enumerate() {
+            let mut liaisons = Vec::new();
+            for b in canon[k]
+                .besoins
+                .iter()
+                .filter(|b| b.capacite != "config.lire")
+            {
+                let ressource = if b.capacite.starts_with("can.") {
+                    g.choisir(&["can0", "can1"]).to_string()
+                } else if b.capacite == "stockage.ecrire" {
+                    espaces.push(format!("e{n}"));
+                    format!("e{n}")
+                } else if b.capacite.starts_with("stockage.") {
+                    "e_lecture".to_string()
+                } else {
+                    let cands: Vec<usize> = (0..ks.len())
+                        .filter(|&j| ks[j] > k && canon[ks[j]].fournit.contains(&"l1"))
+                        .collect();
+                    format!("i{}.l1", cands[g.sous(cands.len())])
+                };
+                liaisons.push(liaison(b.role, &ressource));
+            }
+            inscriptions.push(Inscription {
+                instance: format!("i{n}"),
+                manifeste: canon[k],
+                liaisons,
+            });
+        }
+        Assemblage {
+            bus: vec!["can0".into(), "can1".into()],
+            espaces,
+            inscriptions,
+        }
+    }
+
+    fn altere(g: &mut Gen, a: &mut Assemblage, pool: &[&'static Manifeste]) {
+        let n = a.inscriptions.len();
+        let i = if n > 0 { g.sous(n) } else { 0 };
+        match g.sous(14) {
+            0 if n > 0 => a.inscriptions[i].manifeste = g.choisir(pool),
+            1 if n > 1 => a.inscriptions[i].instance = a.inscriptions[g.sous(n)].instance.clone(),
+            2 if n > 0 => a.inscriptions[i].instance = "nom invalide".into(),
+            3 if n > 0 && !a.inscriptions[i].liaisons.is_empty() => {
+                let r = g.choisir(&[
+                    "can0",
+                    "e_lecture",
+                    "i0.l1",
+                    "i0.nope",
+                    "sans_point",
+                    "i9.l1",
+                    "zz",
+                ]);
+                let k = g.sous(a.inscriptions[i].liaisons.len());
+                a.inscriptions[i].liaisons[k].ressource = r.into();
+            }
+            4 if n > 0 && !a.inscriptions[i].liaisons.is_empty() => {
+                let l = a.inscriptions[i].liaisons[0].clone();
+                a.inscriptions[i].liaisons.push(l);
+            }
+            5 if n > 0 && !a.inscriptions[i].liaisons.is_empty() => {
+                a.inscriptions[i].liaisons.pop();
+            }
+            6 if n > 0 => {
+                let r = g.choisir(&["r1", "r2", "r3", "r9"]);
+                a.inscriptions[i].liaisons.push(liaison(r, "can0"));
+            }
+            7 => a.bus.push("bus invalide".into()),
+            8 => a.bus.clear(),
+            9 => a.espaces.push("espace invalide".into()),
+            10 if n > 1 => a.inscriptions.swap(i, g.sous(n)),
+            11 if n > 0 => {
+                a.inscriptions.remove(i);
+            }
+            12 => a.inscriptions.push(Inscription {
+                instance: g.choisir(&["i0", "i1", "nouveau"]).into(),
+                manifeste: g.choisir(pool),
+                liaisons: vec![],
+            }),
+            13 => {
+                for ins in &mut a.inscriptions {
+                    for l in &mut ins.liaisons {
+                        if l.role == "r3" {
+                            l.ressource = "e_lecture".into();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn libre_assemblage(g: &mut Gen, pool: &[&'static Manifeste]) -> Assemblage {
+        let n = if g.pct(5) {
+            20 + g.sous(280)
+        } else {
+            g.sous(13)
+        };
+        let ressources = [
+            "can0",
+            "can1",
+            "e0",
+            "e1",
+            "i0.l1",
+            "i1.l1",
+            "i2.l2",
+            "i9.l1",
+            "sans_point",
+            "i0.nope",
+        ];
+        let inscriptions = (0..n)
+            .map(|_| {
+                let m = g.choisir(pool);
+                let mut liaisons = Vec::new();
+                for b in m.besoins {
+                    if g.pct(80) {
+                        liaisons.push(liaison(b.role, g.choisir(&ressources)));
+                    }
+                }
+                if g.pct(10) {
+                    liaisons.push(liaison(
+                        g.choisir(&["r1", "r2", "r3", "r9"]),
+                        g.choisir(&ressources),
+                    ));
+                }
+                Inscription {
+                    instance: g
+                        .choisir(&["i0", "i1", "i2", "i3", "i4", "nom invalide"])
+                        .into(),
+                    manifeste: m,
+                    liaisons,
+                }
+            })
+            .collect();
+        let (bus, espaces) = (
+            match g.sous(10) {
+                0 => vec![],
+                1 => vec!["can0".into(), "bus invalide".into()],
+                _ => vec!["can0".into(), "can1".into()],
+            },
+            match g.sous(10) {
+                0 => vec![],
+                1 => vec!["espace invalide".into()],
+                _ => vec!["e0".into(), "e1".into()],
+            },
+        );
+        Assemblage {
+            bus,
+            espaces,
+            inscriptions,
+        }
+    }
+
+    fn assemblage_alea(
+        g: &mut Gen,
+        canon: &[&'static Manifeste],
+        pool: &[&'static Manifeste],
+    ) -> Assemblage {
+        if g.pct(35) {
+            return libre_assemblage(g, pool);
+        }
+        let mut a = valide(g, canon);
+        for _ in 0..g.sous(3) {
+            altere(g, &mut a, pool);
+        }
+        a
+    }
+
+    fn reservoir(g: &mut Gen) -> (Vec<&'static Manifeste>, Vec<&'static Manifeste>) {
+        let c = canon(g);
+        let mut pool = c.clone();
+        pool.extend((0..46).map(|_| libre(g)));
+        (c, pool)
+    }
+
+    #[test]
+    fn verifier_rend_le_meme_resultat_que_la_reference() {
+        use std::collections::BTreeMap;
+        let mut vues: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut ok, mut prereq2, mut dep2) = (0usize, 0usize, 0usize);
+        for graine in [1u64, 2, 3] {
+            let mut g = Gen(graine);
+            let (c, pool) = reservoir(&mut g);
+            for rang in 0..7_000 {
+                let a = assemblage_alea(&mut g, &c, &pool);
+                let r = verifier(&a);
+                assert_eq!(
+                    r,
+                    reference::verifier_reference(&a),
+                    "graine {graine}, tirage {rang}"
+                );
+                match &r {
+                    Ok(p) => {
+                        ok += 1;
+                        prereq2 += p.prerequis.iter().any(|v| v.len() >= 2) as usize;
+                        dep2 += a.inscriptions.iter().any(|i| {
+                            i.manifeste.dependances.iter().any(|d| {
+                                a.inscriptions
+                                    .iter()
+                                    .filter(|x| x.manifeste.id == d.id)
+                                    .count()
+                                    >= 2
+                            })
+                        }) as usize;
+                    }
+                    Err(e) => {
+                        let nom = format!("{e:?}");
+                        let fin = nom
+                            .find(|ch: char| !ch.is_alphanumeric())
+                            .unwrap_or(nom.len());
+                        *vues.entry(nom[..fin].to_string()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "T1 : ok={ok} prerequis>=2:{prereq2} dependance a 2 instances:{dep2} erreurs={vues:?}"
+        );
+        assert!(ok >= 2_100, "au moins 10 % de Ok : {ok}");
+        assert!(prereq2 >= 1 && dep2 >= 1);
+        for v in [
+            "IdInvalide",
+            "IdDuplique",
+            "InstanceDupliquee",
+            "ApiIncompatible",
+            "CapaciteInconnue",
+            "Privilegie",
+            "RoleNonLie",
+            "LiaisonSansBesoin",
+            "DependanceAbsente",
+            "DependanceIncompatible",
+            "Cycle",
+            "BudgetManquant",
+            "RessourceExclusive",
+            "DureeHorsBornes",
+        ] {
+            assert!(vues.contains_key(v), "variante jamais vue : {v}");
+        }
+    }
+
+    #[test]
+    fn instance_en_double_apres_un_abonne_reste_instance_dupliquee() {
+        static ABONNE: Manifeste = man("abonne", &[bs("flux.abonner", "e")], &[], &[]);
+        static FOURNIT: Manifeste = man("fournit", &[], &[], &["l"]);
+        let a = asm(vec![
+            ins("x", &ABONNE, &[("e", "p.l")]),
+            ins("p", &NU, &[]),
+            ins("p", &FOURNIT, &[]),
+        ]);
+        let attendu = Err(ErreurRegistre::InstanceDupliquee {
+            instance: "p".into(),
+        });
+        assert_eq!(verifier(&a), attendu);
+        assert_eq!(reference::verifier_reference(&a), attendu);
+    }
+
+    #[test]
+    fn id_duplique_compare_au_premier_manifeste() {
+        let m1 = lie(man("mm", &[], &[], &[]));
+        let m2 = lie(Manifeste {
+            version: Version::new(1, 3, 0),
+            ..*m1
+        });
+        let a = asm(vec![
+            ins("i0", m1, &[]),
+            ins("i1", m1, &[]),
+            ins("i2", m2, &[]),
+        ]);
+        let attendu = Err(ErreurRegistre::IdDuplique { id: "mm".into() });
+        assert_eq!(verifier(&a), attendu);
+        assert_eq!(reference::verifier_reference(&a), attendu);
+        let a = asm(vec![
+            ins("i0", m1, &[]),
+            ins("i1", m1, &[]),
+            ins("i2", m1, &[]),
+        ]);
+        assert!(verifier(&a).is_ok());
+    }
+
+    #[test]
+    fn bus_invalide_signale_a_la_premiere_inscription_seulement() {
+        let avec = |bus: &str, espace: Option<&str>, inscriptions| Assemblage {
+            bus: vec![bus.into()],
+            espaces: espace.map(Into::into).into_iter().collect(),
+            inscriptions,
+        };
+        let verifie = |a: &Assemblage, attendu: Result<(), ErreurRegistre>| {
+            assert_eq!(verifier(a).map(|_| ()), attendu);
+            assert_eq!(reference::verifier_reference(a).map(|_| ()), attendu);
+        };
+        // Zéro inscription : jamais signalé (comportement actuel, figé).
+        verifie(&avec("bus invalide", None, vec![]), Ok(()));
+        // Rôle lié deux fois : contrôlé avant les noms de bus.
+        let double = ins("i", &LECTEUR, &[("entree", "bus1"), ("entree", "bus1")]);
+        verifie(
+            &avec("bus invalide", None, vec![double]),
+            Err(ErreurRegistre::LiaisonSansBesoin {
+                instance: "i".into(),
+                role: "entree".into(),
+            }),
+        );
+        verifie(
+            &avec("bus invalide", None, vec![ins("i", &NU, &[])]),
+            Err(invalide("bus invalide")),
+        );
+        verifie(
+            &avec(
+                "bus invalide",
+                Some("espace invalide"),
+                vec![ins("i", &NU, &[])],
+            ),
+            Err(invalide("bus invalide")),
+        );
+    }
+
+    #[test]
+    fn plusieurs_instances_d_une_dependance_en_ordre_d_inscription() {
+        static DD: Manifeste = man("dd", &[], &[], &[]);
+        let consommateur = lie(man(
+            "cc",
+            &[],
+            sl(vec![dep("dd", Version::new(1, 0, 0), false)]),
+            &[],
+        ));
+        let a = asm(vec![
+            ins("c", consommateur, &[]),
+            ins("d1", &DD, &[]),
+            ins("n", &NU, &[]),
+            ins("d3", &DD, &[]),
+            ins("d4", &DD, &[]),
+        ]);
+        let plan = verifier(&a).expect("valide");
+        assert_eq!(plan.prerequis[0], vec![1, 3, 4]);
+        assert_eq!(Ok(plan), reference::verifier_reference(&a));
+    }
+
+    #[test]
+    fn verifier_est_deterministe_sur_le_generateur() {
+        let mut g = Gen(42);
+        let (c, pool) = reservoir(&mut g);
+        for rang in 0..200 {
+            let a = assemblage_alea(&mut g, &c, &pool);
+            assert_eq!(verifier(&a), verifier(&a), "tirage {rang}");
+        }
     }
 }
