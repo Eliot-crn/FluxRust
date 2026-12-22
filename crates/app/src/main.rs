@@ -27,10 +27,12 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
-// Valeurs de démonstration, pas des cibles ; à remplacer par celles de D-09b.
+// Valeurs de démonstration, pas des cibles. Confrontées le 22/12/2026 aux repères validés
+// (docs/PROFILES_AND_VALUES.md, QP-13, QP-14) : aucune ne change ; la raison est à côté de chacune.
 const CAPACITE_RESEAU: usize = 64;
 const CAPACITE_EMISSION: usize = 16;
 // Plus que le total des trames du scénario (135 + 3) : aucune perte possible côté enregistreur.
+// Le repère de 64 trames (VAL-22) est un conseil du guide, pas une valeur du code (QP-05).
 const CAPACITE_ABONNEMENT: usize = 256;
 const GRAINE: u64 = 1;
 const ATTENTE_RECONNEXION: Duration = Duration::from_millis(100);
@@ -39,7 +41,18 @@ const DELAI_ARRET_MODULE: Duration = Duration::from_secs(5);
 // Plus long que l'ouverture du journal, faite d'appels SQLite bornés chacun à 5 s (JRN-42) : sinon une
 // base occupée arrête l'enregistreur pour de bon (délai de démarrage) au lieu de le faire relancer.
 const DELAI_DEMARRAGE: Duration = Duration::from_secs(30);
+// 2 s gardées : au-dessus du plancher et sous `DELAI_ARRET_MODULE`.
 const DELAI_ARRET_CAPTURE: Duration = Duration::from_secs(2);
+const _: () = {
+    /// Plancher du délai d'arrêt de la capture (VAL-31, repère) : pire clôture mesurée, 26,4 ms, fin par
+    /// `Ferme`. L'arrêt sur signal n'est pas encore mesuré.
+    const PLANCHER_ARRET_CAPTURE: Duration = Duration::from_nanos(26_355_663);
+    assert!(
+        PLANCHER_ARRET_CAPTURE.as_nanos() <= DELAI_ARRET_CAPTURE.as_nanos()
+            && DELAI_ARRET_CAPTURE.as_nanos() < DELAI_ARRET_MODULE.as_nanos(),
+        "le délai d'arrêt de la capture doit être au moins le plancher mesuré et strictement sous celui du module"
+    );
+};
 const ECHEANCE_EMISSION: Duration = Duration::from_millis(100);
 const ECART_MAX_REJEU: Duration = Duration::from_secs(10);
 const DISQUE_OCTETS: u64 = 1 << 20;

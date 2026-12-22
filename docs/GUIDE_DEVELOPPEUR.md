@@ -3,8 +3,8 @@
 - Statut : `Proposé`
 - Date : 21/12/2026
 - Niveau d'audit : 0
-- Tâche : D-10
-- Références : `docs/SDK_REQUIREMENTS.md` (OWN-04, Q-13) ; `docs/MODULE_CONTRACTS.md` (§3, §5, §6, §9, « Liste d'audit des packs ») ; `docs/decisions/ADR-0003-crates-manifeste-et-modules.md` ; `docs/decisions/ADR-0004-carte-des-protocoles-et-pack-exemple.md` ; `readmeIA.md` (§5, §6, §7, §8) ; `docs/reports/audits/2026-12-21-phase-d.md` (D-08c, « Exercice du développeur »).
+- Tâche : D-10 ; §8 ajouté par D-12a
+- Références : `docs/SDK_REQUIREMENTS.md` (OWN-04, Q-13) ; `docs/MODULE_CONTRACTS.md` (§3, §5, §6, §9, « Liste d'audit des packs ») ; `docs/decisions/ADR-0003-crates-manifeste-et-modules.md` ; `docs/decisions/ADR-0004-carte-des-protocoles-et-pack-exemple.md` ; `readmeIA.md` (§5, §6, §7, §8) ; `docs/reports/audits/2026-12-21-phase-d.md` (D-08c, « Exercice du développeur ») ; `docs/PROFILES_AND_VALUES.md` (D-09b, réponses du 22/12/2026).
 
 Un seul chemin, du modèle de pack au pack assemblé dans `app`. Le catalogue de l'API est `readmeIA.md` ; la carte du dépôt est `docs/ARCHITECTURE.md` ; les comptes de tests sont dans `AGENTS.md` §5.
 
@@ -195,5 +195,61 @@ Cinq points tirés de l'ajout de `pico-requete` (registre d'audit, D-08c, « Exe
 
 - Rien sur du matériel : Pico est fictif, et un passage en virtuel ne prouve rien sur un appareil réel (ADR-0004 §7.1 ; FAB-20).
 - Le chemin n'a pas été fait par un humain étranger au SDK (registre d'audit, D-08c, « Non fait »).
-- Aucune valeur de performance : les nombres des packs et d'`app` sont des exemples (Q-43, OWN-08).
+- Aucune valeur de performance : les nombres des packs et d'`app` sont des exemples (Q-43, OWN-08) ; les repères du §8 ne sont pas des seuils (QP-14).
 - Aucune isolation promise : la frontière des droits ne vaut que si chaque pack est audité (Q-33, Q-35).
+
+## 8. Repères mesurés
+
+Ces nombres sont des repères validés par le propriétaire le 22/12/2026. Ce ne sont ni des seuils à tenir, ni des valeurs de réglage du SDK, et aucun test du dépôt ne les vérifie (QP-14). La source unique est `docs/PROFILES_AND_VALUES.md` : elle fait foi en cas d'écart.
+
+### Limites
+
+- Un seul poste : AMD Ryzen 5 3500U, 8 processeurs logiques, Linux 7.3.4, `rustc 1.100.1`, commit `9b88efb`.
+- Bus et liens en mémoire : aucun pilote, aucun matériel.
+- Un bus, un émetteur, un abonné, des trames de 8 octets, sans filtre.
+- Essais courts : 1 s par répétition pour le bus, deux passes de trois répétitions. Aucun essai de longue durée.
+- Machine plus calme, pas isolée : charge de 1,4 à 1,7.
+- Voie d'émission seulement : rien n'est mesuré en réception (VAL-05 à VAL-08). La correction D-11a est faite ; la nouvelle mesure reste à faire.
+- Rien au-delà du profil stress.
+- C2 : un émetteur, un abonné de télémétrie de capacité 1 024, `capacite_emission` 16, `delai_frein` nul, trame de 8 octets.
+- C3 : `delai_frein` de 10 s, `enregistrer_bus`, émission en boucle fermée, SQLite `synchronous = FULL`, btrfs sur NVMe.
+- C4 : chaîne Pico sous `pico_requete::MANIFESTE`, un bus.
+
+### Profils et latences (C2)
+
+| Profil | Trames par seconde offertes | p50 (ns) | p95 (ns) | p99 (ns) |
+|---|---|---|---|---|
+| Léger (VAL-04, 09 à 11) | 2 000 | 26 730 | 69 231 | 72 890 (0,073 ms) |
+| Nominal (VAL-03, 12 à 14) | 8 000 | 22 280 | 30 010 | 36 400 |
+| Lourd (VAL-02, 15 à 17) | 16 000 | 19 810 | 24 120 | 30 421 |
+| Stress (VAL-01, 18 à 20) | 32 000 | 19 891 | 24 440 | 31 140 (0,031 ms) |
+
+La latence va de l'envoi à la lecture par l'abonné. Elle baisse quand le débit monte : l'effet est constaté, pas expliqué.
+
+### File d'un abonné (C2)
+
+Pour un abonné de télémétrie, prévois 64 trames au moins (VAL-22). C'est un conseil, pas une valeur du code (QP-05). Six répétitions sans perte ne prouvent pas l'absence de perte. Une file de 16 a perdu 60 trames une fois sur six. La valeur 256 du démonstrateur tient à son scénario.
+
+### Journal (C3)
+
+- Débit d'écriture le plus bas constaté : 39 318 trames par seconde en strict (VAL-27), 44 386 en télémétrie (VAL-28).
+- Le journal suit le profil stress (VAL-29). Il a été mesuré seul, pas pendant qu'un bus émet à ce débit.
+- Plancher du délai d'arrêt : 26 355 663 ns, soit 26,4 ms (VAL-31), pour une clôture par `Ferme`. L'arrêt sur signal n'est pas mesuré. Le démonstrateur garde 2 s.
+- La garde des captures est de 24 heures : c'est le choix du propriétaire (QP-07), pas une mesure. Pour l'ordre de grandeur du disque, vois `docs/PROFILES_AND_VALUES.md` §7.2.
+
+### Échange Pico (C4)
+
+p99 d'un échange, en ns :
+
+| Requête | p99 (ns) |
+|---|---|
+| `echo_0` (VAL-36) | 56 210 |
+| `echo_6` (VAL-37) | 57 311 |
+| `echo_447` (VAL-38) | 1 380 140 |
+| `compter` (VAL-39) | 65 880 |
+
+Pico est un exemple fictif : ce sont de simples repères (QP-08). L'échéance d'une requête reste un choix d'usage (VAL-40, non proposé).
+
+### Ce qui n'a pas de repère
+
+Le reste est listé au §11 de `docs/PROFILES_AND_VALUES.md`.
